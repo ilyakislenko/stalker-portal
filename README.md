@@ -50,6 +50,12 @@ Portal 2's mechanics into the Zone.
   faster, until its trunk or its crown meets the ground, a building or another tree (it may hang on a neighbour),
   bounces once and lies there; what it falls on is hit by its weight and speed - a flesh under a pine's branches dies.
   Fallen trees stay with the saved game.
+- **Poles, fences and lamps** (engine patch E59): the level's wooden, concrete and metal poles, its plank, concrete and
+  chain-link fences (cut into pieces about 4.6 m long), its lamps and its wires break under rounds and blasts. A pole
+  snaps over its foot and its top turns over away from the shots, carrying its lamps and snapping its wires in sparks;
+  a fence piece is thrown over; a lamp drops in a burst of glass. What falls hits whoever it reaches. Rounds open
+  holes in plank fences that grow with every round; a broken piece takes its collision with it - no wall of air where
+  it stood. Broken ones stay with the saved game.
 
 Work in progress. The full log of decisions, engine facts and pitfalls is in [MODLOG.md](MODLOG.md).
 
@@ -261,7 +267,9 @@ the thickness is measured to its far face) takes rounds into a spot until their 
 material can take - then a hole opens through it, wider with every round after (up to a third of a metre), its edge
 broken and dark, fragments bursting out of the far side. Bullets fly through a hole. At close range a 15 cm concrete
 fence opens to one 12.7 round or three 7.62x54, a 12 cm brick wall to half that; a 7 cm concrete wall opens to the first
-Gauss round and is a third of a metre wide by the sixth. Thicker walls only chip.
+Gauss round and is a third of a metre wide by the sixth. Thicker walls only chip. Since E59 an assault rifle's round
+counts too (`hole_min_damage` 3, was 9): sustained fire into one spot opens a 12 cm brick wall in about seven rounds of
+an AK-74; planks (a plank fence's piece, a wall under 6 cm) open to the first round, 4 cm in radius, and widen with each one.
 
 **The construction site on Wild Territory** comes down. `tools/destruct_build.py` cut the building out of the level's
 own files into 903 pieces of concrete and brick (Voronoi cells with rough borders: 2 m in concrete, 0.8 m in brick),
@@ -390,8 +398,42 @@ before any tree fell, 9.3-10.7 ms while they fell and 9.6-9.9 ms with three lyin
 `level.trees_info()`, `level.trees_near(pos, radius)`, `level.trees_fell(id, dir)`, `level.trees_debug(true)` (or
 `debug = true`: a log line for each hit). My Mods' destruction switch stops it.
 
-Not yet: poles, fences and lamps (static geometry of the level, the next step); a fallen tree does not break apart or
-roll, and a tree hung on a neighbour stays leaning; trees with no trunk in the collision stand.
+Not yet: a fallen tree does not break apart or roll, and a tree hung on a neighbour stays leaning; trees with no trunk
+in the collision stand.
+
+### Poles, fences and lamps (engine E59)
+
+`tools/statics_build.py` (numpy, run with plain `python`) finds them in each level's own files by their textures
+(wooden poles, concrete masts and lampposts, plank, concrete and chain-link fences, street and yard lamps, floodlights,
+wires) and writes `levels\<level>\level.pms` and their models into `_gen` (from the user's install, not kept in git):
+a pole is its upright shaft with what rides on it (crossarms, insulators, a lamppost's arm and head, touching within
+3 cm in a box 2 m round and 2.5 m over it) and its footing, cut at its foot into a top and a stump with caps; a fence
+run is cut into pieces about 4.6 m long; a lamp is its glass with its housing; a wire is linked to the poles whose tops
+it touches (counts, e.g.: the Bar 16 poles, 468 fence pieces, 114 lamps; Agroprom 35 / 240 / 79; Yantar 22 / 117 / 22
+and 48 wires). Each one's own triangles of the level's collision are found there too: a collision triangle that lies
+mostly on its render surface is its own, and one that lies on several pieces at once (a fence's long quad over three
+of its pieces) or runs on past one into the level is cut by where its points lie into a piece for each - at load the
+triangle leaves the level's collision and its pieces come in (the Bar: 8040 cut into 24204), so a broken piece takes
+exactly what was under it and nothing of its neighbours'.
+
+Hit points by kind (`[pm_statics]` in `config/portal_mod/pm_destruct.ltx`): a pole by its cross-section, a fence piece
+by its face; an AK-74 round does 3 to wood, a third of that to a metal pole, a tenth to a concrete mast and a
+twentieth to a concrete slab (blasts bring those down); rounds pass a chain-link mesh (its material is shot through)
+and an F1 breaks it. A wooden fence piece goes to 4-10 rounds, a Bar lamppost to about 75, a lamp to one. A blast does
+110 x its hit x (1 - d / radius)^1.5 where a ray from it reaches the object. Past its hit points the object's triangles
+leave the level's index buffers (written degenerate, a range at a time, at the next frame's render) and its collision,
+and it goes on as a rigid body of its own boxes: a pole's top turns over its stump (which stays, with a static box)
+away from the shots or the blast and is helped over until it leans 35 deg (a heavy mast would sit balanced on its
+shattered foot); the lamps on it ride with it and its wires snap in sparks; a fence piece is thrown over; a lamp drops.
+A falling body strikes the creatures it reaches by its weight and speed (a concrete pole with its crossarm killed a
+flesh at 11.8 m/s, 15 kJ). Plank fences take holes from every round (the destruction's thin-wall holes with the fence's
+own thickness: one AK-74 round opens one 4 cm in radius, each one after widens it), with no dents; a broken piece's holes and dents go
+with it. Kept across level changes and with the saved game (`<save>.sav.statics`). `level.statics_info()`,
+`level.statics_near(pos, radius, kinds)`, `level.statics_break(id, dir)`, `level.statics_probe(id)` (the level's
+collision met inside its box), `level.statics_debug(true)`. My Mods' destruction switch stops it.
+
+Not yet: broken pieces do not break again; the fallen models look darker than the lightmapped level around them;
+glass and small things, and the buildings of every level, are the next tracks.
 
 ## My Mods
 
@@ -460,4 +502,10 @@ it and with the pieces lying after; PASS when three props broke to rounds and pi
 line of fire from 10 m shot with the AK-74 as the player sees it until it comes down, then filmed from the side; an F1
 at the root of another (r 0.07-0.18 m first) filmed from the side; a third brought down by `level.trees_fell` onto a
 flesh held by script control 0.55 of its height out, the player beyond it; the frame profiled before, while they fall
-and with them lying; PASS when the first two lie and the third struck the flesh).
+and with them lying; PASS when the first two lie and the third struck the flesh), `destruct:statics` (engine E59, any level with a
+`level.pms`, the save's spot - save `bar`: a wooden or metal pole within 300 m shot with the AK-74 as the player sees it
+until it breaks, filmed from the side as it falls; a wooden fence piece over 1 m shot; an F1 at the foot of a concrete
+slab, a wooden fence or a pole; a lamp shot; a pole broken by `level.statics_break` onto a flesh in its fall line; a
+piece of each fence kind broken by script with `level.statics_probe` before and after - the level's collision across
+its own box, none left; PASS when the pole lies, the F1 broke something, the flesh was struck and no piece left a wall
+of air).

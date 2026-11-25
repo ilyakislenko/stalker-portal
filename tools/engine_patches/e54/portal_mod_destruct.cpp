@@ -27,6 +27,7 @@
 #include "portal_mod_features.h" // portal-mod E55: My Mods' switches
 #include "portal_mod_props.h" // portal-mod E57: breakable props (their update and reset ride on this module's)
 #include "portal_mod_trees.h" // portal-mod E58: falling trees (the same)
+#include "portal_mod_statics.h" // portal-mod E59: poles, fences, lamps and wires (the same)
 #include "Level.h"
 #include "Level_Bullet_Manager.h"
 #include "ParticlesObject.h"
@@ -122,6 +123,9 @@ struct Cfg
     float hole_min_dmg{9.f}, hole_max_thick{0.45f};
     float hole_need[NMAT]{260.f, 160.f, 70.f};
     float hole_r0{0.06f}, hole_r_k{0.0028f}, hole_r_max{0.33f};
+    // E59: a plank fence's piece (portal_mod_statics::thin_at: its kind's thickness, no far face to measure) takes holes
+    // from any round of hole_min_dmg_thin or more, hole_r0_thin + hole_r_k_thin x the damage past the need
+    float hole_min_dmg_thin{1.f}, hole_r0_thin{0.02f}, hole_r_k_thin{0.012f};
     int max_holes{64};
     // E56 dents: a round of at least dent_min_dmg into stone, concrete, brick or wood anywhere (any thickness, one face
     // or two) adds up at the spot - with the rounds before it within the dent's radius + dent_merge on the same face;
@@ -591,6 +595,9 @@ void load_cfg()
     C.hole_r0 = cfg_f(s, "hole_radius_min", C.hole_r0);
     C.hole_r_k = cfg_f(s, "hole_radius_k", C.hole_r_k);
     C.hole_r_max = cfg_f(s, "hole_radius_max", C.hole_r_max);
+    C.hole_min_dmg_thin = cfg_f(s, "hole_min_damage_thin", C.hole_min_dmg_thin); // E59
+    C.hole_r0_thin = cfg_f(s, "hole_radius_min_thin", C.hole_r0_thin);
+    C.hole_r_k_thin = cfg_f(s, "hole_radius_k_thin", C.hole_r_k_thin);
     C.max_holes = (int)cfg_f(s, "max_holes", (float)C.max_holes);
     C.dents = !pSettings->line_exist(s, "dents") || pSettings->r_bool(s, "dents"); // E56
     C.dent_min_dmg = cfg_f(s, "dent_min_damage", C.dent_min_dmg);
@@ -985,18 +992,26 @@ bool hole_contains(const Fvector& p, float k)
 }
 
 // a round of `dmg` into a wall at `point` along `dir`: the wall's thickness behind it, the damage added up at the spot
-void hole_hit(const Fvector& point, const Fvector& dir, float dmg, u8 mat, int pc)
+// (E59: thin > 0 - a plank fence's piece that thick, under 3 cm: no far face to look for; a wall under 6 cm - planks -
+// takes the thin ones' rounds and radii too)
+void hole_hit(const Fvector& point, const Fvector& dir, float dmg, u8 mat, int pc, float thin)
 {
-    if (mat >= NMAT || dmg < C.hole_min_dmg)
+    if (mat >= NMAT || dmg < _min(C.hole_min_dmg, C.hole_min_dmg_thin))
         return;
-    // the far face: a ray on from just inside the wall (the static model has both sides of its faces)
-    collide::rq_result R;
-    Fvector p0;
-    p0.mad(point, dir, 0.012f);
-    if (!Level().ObjectSpace.RayPick(p0, dir, C.hole_max_thick, collide::rqtStatic, R, nullptr) || R.element < 0)
-        return; // thicker than hole_max_thick (or one-sided): chips only
-    const float thick = R.range + 0.012f;
-    if (thick < 0.03f)
+    float thick = thin;
+    if (thin <= 0.f)
+    {
+        // the far face: a ray on from just inside the wall (the static model has both sides of its faces)
+        collide::rq_result R;
+        Fvector p0;
+        p0.mad(point, dir, 0.012f);
+        if (!Level().ObjectSpace.RayPick(p0, dir, C.hole_max_thick, collide::rqtStatic, R, nullptr) || R.element < 0)
+            return; // thicker than hole_max_thick (or one-sided): chips only
+        thick = R.range + 0.012f;
+        if (thick < 0.03f)
+            return;
+    }
+    if (dmg < (thick < 0.06f ? C.hole_min_dmg_thin : C.hole_min_dmg))
         return;
     Fvector c;
     c.mad(point, dir, thick * 0.5f);
@@ -1032,7 +1047,8 @@ void hole_hit(const Fvector& point, const Fvector& dir, float dmg, u8 mat, int p
     if (h->dmg < h->need)
         return;
     const bool opened = h->r <= 0.f;
-    const float rf = _min(C.hole_r_max, C.hole_r0 + C.hole_r_k * (h->dmg - h->need));
+    const bool thin_h = h->thick < 0.06f; // E59: planks (a plank fence's piece, a wall under 6 cm): small, growing with each round
+    const float rf = _min(C.hole_r_max, thin_h ? C.hole_r0_thin + C.hole_r_k_thin * (h->dmg - h->need) : C.hole_r0 + C.hole_r_k * (h->dmg - h->need));
     const float half = h->thick * 0.5f + 0.03f;
     h->r = _sqrt(rf * rf + half * half);
     if (opened)
@@ -2928,6 +2944,8 @@ void bullet_hit(const SBullet& b, u32 tri, const Fvector& point, const Fvector& 
 {
     if (b.pm_destruct > 0.f) // E58: a round on a trunk (the trees' own switch)
         portal_mod_trees::bullet_hit(point, b.dir, tri, b.pm_destruct * (b.max_speed > 1.f ? clampr(b.speed / b.max_speed, 0.2f, 1.f) : 1.f));
+    if (b.pm_destruct > 0.f) // E59: a round on a pole, a fence, a lamp (the same)
+        portal_mod_statics::bullet_hit(point, b.dir, tri, b.pm_destruct * (b.max_speed > 1.f ? clampr(b.speed / b.max_speed, 0.2f, 1.f) : 1.f));
     if (!C.enabled || !portal_mod_feat::enabled(portal_mod_feat::destruct) || b.pm_destruct <= 0.f) // portal-mod E55: My Mods
         return;
     const float sp = b.max_speed > 1.f ? clampr(b.speed / b.max_speed, 0.2f, 1.f) : 1.f;
@@ -2937,8 +2955,10 @@ void bullet_hit(const SBullet& b, u32 tri, const Fvector& point, const Fvector& 
     chips_at(point, normal, b.dir, dmg, mat);
     if (pc < 0 || S.pieces[pc].state == ST_INTACT)
     {
-        hole_hit(point, b.dir, dmg, mat, pc);
-        dent_hit(point, normal, b.dir, dmg, mat, pc, false); // E56: any face, any thickness
+        const float thin = pc < 0 ? portal_mod_statics::thin_at(tri) : 0.f; // E59: a plank fence's piece: holes, no dents
+        hole_hit(point, b.dir, dmg, mat, pc, thin);
+        if (thin <= 0.f)
+            dent_hit(point, normal, b.dir, dmg, mat, pc, false); // E56: any face, any thickness
     }
     if (pc >= 0)
         damage_piece(u16(pc), dmg, b.dir, 1.5f);
@@ -2946,10 +2966,19 @@ void bullet_hit(const SBullet& b, u32 tri, const Fvector& point, const Fvector& 
 
 bool hole_pass(const Fvector& p) { return !S.holes.empty() && hole_contains(p, 0.97f); }
 
+// E59: a broken pole's, fence piece's, lamp's holes and dents go with it (they would hang in the air)
+void forget_marks(const Fbox& box)
+{
+    const auto in = [&box](const Fvector& c) { return box.contains(c); };
+    S.holes.erase(std::remove_if(S.holes.begin(), S.holes.end(), [&in](const Hole& h) { return h.piece < 0 && in(h.c); }), S.holes.end());
+    S.dents.erase(std::remove_if(S.dents.begin(), S.dents.end(), [&in](const Dent& d) { return d.piece < 0 && in(d.c); }), S.dents.end());
+} // (the shaders' lists are made again each frame)
+
 void explosion(const Fvector& pos, float radius, float hit, float impulse)
 {
     portal_mod_props::explosion(pos, radius, hit, impulse); // E57: the props round it (their own switch)
     portal_mod_trees::explosion(pos, radius, hit, impulse); // E58: the trees round it (the same)
+    portal_mod_statics::explosion(pos, radius, hit, impulse); // E59: the poles, fences and lamps round it (the same)
     if (!C.enabled || !portal_mod_feat::enabled(portal_mod_feat::destruct) || radius <= 0.f) // portal-mod E55
         return;
     blast_dents(pos, radius, hit); // E56: the faces round it, on any level
@@ -3178,6 +3207,7 @@ void update()
         update_body();
         portal_mod_props::update(); // E57
         portal_mod_trees::update(); // E58
+        portal_mod_statics::update(); // E59
         return;
     }
     CTimer t;
@@ -3185,6 +3215,7 @@ void update()
     update_body();
     portal_mod_props::update(); // E57
     portal_mod_trees::update(); // E58
+    portal_mod_statics::update(); // E59
     prof::upd = t.GetElapsed_sec() * 1000.f;
 }
 
@@ -3203,12 +3234,14 @@ void shutdown()
     reset();
     portal_mod_props::reset(); // E57: the props' pieces' bodies go before the physics world too
     portal_mod_trees::reset(); // E58: the fallen trees kept, their trunks' boxes go
+    portal_mod_statics::reset(); // E59: the broken ones kept, their bodies go
     loop_fx.clear(); // E57: the level's end destroys every particle system itself
 }
 
 void save_game(LPCSTR sav_path)
 {
     portal_mod_trees::save_game(sav_path); // E58: <save>.sav.trees
+    portal_mod_statics::save_game(sav_path); // E59: <save>.sav.statics
     if (!sav_path || !*sav_path)
         return;
     stash();
@@ -3237,6 +3270,7 @@ void save_game(LPCSTR sav_path)
 void load_game(LPCSTR sav_path)
 {
     portal_mod_trees::load_game(sav_path); // E58
+    portal_mod_statics::load_game(sav_path); // E59
     ++G.gen;
     G.levels.clear();
     portal_mod_props::reset(); // E57: the props come back with the save's objects, their pieces go
@@ -3516,6 +3550,7 @@ static bool cform_with_sink(const Fvector* verts, size_t nv, const CDB::TRI* tri
     out_v.push_back(Fvector{0.f, -9000.f, 0.f});
     out_v.push_back(Fvector{0.02f, -9000.f, 0.f});
     out_v.push_back(Fvector{0.f, -9000.f, 0.02f});
+    portal_mod_statics::append_cform(out_v, out_t); // E59: the triangles cut between poles, fences, lamps
     return true;
 }
 
@@ -3525,6 +3560,7 @@ bool portal_mod_destruct_cform(const Fvector* verts, size_t nv, const CDB::TRI* 
     reset();
     load_cfg();
     g_pm_cform_sink = u32(-1);
+    portal_mod_statics::load_level(nv, nt); // E59: its level.pms (made for these nv, nt)
     if (!C.enabled)
         return cform_with_sink(verts, nv, tris, nt, out_v, out_t); // E58
     string_path fn;
@@ -3569,6 +3605,7 @@ bool portal_mod_destruct_cform(const Fvector* verts, size_t nv, const CDB::TRI* 
         if (!cut[i])
             CopyMemory(&out_t[kept++], reinterpret_cast<const u8*>(tris) + i * sizeof(CDB::TRI), sizeof(CDB::TRI));
     out_t.resize(kept);
+    portal_mod_statics::remap_cform(cut); // E59: the poles' triangles after the cut ones move down
     S.tri_base = (u32)out_t.size();
     const u32 vbase = (u32)out_v.size();
     S.vbase = vbase;
@@ -3603,6 +3640,7 @@ bool portal_mod_destruct_cform(const Fvector* verts, size_t nv, const CDB::TRI* 
     out_v.push_back(Fvector{0.f, -9000.f, 0.f});
     out_v.push_back(Fvector{0.02f, -9000.f, 0.f});
     out_v.push_back(Fvector{0.f, -9000.f, 0.02f});
+    portal_mod_statics::append_cform(out_v, out_t); // E59: the triangles cut between poles, fences, lamps
     S.app_v.clear();
     S.app_v.shrink_to_fit();
     S.loaded = true; // (app_t stays: E54d's rebuild puts the pieces' triangles back when a save is loaded on this level)
@@ -3614,6 +3652,7 @@ bool portal_mod_destruct_cform(const Fvector* verts, size_t nv, const CDB::TRI* 
 void portal_mod_destruct_ib(bool fast, u32 ib, u16* data, u32 count)
 {
     using namespace portal_mod_destruct;
+    portal_mod_statics::on_ib(fast, ib, data, count); // E59: the poles' triangles' indices, as the level has them
     if (!S.loaded)
         return;
     auto it = S.ib_cuts.find(ib_key(fast, ib));

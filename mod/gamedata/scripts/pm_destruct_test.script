@@ -21,6 +21,8 @@
 -- destruct:props  (E57, any level, the save's spot) physics props shot to pieces with the AK-74, an F1 among the rest.
 -- destruct:trees  (E58, any level with trees, the save's spot) a tree felled with the AK-74 at its trunk, another by an F1
 --   at its root, a third brought down on a flesh standing where it falls; filmed as the player sees it and from the side.
+-- destruct:statics  (E59, any level with a level.pms, the save's spot) a pole shot down with the AK-74, a fence piece shot,
+--   an F1 at a concrete slab, a lamp shot, a pole broken onto a flesh in its fall line.
 
 local st = nil
 local DOWN = vector():set(0, -1, 0)
@@ -1844,6 +1846,434 @@ local function trees_stage()
 	return ok and "PASS" or "FAIL"
 end
 
+-- ------------------------------------------------------------------------------------------------------------ E59 statics
+-- destruct:statics (any level with a level.pms, the save's spot): P1 a pole (wooden or metal first) shot with the AK-74
+-- until it breaks (150 rounds at most), filmed from the side as it falls; P2 a fence piece shot (40 rounds at most); P3 an
+-- F1 at the foot of a concrete slab (else a wooden fence, a pole); P4 a lamp shot; P5 a pole broken by
+-- level.statics_break onto a flesh in its fall line. The frame profiled before and while they fall. "STATICS" lines.
+-- PASS when P1 broke and lies, the F1 broke something and P5 struck the flesh.
+local function statics_list(c, r, kinds)
+	local out = {}
+	for rec in string.gmatch(level.statics_near(c, r, kinds or "") or "", "([^;]+);") do
+		local f = {}
+		for x in string.gmatch(rec, "([^|]+)") do
+			f[#f + 1] = x
+		end
+		if #f >= 10 then
+			out[#out + 1] = { id = tonumber(f[1]), kind = f[2], p = v3(tonumber(f[3]), tonumber(f[4]), tonumber(f[5])), h = tonumber(f[6]),
+				hp = tonumber(f[7]), dmg = tonumber(f[8]), state = tonumber(f[9]), d = tonumber(f[10]) }
+		end
+	end
+	return out
+end
+
+local function strace(fmt, ...)
+	trace("STATICS " .. fmt, ...)
+end
+
+local function stat_now(o)
+	for _, q in ipairs(statics_list(o.p, 1.5, o.kind)) do
+		if q.id == o.id then
+			return q
+		end
+	end
+	return o
+end
+
+-- the point to shoot at: a pole a little over its cut, the others their middle
+local function stat_aim(o)
+	if o.kind:find("pole") then
+		return v3(o.p.x, o.p.y + 0.7, o.p.z)
+	end
+	return v3(o.p.x, o.p.y, o.p.z)
+end
+
+-- a walkable spot dist m off with the aim point in plain sight from the eye (the level's first hit within 0.8 m of it)
+local function stat_spot(o, dist, aim)
+	for k = 0, 15 do
+		local a = (o.id % 8) * math.pi / 4 + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * math.pi / 8
+		local q = v3(o.p.x + math.sin(a) * dist, aim.y, o.p.z + math.cos(a) * dist)
+		q.y = ground_at(q)
+		local lv = level.vertex_id(q)
+		if lv < 4294967295 and math.abs(level.vertex_position(lv).y - q.y) < 0.8 and math.abs(q.y - aim.y) < 8 then
+			local e = v3(q.x, q.y + 1.6, q.z)
+			local len = ray(e, aim)
+			local full = e:distance_to(aim)
+			if len and len > full - 0.8 and len < full + 0.3 then
+				return { p = q, lv = lv, a = a, aim = aim }
+			end
+		end
+	end
+	return nil
+end
+
+-- the crosshair on the aim point: the camera's ray meets the level within 0.8 m of it
+local function stat_take_aim(aim)
+	aim_cam(aim)
+	wait(150)
+	local e, d = device().cam_pos, device().cam_dir
+	local rq = level.ray_query(e, d, 60, rq_target.rqtStatic, db.actor)
+	if rq.result then
+		local h = vector():set(e):add(vector():set(d):mul(rq.range))
+		return h:distance_to(aim) < 0.8
+	end
+	return false
+end
+
+local function stat_watch(o, secs, tag)
+	local last = o
+	for i = 1, secs do
+		wait(1000)
+		last = stat_now(o)
+		strace("%s t+%d: state %d, damage %.0f of %.0f; %s", tag, i, last.state, last.dmg, last.hp, level.statics_info())
+		if last.state >= 2 then
+			break
+		end
+	end
+	return last
+end
+
+-- what of the level's collision is where a piece stands (level.statics_probe, E59d: rays across its own box from both
+-- sides; else 8 level rays at 3 heights from 1.2 m round its middle in to it, the ones that meet something within 0.35 m
+-- of it) - a standing piece: most; a broken one: none, else a wall of air stayed where it was
+local function stat_air(o, tag)
+	if level.statics_probe then
+		local h, n = string.match(level.statics_probe(o.id) or "", "(%d+)/(%d+)")
+		h, n = tonumber(h) or 0, tonumber(n) or 0
+		strace("%s %s %d: collision where it stands - %d of %d rays across its box", tag, o.kind, o.id, h, n)
+		return h
+	end
+	local hits, n = 0, 0
+	for _, dy in ipairs({ -0.25, 0, 0.25 }) do
+		for k = 0, 7 do
+			local a = k * math.pi / 4
+			local m = v3(o.p.x, o.p.y + dy * (o.h or 1), o.p.z)
+			local e = v3(m.x + math.sin(a) * 1.2, m.y, m.z + math.cos(a) * 1.2)
+			local d = vector():set(m):sub(e):normalize()
+			local rq = level.ray_query(e, d, 1.6, rq_target.rqtStatic, db.actor)
+			n = n + 1
+			if rq.result and math.abs(rq.range - 1.2) < 0.35 then
+				hits = hits + 1
+			end
+		end
+	end
+	strace("%s %s %d: collision where it stands - %d of %d rays", tag, o.kind, o.id, hits, n)
+	return hits
+end
+
+-- one of `list` (nearest first) with a spot dist m off; `used` marks the ones tried
+local function stat_pick(list, used, dist, ok)
+	for _, o in ipairs(list) do
+		if o.state == 0 and not used[o.id] and (not ok or ok(o)) then
+			used[o.id] = true
+			local s = stat_spot(o, dist, stat_aim(o))
+			if s then
+				return o, s
+			end
+		end
+	end
+	return nil
+end
+
+-- shoots at o from s until it breaks: the rounds it took (nil: it stands)
+local function stat_shoot(o, s, max, tag)
+	local a = db.actor
+	move_to(s.p)
+	wait(1200)
+	aim_cam(s.aim)
+	wait(1200)
+	strace("%s %s %d at %s: %.1f m, hp %.0f; from %s, %.1f m off", tag, o.kind, o.id, vs(o.p), o.h, o.hp, vs(s.p), s.p:distance_to(o.p))
+	local n, miss = 0, 0
+	for i = 1, max do
+		local w = a:active_item()
+		if not w or w:section() ~= "wpn_ak74" then
+			to_slot("wpn_ak74", 2)
+			wait(1500)
+		end
+		reload_if_empty()
+		if stat_now(o).state ~= 0 then
+			break
+		end
+		if not stat_take_aim(s.aim) then
+			miss = miss + 1
+			if miss > 3 then
+				strace("%s the crosshair is off it from here", tag)
+				break
+			end
+		else
+			press(key_bindings.kWPN_FIRE, 60)
+			n = i
+			wait(170)
+			if i % 10 == 0 then
+				local q = stat_now(o)
+				strace("%s round %d: damage %.0f of %.0f", tag, i, q.dmg, q.hp)
+			end
+		end
+	end
+	wait(300)
+	local q = stat_now(o)
+	strace("%s after %d rounds: state %d, damage %.0f of %.0f", tag, n, q.state, q.dmg, q.hp)
+	return q.state ~= 0 and n or nil
+end
+
+local function statics_stage()
+	local a = db.actor
+	local c = a:position()
+	if not level.statics_near then
+		return "FAIL no statics_* (engine before E59)"
+	end
+	strace("level %s at %s: %s", level.name(), vs(c), level.statics_info())
+	portal_mod.give("wpn_ak74")
+	for i = 1, 5 do
+		portal_mod.give("ammo_5.45x39_fmj")
+	end
+	level.statics_debug(true)
+	if level.cine_cam_off then
+		level.cine_cam_off()
+	end
+	local t_ak = time_global() + 6000
+	while not a:object("wpn_ak74") and time_global() < t_ak do
+		wait(200)
+	end
+	to_slot("wpn_ak74", 2)
+	wait(1500)
+	local used = {}
+	local ok1, ok3, ok5 = false, false, false
+	-- P1: a pole by rounds
+	local p1, s1
+	-- (a concrete mast takes a tenth of a round: blasts bring it down, P3 / P5)
+	p1, s1 = stat_pick(statics_list(c, 300, "wood_pole,metal_pole"), used, 10, function(o)
+		return o.hp <= 450
+	end)
+	if not p1 then
+		strace("P1: no wooden or metal pole with a clear line of fire within 300 m")
+	else
+		move_to(s1.p)
+		wait(1200)
+		aim_cam(s1.aim)
+		wait(1500)
+		trace("STATICS profile: nothing broken yet, the pole in view")
+		profile(true)
+		wait(3200)
+		profile(false)
+		local n = stat_shoot(p1, s1, 150, "P1")
+		if n then
+			local fx, fz = p1.p.x - s1.p.x, p1.p.z - s1.p.z
+			local fl = math.max(math.sqrt(fx * fx + fz * fz), 0.01)
+			local side = side_cam(p1, v3(fx / fl, 0, fz / fl))
+			trace("STATICS profile: P1 falling")
+			profile(true)
+			local q = stat_watch(p1, 10, "P1")
+			profile(false)
+			wait(1500)
+			if side and level.cine_cam_off then
+				level.cine_cam_off()
+			end
+			ok1 = q.state >= 2
+		end
+		strace("P1 %s %d: %s", p1.kind, p1.id, ok1 and "BROKE and lies" or "still standing")
+	end
+	-- P2: a wooden fence piece by rounds (rounds pass a chain-link mesh and only chip a concrete slab)
+	local p2, s2
+	for try = 1, 3 do -- (one whose rounds land: boards on a wall's window are "wood_fence" by their texture too)
+		p2, s2 = stat_pick(statics_list(c, 300, "wood_fence"), used, 7, function(o)
+			return o.h >= 1 -- a fence's piece, not a plank on a shed
+		end)
+		if not p2 then
+			break
+		end
+		local n0 = stat_shoot(p2, s2, 4, "P2 try " .. try)
+		if n0 or stat_now(p2).dmg > 0 then
+			break
+		end
+		strace("P2 %s %d: 4 rounds did nothing - another", p2.kind, p2.id)
+	end
+	if not p2 then
+		strace("P2: no wooden fence piece with a clear line of fire")
+	else
+		local air0 = stat_air(p2, "P2 before")
+		local n = stat_shoot(p2, s2, 40, "P2")
+		if n then
+			local q = stat_watch(p2, 6, "P2")
+			strace("P2 %s %d: broke after %d rounds, state %d", p2.kind, p2.id, n, q.state)
+			wait(1500)
+			local air1 = stat_air(p2, "P2 after")
+			strace("P2 collision left where it stood: %d of %d before -> %s", air1, air0, air1 <= 2 and "none (ok)" or "A WALL OF AIR")
+		end
+		wait(1500)
+	end
+	-- P3: an F1 at the foot of a concrete slab (a wooden fence, a pole)
+	local p3, s3
+	for _, kinds in ipairs({ "concrete_fence", "wood_fence", "pole" }) do
+		p3, s3 = stat_pick(statics_list(c, 300, kinds), used, 14, function(o)
+			return o.hp <= 180
+		end)
+		if p3 then
+			break
+		end
+	end
+	if not p3 then
+		strace("P3: nothing with a spot to watch from")
+	else
+		move_to(s3.p)
+		wait(1200)
+		local dx, dz = s3.p.x - p3.p.x, s3.p.z - p3.p.z
+		local dl = math.max(math.sqrt(dx * dx + dz * dz), 0.01)
+		local gp = v3(p3.p.x + dx / dl * 0.7, 0, p3.p.z + dz / dl * 0.7)
+		gp.y = ground_at(v3(gp.x, p3.p.y + 1, gp.z)) + 0.25
+		if not side_cam(p3, v3(-dx / dl, 0, -dz / dl)) then
+			aim_cam(stat_aim(p3))
+		end
+		wait(2000)
+		local air0 = not p3.kind:find("pole") and stat_air(p3, "P3 before")
+		local b0 = tonumber(level.statics_info():match("broken=(%d+)") or 0)
+		local lv = level.vertex_id(gp)
+		if lv >= 4294967295 then
+			lv = a:level_vertex_id()
+		end
+		local se = alife():create("grenade_f1", gp, lv, a:game_vertex_id())
+		local o
+		local t_end = time_global() + 3000
+		while se and not o and time_global() < t_end do
+			coroutine.yield()
+			o = level.object_by_id(se.id)
+		end
+		if o then
+			strace("P3 F1 spawned at %s by %s %d (hp %.0f)", vs(o:position()), p3.kind, p3.id, p3.hp)
+			pcall(function() o:explode(0) end)
+		else
+			strace("P3 F1 NOT SPAWNED at %s", vs(gp))
+		end
+		trace("STATICS profile: P3 the blast")
+		profile(true)
+		local q = stat_watch(p3, 7, "P3")
+		profile(false)
+		wait(1500)
+		local b = tonumber(level.statics_info():match("broken=(%d+)") or 0) - b0
+		ok3 = b > 0
+		strace("P3 %s %d: state %d; the F1 broke %d", p3.kind, p3.id, q.state, b)
+		if air0 and q.state ~= 0 then
+			local air1 = stat_air(p3, "P3 after")
+			strace("P3 collision left where it stood: %d of %d before -> %s", air1, air0, air1 <= 2 and "none (ok)" or "A WALL OF AIR")
+		end
+		if level.cine_cam_off then
+			level.cine_cam_off()
+		end
+	end
+	-- P4: a lamp by rounds
+	local p4, s4 = stat_pick(statics_list(c, 300, "lamp"), used, 8)
+	if not p4 then
+		strace("P4: no lamp with a clear line of fire")
+	else
+		local n = stat_shoot(p4, s4, 12, "P4")
+		local q = stat_watch(p4, 4, "P4")
+		strace("P4 lamp %d: %s, state %d", p4.id, n and ("broke after " .. n .. " rounds") or "stands", q.state)
+	end
+	-- P5: a pole broken onto a flesh in its fall line, the player beyond it on the same line
+	local p5, s5
+	for _, o in ipairs(statics_list(c, 300, "pole")) do
+		if o.state == 0 and not used[o.id] and o.h >= 4 then
+			used[o.id] = true
+			local s = stat_spot(o, o.h + 6, stat_aim(o))
+			if s then
+				p5, s5 = o, s
+				break
+			end
+		end
+	end
+	if not p5 then
+		strace("P5: no pole with room before it")
+	else
+		local dx, dz = s5.p.x - p5.p.x, s5.p.z - p5.p.z
+		local dl = math.max(math.sqrt(dx * dx + dz * dz), 0.01)
+		local dir = v3(dx / dl, 0, dz / dl)
+		move_to(s5.p)
+		wait(1000)
+		local fp = v3(p5.p.x + dir.x * p5.h * 0.6, 0, p5.p.z + dir.z * p5.h * 0.6)
+		fp.y = ground_at(v3(fp.x, p5.p.y + 2, fp.z))
+		local lv = level.vertex_id(fp)
+		local se = lv < 4294967295 and alife():create("flesh_normal", fp, lv, a:game_vertex_id())
+		local o
+		local t_end = time_global() + 4000
+		while se and not o and time_global() < t_end do
+			coroutine.yield()
+			o = level.object_by_id(se.id)
+		end
+		if o then
+			pcall(function()
+				o:script(true, "pm_destruct_test")
+			end)
+		end
+		if not side_cam(p5, dir) then
+			aim_cam(fp)
+		end
+		wait(1200)
+		local c0 = tonumber(level.statics_info():match("crushed=(%d+)") or 0)
+		strace("P5 %s %d (%.1f m, hp %.0f) comes down on %s at %s", p5.kind, p5.id, p5.h, p5.hp, o and o:name() or "NOTHING", o and vs(o:position()) or "-")
+		trace("STATICS profile: P5 falling")
+		profile(true)
+		level.statics_break(p5.id, dir)
+		local q = stat_watch(p5, 9, "P5")
+		profile(false)
+		wait(2000)
+		local hit = tonumber(level.statics_info():match("crushed=(%d+)") or 0) - c0
+		local still = se and level.object_by_id(se.id)
+		strace("P5 %d: state %d, struck %d, the flesh %s (health %.2f)", p5.id, q.state, hit, still and still:alive() and "alive" or "dead",
+			still and still.health or 0)
+		ok5 = hit > 0
+		if level.cine_cam_off then
+			level.cine_cam_off()
+		end
+	end
+	-- what broke, in view
+	if p1 and s1 then
+		move_to(s1.p)
+		wait(1500)
+		aim_cam(v3(p1.p.x, p1.p.y, p1.p.z))
+		wait(1500)
+		trace("STATICS profile: the broken pole")
+		profile(true)
+		wait(3200)
+		profile(false)
+	end
+	-- P6 (E59d): no wall of air - a piece of each fence kind (the nearest standing one over 1 m) broken by
+	-- level.statics_break, the level's collision across its own box before and after (the user: "the collision stays
+	-- where it stood - the air is as hard as a wall")
+	local ok6, n6 = true, 0
+	if level.statics_probe then
+		for _, kind in ipairs({ "concrete_fence", "mesh_fence", "wood_fence" }) do
+			local pick
+			for _, o in ipairs(statics_list(c, 300, kind)) do
+				if o.state == 0 and not used[o.id] and o.h >= 1 then
+					pick = o
+					break
+				end
+			end
+			if pick then
+				used[pick.id] = true
+				local h0 = stat_air(pick, "P6 before")
+				local dir = vector():set(pick.p):sub(a:position())
+				dir.y = 0
+				dir:normalize()
+				level.statics_break(pick.id, dir)
+				wait(3000)
+				local h1 = stat_air(pick, "P6 after")
+				local good = h0 >= 6 and h1 <= 1
+				strace("P6 %s %d at %s (%.1f m): %d -> %d %s", kind, pick.id, vs(pick.p), pick.h, h0, h1,
+					good and "(gone with it)" or h0 < 6 and "(little collision to begin with)" or "A WALL OF AIR LEFT")
+				ok6 = ok6 and (good or h0 < 6)
+				n6 = n6 + 1
+			else
+				strace("P6 no standing %s over 1 m within 300 m", kind)
+			end
+		end
+	end
+	local ok = (ok1 or not p1) and ok3 and ok5 and ok6
+	strace("P1 %s, P3 %s, P5 %s, P6 %s (%d kinds); %s -> %s", ok1 and "down" or p1 and "standing" or "none here", ok3 and "broke" or "nothing",
+		ok5 and "struck" or "missed", ok6 and "no wall of air" or "A WALL OF AIR", n6, level.statics_info(), ok and "PASS" or "FAIL")
+	return ok and "PASS" or "FAIL"
+end
+
 local function run()
 	st.t0 = time_global()
 	get_console():execute("g_god on") -- lab only: the player's own rockets and falling slabs do not end the take
@@ -1859,6 +2289,9 @@ local function run()
 	end
 	if st.part == "trees" then
 		return trees_stage() -- E58
+	end
+	if st.part == "statics" then
+		return statics_stage() -- E59
 	end
 	local t = info("start")
 	st.tall0 = t.tall
