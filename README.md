@@ -44,6 +44,12 @@ Portal 2's mechanics into the Zone.
   bottles, cans, barrels and the other loose things lying about on every level break apart under rounds, blasts and hard
   landings into pieces of their own surface that fly, clatter, lie a while and sink away (a stash box's loot is
   handed to the game's own death callback, not yet seen in a take). Wood takes rounds, metal mostly blasts; a blast does not reach through a wall or a floor.
+- **Falling trees** (engine patch E58): every tree whose trunk is in the level's collision - 316 on the Army
+  Warehouses, 425 on Agroprom - takes rounds and blasts by its trunk's thickness: a thin pine goes down to 25 rounds of
+  an AK-74 or an F1 at its root, a big willow only to heavy blasts. It turns over its root away from the shots, faster and
+  faster, until its trunk or its crown meets the ground, a building or another tree (it may hang on a neighbour),
+  bounces once and lies there; what it falls on is hit by its weight and speed - a flesh under a pine's branches dies.
+  Fallen trees stay with the saved game.
 
 Work in progress. The full log of decisions, engine facts and pitfalls is in [MODLOG.md](MODLOG.md).
 
@@ -360,6 +366,33 @@ its pieces gone); the game's own breakable boxes break as before, into their own
 when it breaks is the game's own death callback, not yet seen in a take. The F1 distances above come from the formula: in the
 lab takes every rifle target broke (6 of 6 twice), an F1 has not yet gone off by a prop since the rays went in.
 
+### Falling trees (engine E58)
+
+A tree is an MU instance of the level (an FLOD and its parts with `flora\` shaders, drawn instanced by its own matrix);
+its trunk is found in `level.cform` (`materials\tree_trunk`): the plane 0.9 m over its root cuts those triangles, the
+cut chain round the root gives the trunk's axis and its radius (a pine's trunk is one tall cone of 14 triangles, a big
+willow's a hull of hundreds; the radii match the trunks' own meshes to 10 %). Its collision is that piece and the loose
+ones (branches, the crown's bush hull) nearest its trunk in its box. Trees with no trunk in the collision - bushes,
+saplings, 226 small ones on the Army Warehouses - are left alone (rounds pass through them anyway). Hit points
+(`[pm_trees]` in `config/portal_mod/pm_destruct.ltx`): 5300 x r2 (r 0.12 m 76, r 0.27 m 385, past r 0.48 m 1200); an
+AK-74 round on the trunk below 2.5 m does 3 (the destruction's `pm_destruct` of the ammo; higher up, in the branches,
+15 %), a blast 110 x its hit x (1 - d / radius)^1.5 x the share of two rays from it that reach the trunk (through crowns,
+not through walls) - an F1 0.8 m from a pine's root did 192. At 70 % it creaks, at its hit points it cracks and comes
+down: its collision triangles leave the static model, the renderer draws it by a new matrix each frame, and it turns over
+its root like a rod (w' = 1.5 g / L sin th) away from the shots or the blast; four points along the trunk and two in the
+crown sweep their arcs by rays - the crown's lower branches keep it off a slope - and the first hit stops it (a pine of
+9 m lands in 2.9 s, one of 16.5 m in 3.6 s at 19 m/s at its top). Whatever stands under the trunk or the crown when it
+passes faster than 2 m/s is struck (`crush_*`: half its mass up to 3 t, 0.5 m v2, half that under the branches; past
+6000 J it kills whatever the outfit); physics objects are pushed. Crash and thud sounds, leaves and splinters where it
+lands; a fallen trunk is a static box. Fallen trees stay across level changes and with the saved game
+(`<save>.sav.trees`). Its cost: building the trees takes 0.15-0.2 s once a level is loaded; the frame was 10.4-11.1 ms
+before any tree fell, 9.3-10.7 ms while they fell and 9.6-9.9 ms with three lying (the Army Warehouses, trees06).
+`level.trees_info()`, `level.trees_near(pos, radius)`, `level.trees_fell(id, dir)`, `level.trees_debug(true)` (or
+`debug = true`: a log line for each hit). My Mods' destruction switch stops it.
+
+Not yet: poles, fences and lamps (static geometry of the level, the next step); a fallen tree does not break apart or
+roll, and a tree hung on a neighbour stays leaning; trees with no trunk in the collision stand.
+
 ## My Mods
 
 The main menu has a **My Mods** button (between Save and Options). It opens a window with a switch for each mod. Apply
@@ -422,4 +455,9 @@ of the wall and the frame profiled at the same view before and after), `destruct
 props of different models over 0.5 m shot with an AK-74 as the player sees it, twelve rounds each, each round only once
 the camera's own ray (from `device().cam_pos`) meets the prop at the crosshair and 6 cm round it - another spot when it
 does not; an F1 on the floor among the most props in plain sight of each other, the frame profiled at that view before
-it and with the pieces lying after; PASS when three props broke to rounds and pieces were made).
+it and with the pieces lying after; PASS when three props broke to rounds and pieces were made), `destruct:trees`
+(engine E58, any level with trees, the save's spot - save `military`: the nearest thin tree within 250 m with a clear
+line of fire from 10 m shot with the AK-74 as the player sees it until it comes down, then filmed from the side; an F1
+at the root of another (r 0.07-0.18 m first) filmed from the side; a third brought down by `level.trees_fell` onto a
+flesh held by script control 0.55 of its height out, the player beyond it; the frame profiled before, while they fall
+and with them lying; PASS when the first two lie and the third struck the flesh).

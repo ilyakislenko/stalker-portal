@@ -19,6 +19,8 @@
 -- destruct:holes  only S0;  destruct:chips  only S1;  destruct:rpg  only S2-S4;  destruct:scene  only S5;  destruct:rocket  one rocket;
 -- destruct:here  (E56, any level, the save's spot) dents from the AK-74, the SVD and an F1 in a wall.  Logs "DESTRUCT" lines.
 -- destruct:props  (E57, any level, the save's spot) physics props shot to pieces with the AK-74, an F1 among the rest.
+-- destruct:trees  (E58, any level with trees, the save's spot) a tree felled with the AK-74 at its trunk, another by an F1
+--   at its root, a third brought down on a flesh standing where it falls; filmed as the player sees it and from the side.
 
 local st = nil
 local DOWN = vector():set(0, -1, 0)
@@ -1415,6 +1417,433 @@ local function props_stage()
 	return ok and "PASS" or "FAIL"
 end
 
+-- ------------------------------------------------------------------------------------------------------------ E58 trees
+-- destruct:trees: T1 a tree with a thin trunk (0.06-0.16 m) shot at 1.2 m with the AK-74 as the player sees it until it
+-- comes down (90 rounds at most), watched to rest; T2 an F1 set off 0.7 m from another tree's root, filmed from the side;
+-- T3 a third tree brought down by level.trees_fell onto a flesh between it and the player. The frame profiled before and
+-- while they fall. PASS when T1 and T2 lie and T3 struck the flesh.
+local function trees_list(c, r)
+	local out = {}
+	for rec in string.gmatch(level.trees_near(c, r) or "", "([^;]+);") do
+		local f = {}
+		for x in string.gmatch(rec, "([^|]+)") do
+			f[#f + 1] = x
+		end
+		if #f >= 10 then
+			out[#out + 1] = { id = tonumber(f[1]), p = v3(tonumber(f[2]), tonumber(f[3]), tonumber(f[4])), h = tonumber(f[5]), r = tonumber(f[6]),
+				hp = tonumber(f[7]), dmg = tonumber(f[8]), state = tonumber(f[9]), d = tonumber(f[10]) }
+		end
+	end
+	return out
+end
+
+local function ttrace(fmt, ...)
+	trace("TREES " .. fmt, ...)
+end
+
+local function tree_now(t)
+	for _, q in ipairs(trees_list(t.p, 1.5)) do
+		if q.id == t.id then
+			return q
+		end
+	end
+	return t
+end
+
+-- from e towards aim: the range at which the ray meets the tree's trunk when nothing but the tree's own crown hull
+-- (materials\bush - rounds pass it, ray_query stops at it) stands between; nil when anything else does
+local function ray_to_trunk(e, aim, t)
+	local d = vector():sub(aim, e)
+	local len = d:magnitude()
+	d:normalize()
+	local crown = math.max(2.5, t.h * 0.2)
+	local from, gone = vector():set(e), 0
+	for k = 1, 8 do
+		local rq = level.ray_query(from, d, len + 2 - gone, rq_target.rqtStatic, db.actor)
+		if not rq.result then
+			return nil
+		end
+		local h = vector():set(from):add(vector():set(d):mul(rq.range))
+		local off = math.sqrt((h.x - t.p.x) ^ 2 + (h.z - t.p.z) ^ 2)
+		gone = gone + rq.range
+		if off < t.r + 0.3 then
+			return gone, h
+		end
+		if off > crown then
+			return nil
+		end
+		gone = gone + 0.05
+		from = vector():set(h):add(vector():set(d):mul(0.05))
+	end
+	return nil
+end
+
+-- pt seen from cp: nothing of the level between but the tree's own crown hull
+local function seen_from(cp, pt, t)
+	local d = vector():sub(pt, cp)
+	local len = d:magnitude()
+	d:normalize()
+	local from, gone = vector():set(cp), 0
+	for k = 1, 8 do
+		local rq = level.ray_query(from, d, len - gone, rq_target.rqtStatic, db.actor)
+		if not rq.result or gone + rq.range >= len - 0.5 then
+			return true
+		end
+		local h = vector():set(from):add(vector():set(d):mul(rq.range))
+		if not t or math.sqrt((h.x - t.p.x) ^ 2 + (h.z - t.p.z) ^ 2) > math.max(2.5, t.h * 0.2) then
+			return false
+		end
+		gone = gone + rq.range + 0.05
+		from = vector():set(h):add(vector():set(d):mul(0.05))
+	end
+	return false
+end
+
+-- a walkable spot dist m from the tree with its trunk at 1.2 m in plain sight from the eye (nothing of the level
+-- between but its own crown); bearings tried from `prefer` round
+local function tree_spot(t, dist, prefer)
+	for k = 0, 15 do
+		local a = (prefer or 0) + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * math.pi / 8
+		local q = v3(t.p.x + math.sin(a) * dist, t.p.y, t.p.z + math.cos(a) * dist)
+		q.y = ground_at(q)
+		local lv = level.vertex_id(q)
+		if lv < 4294967295 and math.abs(level.vertex_position(lv).y - q.y) < 0.8 and math.abs(q.y - t.p.y) < 4 then
+			local e = v3(q.x, q.y + 1.6, q.z)
+			local aim = v3(t.p.x, t.p.y + 1.2, t.p.z)
+			local len = ray_to_trunk(e, aim, t)
+			if len and math.abs(len - (e:distance_to(aim) - t.r)) < 0.35 then
+				return { p = q, lv = lv, a = a, aim = aim }
+			end
+		end
+	end
+	return nil
+end
+
+-- the crosshair on the trunk: the camera's ray meets the level within the trunk's radius of its axis, below 2.2 m
+local function aim_trunk(t)
+	for _, up in ipairs({ 1.2, 0.9, 1.5 }) do
+		aim_cam(v3(t.p.x, t.p.y + up, t.p.z))
+		wait(200)
+		local e, d = device().cam_pos, device().cam_dir
+		local len, h = ray_to_trunk(e, vector():set(e):add(vector():set(d):mul(40)), t)
+		if len and h.y - t.p.y < 2.2 then
+			return true
+		end
+	end
+	return false
+end
+
+local function watch_tree(t, secs, tag)
+	local last = t
+	for i = 1, secs do
+		wait(1000)
+		last = tree_now(t)
+		ttrace("%s t+%d: state %d, damage %.0f of %.0f; %s", tag, i, last.state, last.dmg, last.hp, level.trees_info())
+		if last.state == 2 then
+			break
+		end
+	end
+	return last
+end
+
+-- a side view of a tree falling along dir: the cine camera 20-38 m off across the fall, no other tree within 7 m of it,
+-- the root, the trunk's middle, its top and the fall line (half and 0.8 of its height along dir) in plain sight
+local function side_cam(t, dir)
+	local mid = v3(t.p.x + dir.x * t.h * 0.35, t.p.y + 3, t.p.z + dir.z * t.h * 0.35)
+	local function along(f, up)
+		local q = v3(t.p.x + dir.x * t.h * f, 0, t.p.z + dir.z * t.h * f)
+		q.y = ground_at(q) + up
+		return q
+	end
+	local pts = { v3(t.p.x, t.p.y + 1.5, t.p.z), v3(t.p.x, t.p.y + t.h * 0.5, t.p.z), v3(t.p.x, t.p.y + t.h * 0.8, t.p.z), along(0.5, 1.2),
+		along(0.8, 1.2) }
+	local fallback
+	for _, dist in ipairs({ 26, 32, 20, 38 }) do
+		for _, sgn in ipairs({ 1, -1 }) do
+			local cp = v3(mid.x + dir.z * sgn * dist, 0, mid.z - dir.x * sgn * dist)
+			cp.y = ground_at(cp) + 2.2
+			if seen_from(cp, mid, t) then
+				fallback = fallback or cp
+				local ok = #trees_list(cp, 7) == 0
+				for _, q in ipairs(pts) do
+					ok = ok and seen_from(cp, q, t)
+				end
+				if ok then
+					cam(cp, mid, 62)
+					ttrace("side camera %.0f m off at %s: the tree, its top and its fall line in sight", dist, vs(cp))
+					return true
+				end
+			end
+		end
+	end
+	if fallback then
+		cam(fallback, mid, 62)
+		ttrace("side camera at %s: only the trunk's middle in sight", vs(fallback))
+		return true
+	end
+	return false
+end
+
+local function trees_stage()
+	local a = db.actor
+	local c = a:position()
+	if not level.trees_near then
+		return "FAIL no trees_* (engine before E58)"
+	end
+	ttrace("level %s at %s: %s", level.name(), vs(c), level.trees_info())
+	portal_mod.give("wpn_ak74")
+	for i = 1, 4 do
+		portal_mod.give("ammo_5.45x39_fmj")
+	end
+	level.trees_debug(true)
+	local all = trees_list(c, 250) -- nearest first; move_to takes the player there
+	local used = {}
+	local none = { p = v3(0, -999, 0), h = 0 }
+	local function pick(rmin, rmax, away_from)
+		for _, t in ipairs(all) do
+			if t.state == 0 and t.r >= rmin and t.r <= rmax and t.h >= 6 and not used[t.id] then
+				local far = true
+				for _, u in ipairs(away_from or {}) do
+					far = far and t.p:distance_to(u.p) > u.h + 6
+				end
+				if far then
+					return t
+				end
+			end
+		end
+	end
+	ttrace("%d trees within 250 m", #all)
+	if #all == 0 then
+		return "FAIL no trees near"
+	end
+	if level.cine_cam_off then
+		level.cine_cam_off()
+	end
+	-- the AK given above comes through alife a few frames later: to the slot once it is in the backpack
+	local t_ak = time_global() + 6000
+	while not a:object("wpn_ak74") and time_global() < t_ak do
+		wait(200)
+	end
+	to_slot("wpn_ak74", 2)
+	wait(1500)
+	local w = a:active_item()
+	ttrace("in hands: %s, %d rounds in it", w and w:section() or "nothing", w and w:get_ammo_in_magazine() or 0)
+	-- T1: rounds
+	local t1, s1
+	for _, rr in ipairs({ { 0.06, 0.16 }, { 0.06, 0.22 } }) do
+		for n = 1, 6 do
+			local t = pick(rr[1], rr[2])
+			if not t then
+				break
+			end
+			used[t.id] = true
+			s1 = tree_spot(t, 10)
+			if s1 then
+				t1 = t
+				break
+			end
+		end
+		if t1 then
+			break
+		end
+	end
+	local ok1, ok2, ok3 = false, false, false
+	if not t1 then
+		ttrace("T1: no thin tree with a clear line of fire")
+	else
+		move_to(s1.p)
+		wait(1200)
+		aim_cam(s1.aim)
+		wait(1500)
+		trace("TREES profile: nothing down yet, the tree in view")
+		profile(true)
+		wait(3200)
+		profile(false)
+		ttrace("T1 tree %d at %s: r %.2f m, %.1f m tall, hp %.0f; from %s", t1.id, vs(t1.p), t1.r, t1.h, t1.hp, vs(s1.p))
+		local n, miss = 0, 0
+		for i = 1, 90 do
+			local w = a:active_item()
+			if not w or w:section() ~= "wpn_ak74" then
+				to_slot("wpn_ak74", 2)
+				wait(1500)
+			end
+			reload_if_empty()
+			if tree_now(t1).state ~= 0 then
+				break
+			end
+			if not aim_trunk(t1) then
+				miss = miss + 1
+				if miss > 3 then
+					ttrace("T1 the crosshair is off the trunk from here")
+					break
+				end
+			else
+				press(key_bindings.kWPN_FIRE, 60)
+				n = i
+				wait(160)
+				if i % 10 == 0 then
+					local q = tree_now(t1)
+					ttrace("T1 round %d: damage %.0f of %.0f", i, q.dmg, q.hp)
+				end
+			end
+		end
+		local q = tree_now(t1)
+		ttrace("T1 after %d rounds: state %d, damage %.0f of %.0f", n, q.state, q.dmg, q.hp)
+		if q.state ~= 0 then
+			-- it falls away from the rounds: filmed from the side (the player's own view was the shooting)
+			local fx, fz = t1.p.x - s1.p.x, t1.p.z - s1.p.z
+			local fl = math.max(math.sqrt(fx * fx + fz * fz), 0.01)
+			local side = q.state == 1 and side_cam(t1, v3(fx / fl, 0, fz / fl))
+			trace("TREES profile: T1 falling")
+			profile(true)
+			q = watch_tree(t1, 9, "T1")
+			profile(false)
+			wait(1500)
+			if side and level.cine_cam_off then
+				level.cine_cam_off()
+			end
+		end
+		ok1 = q.state == 2
+		ttrace("T1 tree %d: %s after %d rounds", t1.id, ok1 and "DOWN" or "still standing", n)
+	end
+	-- T2: an F1 at the root of another tree
+	local t2, s2
+	for _, rr in ipairs({ { 0.07, 0.18 }, { 0.07, 0.3 } }) do
+		for n = 1, 8 do
+			local t = pick(rr[1], rr[2], { t1 or none })
+			if not t then
+				break
+			end
+			used[t.id] = true
+			s2 = tree_spot(t, 14)
+			if s2 then
+				t2 = t
+				break
+			end
+		end
+		if t2 then
+			break
+		end
+	end
+	if not t2 then
+		ttrace("T2: no tree with a spot to watch from")
+	else
+		move_to(s2.p)
+		wait(1200)
+		-- the F1 on the ground 0.7 m from the trunk on the player's side
+		local dx, dz = s2.p.x - t2.p.x, s2.p.z - t2.p.z
+		local dl = math.max(math.sqrt(dx * dx + dz * dz), 0.01)
+		local gp = v3(t2.p.x + dx / dl * (t2.r + 0.7), 0, t2.p.z + dz / dl * (t2.r + 0.7))
+		gp.y = ground_at(gp) + 0.25
+		local dir = v3(-dx / dl, 0, -dz / dl) -- it should fall away from the blast
+		if not side_cam(t2, dir) then
+			aim_cam(v3(t2.p.x, t2.p.y + 3, t2.p.z))
+		end
+		wait(2000)
+		local lv = level.vertex_id(gp)
+		if lv >= 4294967295 then
+			lv = a:level_vertex_id() -- no AI node by the tree: the grenade only needs a valid one, its place is gp
+		end
+		local se = alife():create("grenade_f1", gp, lv, a:game_vertex_id())
+		local o
+		local t_end = time_global() + 3000
+		while se and not o and time_global() < t_end do
+			coroutine.yield()
+			o = level.object_by_id(se.id)
+		end
+		if o then
+			ttrace("T2 F1 spawned at %s by tree %d (r %.2f m, %.1f m, hp %.0f)", vs(o:position()), t2.id, t2.r, t2.h, t2.hp)
+			pcall(function() o:explode(0) end)
+		else
+			ttrace("T2 F1 NOT SPAWNED at %s", vs(gp))
+		end
+		local q = watch_tree(t2, 9, "T2")
+		wait(1500)
+		ok2 = q.state == 2
+		ttrace("T2 tree %d: %s", t2.id, ok2 and "DOWN" or "still standing")
+		if level.cine_cam_off then
+			level.cine_cam_off()
+		end
+	end
+	-- T3: a flesh where the third tree falls, the player beyond it on the same line (the flesh comes at him along it)
+	local t3, s3
+	for n = 1, 8 do
+		local t = pick(0.1, 0.4, { t1 or none, t2 or none })
+		if not t then
+			break
+		end
+		used[t.id] = true
+		s3 = tree_spot(t, t.h + 7)
+		if s3 then
+			t3 = t
+			break
+		end
+	end
+	if not t3 then
+		ttrace("T3: no tree with room before it")
+	else
+		local dx, dz = s3.p.x - t3.p.x, s3.p.z - t3.p.z
+		local dl = math.max(math.sqrt(dx * dx + dz * dz), 0.01)
+		local dir = v3(dx / dl, 0, dz / dl)
+		move_to(s3.p)
+		wait(1000)
+		local fp = v3(t3.p.x + dir.x * t3.h * 0.55, 0, t3.p.z + dir.z * t3.h * 0.55)
+		fp.y = ground_at(fp)
+		local lv = level.vertex_id(fp)
+		local se = lv < 4294967295 and alife():create("flesh_normal", fp, lv, a:game_vertex_id())
+		local o
+		local t_end = time_global() + 4000
+		while se and not o and time_global() < t_end do
+			coroutine.yield()
+			o = level.object_by_id(se.id)
+		end
+		if o then
+			pcall(function()
+				o:script(true, "pm_destruct_test")
+			end)
+		end
+		if not side_cam(t3, dir) then
+			aim_cam(fp)
+		end
+		wait(1200)
+		local c0 = tonumber(level.trees_info():match("crushed=(%d+)") or 0)
+		ttrace("T3 tree %d (r %.2f m, %.1f m) comes down on %s at %s (the player %.1f m off)", t3.id, t3.r, t3.h, o and o:name() or "NOTHING",
+			o and vs(o:position()) or "-", s3.p:distance_to(t3.p))
+		trace("TREES profile: T3 falling, filmed from the side")
+		profile(true)
+		level.trees_fell(t3.id, dir)
+		local q = watch_tree(t3, 9, "T3")
+		profile(false)
+		if o then
+			ttrace("T3 the flesh at %s, %.1f m off the fall line's root", vs(o:position()), o:position():distance_to(t3.p))
+		end
+		wait(2000)
+		local hit = tonumber(level.trees_info():match("crushed=(%d+)") or 0) - c0
+		local still = se and level.object_by_id(se.id)
+		ttrace("T3 tree %d: state %d, struck %d, the flesh %s (health %.2f)", t3.id, q.state, hit, still and still:alive() and "alive" or "dead",
+			still and still.health or 0)
+		ok3 = q.state == 2 and hit > 0
+		if level.cine_cam_off then
+			level.cine_cam_off()
+		end
+	end
+	-- the fallen trees in view
+	if t1 and s1 then
+		move_to(s1.p)
+		wait(1500)
+		aim_cam(v3(t1.p.x, t1.p.y + 1, t1.p.z))
+		wait(1500)
+		trace("TREES profile: the fallen trees")
+		profile(true)
+		wait(3200)
+		profile(false)
+	end
+	local ok = ok1 and ok2 and ok3
+	ttrace("T1 %s, T2 %s, T3 %s; %s -> %s", ok1 and "down" or "standing", ok2 and "down" or "standing", ok3 and "struck" or "missed",
+		level.trees_info(), ok and "PASS" or "FAIL")
+	return ok and "PASS" or "FAIL"
+end
+
 local function run()
 	st.t0 = time_global()
 	get_console():execute("g_god on") -- lab only: the player's own rockets and falling slabs do not end the take
@@ -1427,6 +1856,9 @@ local function run()
 	end
 	if st.part == "props" then
 		return props_stage() -- E57
+	end
+	if st.part == "trees" then
+		return trees_stage() -- E58
 	end
 	local t = info("start")
 	st.tall0 = t.tall

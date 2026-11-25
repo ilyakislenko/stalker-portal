@@ -268,3 +268,37 @@ knock_glass             = material\glass\glass_fall03hl, material\glass\glass_fa
 knock_plastic           = material\barrel\collide\barrel_1, material\barrel\collide\barrel_2
 knock_cloth             = material\human\collide\clothes2, material\human\collide\clothes3
 knock_stone             = ambient\rnd_outdoor\rnd_rock2
+
+; portal-mod E58: falling trees (xrGame/portal_mod_trees.cpp). A tree is an MU instance of the level with flora shaders
+; and a trunk in level.cform (materials\tree_trunk); its hit points come from the trunk's cross-section 0.9 m up.
+[pm_trees]
+enabled                 = true
+debug                   = false      ; a log line for each hit on a tree (level.trees_debug(true))
+hp_k                    = 5300       ; hit points per m2 of the trunk's section: r 0.12 m (a pine) 76 - 25 rounds of an AK-74, the minigun 6; r 0.27 m 385
+hp_min                  = 25
+hp_max                  = 1200       ; r 0.48 m and more: only big blasts
+cut_h                   = 2.5        ; m over the root: rounds there count fully
+high_k                  = 0.15       ; higher up (the crown, the branches) this much
+blast_k                 = 110        ; a blast: blast_k x its hit x (1 - d / radius)^blast_pow x the share of 2 rays that reach the trunk
+blast_pow               = 1.5
+blast_cover             = 0          ; the share when neither ray reaches it
+min_h                   = 3          ; m: lower ones stay (bushes)
+density                 = 800        ; kg/m3, green wood
+taper                   = 0.55       ; mass = density x pi r2 x the trunk's height x taper
+w0_shot                 = 0.08       ; rad/s it starts turning with when rounds bring it down
+w0_blast                = 0.9        ; rad/s at most from a blast next to it
+bounce                  = 0.18       ; of its speed back up when it lands (once)
+crush_speed             = 2          ; m/s: the trunk slower than this at a creature does not hurt it
+crush_k                 = 5e-4       ; power per J of 0.5 m v2 (m: half its mass, at most crush_mass)
+crush_lethal            = 6000       ; J: past this it kills whatever the outfit or rank
+crush_reach             = 0.35       ; m past the trunk's bark (its branches)
+crush_mass              = 3000
+push_k                  = 0.6        ; impulse per kg m/s on what it strikes
+max_dist                = 300        ; m from the camera: further ones fall without the crush checks
+lying_collision         = true       ; a fallen trunk is a static box
+snd_creak               = ambient\x18\x18_creak_1, ambient\x18\x18_creak_2
+snd_crack               = material\wood\wood_hit1_hl2, material\wood\wood_hit2_hl2
+snd_crash               = material\wood\wood_crash1_hl2
+snd_thud                = material\large_furniture\large_furniture_1
+fx_crash                = destroy_fx\destroy_wood_00
+fx_leaves               = nature\tree_leaves_falling_01
