@@ -1,0 +1,154 @@
+; Destructible buildings and chips (engine E54: OGSR-Engine xrGame\portal_mod_destruct.cpp; the building's pieces made by
+; tools/destruct_build.py into levels\<level>\level.pmd and meshes\portal_mod\destruct\). Read once per level load.
+
+[pm_destruct]
+enabled                 = true
+; a piece's hit points per m3 (a median concrete piece of the construction site is 0.43 m3: 70 hp)
+hp_m3_concrete          = 160
+hp_m3_brick             = 110
+hp_m3_wood              = 60
+; explosions: damage to a piece = blast * explosion_k * (1 - d / blast_r) ^ explosion_pow, d to the piece's box
+; (the RPG-7 rocket: blast 5, blast_r 10 - pieces within 4-5 m of it go; a VOG-25 takes out what it lands on)
+explosion_k             = 150
+explosion_pow           = 2
+explosion_push          = 6          ; m/s thrown at a blast's centre (scaled by its impulse)
+; the structure: what a bond carries before it breaks, N per m2 of contact (bending: per m3 of contact^1.5);
+; each bond holds at least `safety` times what it carries standing, so the building stands until it is damaged
+strength_compression    = 150000
+strength_shear          = 60000
+strength_bending        = 30000
+safety                  = 1.5
+; lateral stability (engine E54d): every piece leans with `sway` of its weight sideways (a building's imperfections) and
+; a blast pushes the pieces near it sideways, explosion_lateral N per m2 of a piece's side at its centre (falling off
+; like the damage). A side bond braces a piece along its direction; what is not braced goes down the stack, which tips
+; over its contact below once that moment passes the weight above x half the contact's depth plus strength_tension
+; (N/m2, x the contact's area x depth / 6). A toppled stack is let go spinning
+; over its edge at topple_spin (rad/s), anything else let go at release_spin: a slender stack goes, a squat one rocks back
+sway                    = 0.04
+strength_tension        = 15000
+; E54e: what holds a piece that comes to hang under another (what it stood on gone), N per m2 of the contact; one that
+; hung so standing holds `safety` times its weight (0: a column's stub under a floor falls - a row of them hung 1.5 m up)
+strength_hanging        = 0
+; E54e: an overloaded bond breaks only within cascade_radius m across of a piece destroyed (or on a piece worn under 60%):
+; the loads go to the ground down the shortest paths only, where a real frame shares them round - one rocket at a corner
+; of the ground floor took the building down bond by bond, overloads of x100-x1000 far from it (755 of 903; 0: anywhere)
+cascade_radius          = 2.5
+explosion_lateral       = 20000
+topple_spin             = 0.7
+release_spin            = 0.25
+; bodies moving at once past which a small part (crumble_pieces, under crumble_volume) breaking up on landing turns to rubble
+; instead of going on as a body (a whole building coming down: 100+ bodies and frames of 100 ms without it)
+max_moving_bodies       = 60
+crumble_pieces          = 4          ; E54e: such a part is up to this many pieces
+crumble_volume          = 2          ; ... and under this many m3 (6 rockets: 338 bodies, 277 moving - 100+ ms frames)
+; E54e: past max_released_bodies moving at once, the parts let go together are glued (smallest first, to the smallest
+; part next to them) into bodies of up to glue_max_pieces pieces that split back into their parts on their first landing
+; (one rocket let 240 parts go in one frame: physics 10 ms a step, more steps a frame the longer it is - 100-146 ms; 0 - off)
+max_released_bodies     = 100
+glue_max_pieces         = 40
+; falling pieces: damage per J of impact to what they hit (and to themselves), the speed change that counts
+impact_k                = 0.006
+impact_self_k           = 0.002
+impact_dv               = 3
+break_dv                = 4
+box_margin              = 0.02
+; frame time (engine E54e): a body of more than body_merge_boxes boxes collides as its boxes merged on a grid
+; (body_merge_cell m at least, 40 cells across at most; 0 - never): a floor coming down whole was 1500 boxes, 10-30 ms
+; of collision a frame. A piece smaller than shadow_min_radius (m) casts no sun shadow in the second cascade, smaller
+; than twice that none in the third, chips likewise (a pixel or two there; 0 - all cast)
+body_merge_boxes        = 24
+body_merge_cell         = 0.3
+shadow_min_radius       = 0.6
+; falling pieces on creatures (engine E54e): a body moving faster than crush_speed (m/s, at the spot) that reaches a
+; living creature hits it - power crush_k per J of 0.5 m v^2 (m: the body's mass, at most crush_mass kg), of
+; crush_hit_type, impulse crush_impulse per kg m/s (at most 600); a slab of a tonne off the first floor (5 m/s) - 6,
+; dead in any outfit; a plank (40 kg, 4 m/s) - 0.16. The actor too if crush_actor; blamed on the actor (who brought it
+; down: the victim's friends turn on him) if crush_blame_actor. Never hit: the sections in crush_immune, and any object
+; marked by level.destruct_crush_immune(id, true) (Kruglov in the scene; kept until the game is closed, not saved)
+crush                   = true
+crush_speed             = 2.5
+crush_k                 = 0.0005
+crush_mass              = 4000
+crush_hit_type          = strike
+crush_impulse           = 0.05
+crush_lethal            = 6000       ; J: past this (half a tonne at 5 m/s) it kills through any immunity, outfit or rank
+crush_pin_mass          = 800        ; kg: a body this heavy counts as at least crush_speed (it comes to rest on him)
+crush_reach             = 0.35       ; m: and reaches this much further (what flies off it as it crashes down)
+crush_debug             = false      ; a log line 4 times a second per moving body near a creature: how far its boxes are
+solve_debug             = false      ; E54e: a log line per pass of the solver that broke bonds - which way, what was let go
+crush_actor             = true
+crush_blame_actor       = true
+crush_immune            =
+; level.destruct_demolish(pos, radius, y_lo, y_hi): the charges going off (up to 8 spread over what is blown) - the
+; pieces in the band turn to rubble, no blast hurts anyone; what comes down does
+fx_demolish             = explosions\expl_car, explosions\expl_wall_00
+snd_demolish            = weapons\heli_explosion
+; ... and what stood on them comes down in parts: a bond between two pieces over the band breaks with demolish_break_v
+; between storeys, demolish_break_h side by side (the upper storeys as one rigid frame landed whole on their stubs);
+; a body of more than big_body pieces lands hard at half impact_dv and break_dv
+demolish_break_v        = 0.8
+demolish_break_h        = 0.45
+big_body                = 100
+; holes through thin walls anywhere (engine E54b): a round of at least hole_min_damage into stone, concrete, brick or
+; wood no thicker than hole_max_thickness (m, measured to the wall's far face) adds up with the rounds before it at
+; the spot; past hole_need_<material> x the thickness a hole opens, hole_radius_min on the faces, + hole_radius_k per
+; point of damage after that, up to hole_radius_max. Bullets fly through it; the 32 nearest the camera are drawn.
+; (a 15 cm concrete fence: 39 to open - one 12.7 round, three 7.62x54; a 12 cm brick wall: 19)
+hole_min_damage         = 9
+hole_max_thickness      = 0.45
+hole_need_concrete      = 260
+hole_need_brick         = 160
+hole_need_wood          = 70
+hole_radius_min         = 0.06
+hole_radius_k           = 0.0028
+hole_radius_max         = 0.33
+max_holes               = 64
+; light: the pieces' ambient light from the sky once they are drawn (engine E54c: the open sky times this; the
+; level's own building has its shade baked into its lightmaps, the open sky alone draws the pieces white)
+light_sky               = 0.55
+; fragments
+chips_k                 = 1
+chip_life               = 14
+rubble_life             = 40
+max_chips               = 600
+max_fx_per_frame        = 6
+fx_destroy_concrete     = hit_fx\hit_stucco_home_explode, vehiclefx\impact_concrete_03, explosions\expl_wall
+fx_destroy_brick        = explosions\expl_wall_00, hit_fx\hit_stucco_home_explode
+fx_destroy_wood         = destroy_fx\destroy_wood_00
+fx_impact               = vehiclefx\impact_concrete_02, vehiclefx\impact_concrete_01
+fx_heavy_hit            = hit_fx\hit_concrete_01, hit_fx\hit_bricks_01
+; (names checked against particles.xr's effects and groups; one that is not there is skipped with a log line)
+snd_destroy             = ambient\rnd_outdoor\rnd_rock1, ambient\rnd_outdoor\rnd_rock3, ambient\rnd_outdoor\rnd_rock4
+snd_impact              = ambient\rnd_outdoor\rnd_rock2, material\wood\wood_crash1_hl2
+snd_collapse            = ambient\earthquake
+
+; what one round does to stone, concrete, brick and wood: chips off the spot (more and bigger with more damage: from 9
+; heavy-hit dust and medium fragments, from 25 big ones) and hit points off a building's piece. Not listed: `default`.
+[pm_destruct_ammo]
+default                 = 0
+ammo_9x18_fmj           = 0
+ammo_9x18_pmm           = 0
+ammo_9x18_pbp           = 0
+ammo_9x19_fmj           = 0
+ammo_9x19_pbp           = 0
+ammo_11.43x23_fmj       = 0
+ammo_11.43x23_hydro     = 0
+ammo_5.7x28_fmj         = 0
+ammo_5.7x28_ap          = 0
+ammo_12x70_buck         = 2
+ammo_12x76_dart         = 4
+ammo_12x76_zhekan       = 18         ; a slug: a fist of concrete
+ammo_12x76_zhekan_heli  = 18
+ammo_5.45x39_fmj        = 3
+ammo_5.45x39_ap         = 5
+ammo_5.56x45_ss190      = 3
+ammo_5.56x45_ap         = 5
+ammo_9x39_sp5           = 4
+ammo_9x39_pab9          = 5
+ammo_9x39_ap            = 7
+ammo_7.62x54_7h1        = 14
+ammo_7.62x54_7h14       = 16
+ammo_7.62x54_ap         = 18
+ammo_m134               = 14         ; 7.62x51, the minigun
+ammo_yakb               = 40         ; 12.7x108, the heavy machine gun
+ammo_gauss              = 60
