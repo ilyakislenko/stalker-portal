@@ -539,6 +539,14 @@ function on_key_press(dik, bind)
 	end
 end
 
+-- portal_mod.on_actor_destroy: the brackets' window leaves the HUD with the level (left there until the next spawn, a
+-- load freed it under CDialogHolder's list and the first frame after crashed - MODLOG's gotcha from E74)
+function destroy()
+	close_ui()
+	left, right, cands = nil, nil, {}
+	was_on, next_pick = nil, 0
+end
+
 function reset()
 	left, right, cands = nil, nil, {}
 	hold_until, next_pick, was_on, switch_pushed = 0, 0, nil, nil

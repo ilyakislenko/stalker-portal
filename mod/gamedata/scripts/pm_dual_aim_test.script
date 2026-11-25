@@ -14,6 +14,8 @@
 --   dualaim:tp         E70b, the third person: rifles as above under a scene's camera over the robot's right shoulder,
 --                      the guns out at R, the bot's set_left_target(L), the trigger held (PASS: both down, left rounds
 --                      from the left gun's own muzzle)
+--   dualaim:load       a save loaded with two guns out and a left target held: the brackets' window must leave with
+--                      the old level (PASS: 4 s played after the load, split targeting active again)
 -- Save: "all" (Cordon), spots away from the rookies' village. The robot does not die here (health kept full).
 -- Logs "DUALAIMTEST" lines; marks for the frames ("mark <name> t=<ms>"). PASS per part in the RESULT line.
 
@@ -579,6 +581,51 @@ local function tp_part()
 	return died[R] ~= nil and died[L] ~= nil and n > 0
 end
 
+-- a save loaded with two guns out and a left target held (the brackets' window on the HUD): the window must leave with
+-- the old level (pm_dual_aim.destroy from portal_mod.on_actor_destroy), or the first frame after the load crashes.
+-- The scenario starts again after the load; the actor's pstor tells it where it is. PASS: 4 s played after the load
+local function load_part()
+	local a = db.actor
+	if xr_logic.pstor_retrieve(a, "pm_dat_stage", "") == "saved" then
+		xr_logic.pstor_store(a, "pm_dat_stage", "")
+		trace("load: back from the save - two guns %s, split targeting active %s", tostring(pm_dual.is_on()),
+			tostring(pm_dual_aim.is_active()))
+		wait(4000)
+		local ok = pm_dual.is_on() and pm_dual_aim.is_active()
+		log_targets("load: 4 s after the load, active " .. tostring(ok))
+		return ok
+	end
+	local spot, fwd, pts = find_spot({ { -3, 11 }, { -34, 11 } })
+	if not spot then
+		trace("load: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	look_at(vector():set(spot):add(vector():set(fwd):mul(20)):add(v3(0, EYE, 0)))
+	wait(1500)
+	if not arm("wpn_desert_eagle", "ammo_11.43x23_fmj", 2) then
+		trace("load: two guns not out")
+		return false
+	end
+	local ids = { spawn_bandit(pts[1]), spawn_bandit(pts[2]) }
+	if not ids[1] or not ids[2] or not online(ids, 8000) then
+		trace("load: bandits not online")
+		return false
+	end
+	hostile_all(ids)
+	stand(ids)
+	local locked = hold_on(ids[1], 3000, function() return pm_dual_aim.left_target() == ids[2] end)
+	log_targets("load: before the save, locked " .. tostring(locked), ids[1], ids[2])
+	xr_logic.pstor_store(a, "pm_dat_stage", "saved")
+	get_console():execute("save pm_dualaim_test")
+	wait(1500)
+	trace("loading")
+	get_console():execute("load pm_dualaim_test")
+	wait(60000)
+	trace("load: no load")
+	return false
+end
+
 local function run()
 	local a = db.actor
 	wait(3500)
@@ -609,6 +656,9 @@ local function run()
 	end
 	if part == "tp" then
 		res[#res + 1] = "tp " .. (tp_part() and "PASS" or "FAIL")
+	end
+	if part == "load" then
+		res[#res + 1] = "load " .. (load_part() and "PASS" or "FAIL")
 	end
 	local all = #res > 0
 	for _, r in ipairs(res) do
