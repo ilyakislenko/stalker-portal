@@ -24,6 +24,8 @@ spawn_min           = 110       ; m: a squad's starting point at least this far 
 spawn_max           = 420       ; ...and at most this far
 despawn_dist        = 90        ; m: a man going back is released this far from the player, out of his sight
 return_time         = 300       ; s: going back longer than this, he is released where he is (out of sight)
+home_stuck          = 20        ; s: no nearer home for this long, he counts as back too (released out of sight)
+stuck_time          = 6         ; s: no nearer the fight under script for this long, he goes on under his own AI
 heli_from_call      = 2         ; the military's Mi-24 comes with this call (where [pm_reinforce_<level>] heli = true)
 heli_section        = helicopter
 heli_distance       = 320       ; m: it appears at least this far from the fight

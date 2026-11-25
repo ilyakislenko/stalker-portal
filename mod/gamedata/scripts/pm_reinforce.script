@@ -2,8 +2,9 @@
 -- A camp or post (a smart terrain's gulag) whose people see an attacker radios for help: one of them who sees him calls
 -- (his voice and the radio's squawk from where he stands, a radio line on the HUD); the base answers; after a delay a
 -- squad of that faction - the level's own respawn sections, so their numbers, outfits and guns are the location's -
--- comes from the nearest base of theirs or the level's edge and runs to the fight under script, and is let go to its own
--- AI there (or as soon as it sees the attacker). The military on Cordon and Agroprom (where the game has its own
+-- comes from the nearest base of theirs or the level's edge and sets out for the fight under script; a man who gets no
+-- nearer in stuck_time goes on under his own AI with the attacker in his memory, which walks him there (in this engine
+-- that is how they come in, takes reinforce_04/05); within engage_dist, or as soon as he sees the attacker, he is let go. The military on Cordon and Agroprom (where the game has its own
 -- Mi-24s) send a Mi-24 on the second call: the engine's own helicopter AI, its enemy set, circling the fight with its
 -- gun and rockets. The camp calls again when the attacker keeps killing (escalate_kills of its people since the last
 -- call), at most max_calls times an alert, min_call_gap s apart; after the alert (calm_time s with nobody of the camp
@@ -722,6 +723,18 @@ end
 -- under script to p, running with the weapon ready (calm: walking, weapon down - the way home). The action must carry a
 -- move: with none the engine never updates a scripted stalker's movement (CScriptEntity::bfAssignMovement returns at
 -- once and CAI_Stalker's never calls movement().update) - take reinforce_01/02: a look alone, they stood.
+-- The move is built by its setters: luabind's choice among move()'s twenty constructors broke on
+-- move(body, type, path, vector) in this engine ("invalid key to 'next'", take reinforce_03; E71 saw the same call
+-- taken for the patrol path overload). Each setter has one signature; SetPosition makes it a path to a position.
+local function make_move(dest, calm)
+	local m = move()
+	m:body(move.standing)
+	m:move(calm and move.walk or move.run)
+	m:path(move.line)
+	m:position(dest)
+	return m
+end
+
 local function run_to(o, p, calm)
 	local lv = vertex_at(p) or level.vertex_id(p)
 	if not valid_lv(lv) then
@@ -731,13 +744,22 @@ local function run_to(o, p, calm)
 		o:script(true, script_name())
 	end
 	local dest = level.vertex_position(lv)
+	local ok, m = pcall(make_move, dest, calm)
+	if not ok then
+		trace("move for %s not built: %s", o:name(), tostring(m))
+		return false
+	end
 	o:reset_action_queue()
 	pcall(function() o:set_path_type(game_object.level_path) end)
 	pcall(function() o:set_dest_level_vertex_id(lv) end)
-	action(o, move(move.standing, calm and move.walk or move.run, move.line, dest),
-		look(look.point, vector():set(dest):add(v3(0, 1.5, 0))), anim(calm and anim.free or anim.danger),
-		cond(cond.move_end))
-	return true
+	local done, err = pcall(function()
+		action(o, m, look(look.point, vector():set(dest):add(v3(0, 1.5, 0))), anim(calm and anim.free or anim.danger),
+			cond(cond.move_end))
+	end)
+	if not done then
+		trace("action for %s not set: %s", o:name(), tostring(err))
+	end
+	return done
 end
 
 local function let_go(o, att)
@@ -930,13 +952,15 @@ local function step_foot(s, c, now)
 							end
 							hostile_to(o, att)
 						end
+						-- progress is the way to the fight, not any step: in take reinforce_04 men under script shuffled
+						-- a few metres to and fro 170 m off for two minutes and were never taken for stuck
 						if not pr then
-							s.prog[id] = { p = vector():set(pos), t = now }
-						elseif pos:distance_to(pr.p) > 1.5 then
-							pr.p, pr.t, pr.moved = vector():set(pos), now, true
+							s.prog[id] = { p = vector():set(pos), t = now, d = d }
+						elseif d < (pr.d or d) - 3 then
+							pr.p, pr.t, pr.d, pr.moved = vector():set(pos), now, d, true
 						elseif now - pr.t > cfg("stuck_time", 6) * 1000 then
-							trace("SQUAD %s: %d stands under script (%s, %.0f m off): to his own AI", s.key, id,
-								pr.moved and "stopped" or "never moved", d)
+							trace("SQUAD %s: %d no nearer under script (%s, %.0f m off): to his own AI", s.key, id,
+								pr.moved and "stopped" or "never nearer", d)
 							let_go(o, att)
 							s.mode[id] = "ai"
 						end
@@ -962,10 +986,20 @@ local function step_foot(s, c, now)
 						run_to(o, s.spawn, true)
 					end
 				end
+				-- no nearer home for home_stuck s (the scripted walk does not always carry them, take reinforce_04):
+				-- he counts as gone home too, released once the player is far and does not see him
+				s.home = s.home or {}
+				local hd = o:position():distance_to(s.spawn)
+				local h = s.home[id]
+				if not h or hd < h.d - 3 then
+					h = { d = hd, t = now }
+					s.home[id] = h
+				end
+				local stuck_home = now - h.t > cfg("home_stuck", 20) * 1000
 				local far = o:position():distance_to(db.actor:position())
-				if (o:position():distance_to(s.spawn) < 12 or now - s.t > cfg("return_time", 300) * 1000) and
+				if (hd < 12 or stuck_home or now - s.t > cfg("return_time", 300) * 1000) and
 					far > cfg("despawn_dist", 90) and not seen_by_actor(o:position()) then
-					trace("SQUAD %s: %d back, released", s.key, id)
+					trace("SQUAD %s: %d back%s, released", s.key, id, stuck_home and " (stuck on the way)" or "")
 					release_obj(id)
 				end
 			end
