@@ -190,3 +190,81 @@ ammo_7.62x54_ap         = 18
 ammo_m134               = 14         ; 7.62x51, the minigun
 ammo_yakb               = 40         ; 12.7x108, the heavy machine gun
 ammo_gauss              = 60
+
+; E57: breakable physics props (engine portal_mod_props.cpp; tools/props_build.py cut their models into pieces). A prop
+; takes a hit's power x k_<type> (fire: rounds - times fire_<material>, blast: the game's own blast hits, strike: blows
+; and knocks, burn: fire), and from a blast blast_k x the blast's hit x (1 - distance / its radius)^blast_pow (every prop
+; in reach, round what stands between); it breaks once that adds up to hp_<material> per m of its size (its box's
+; diagonal, size_min..size_max m), at least hp_min, kept keep_s s from the last hit. Measured (E57 lab): an AK-74's round
+; 35 (power 0.35), so a chair (1.3 m) takes 3, a crate (1.5 m) 3-4, a bottle 1, a barrel (metal: fire 0.1) none to speak
+; of - a grenade close by. A prop a hit has thrown, while watched (watch_s s from the hit), breaks landing faster than
+; imp_dv_<material> m/s: imp_k per kg (m/s)^2 past that. The pieces fly from the hit at its impulse over the prop's mass (push_k; push_min..push_max m/s), spin up to
+; spin rad/s, knock (knock_<material>) when one's speed jumps by clatter_dv m/s (max_clatter a frame), lie frag_life s
+; and sink for frag_sink s; past max_frags the oldest lying sink first. Wood and stone throw splinters where rounds hit
+; (portal_mod_destruct's chips: a round's damage x chips_k). Not taken: scripted objects (doors, buttons; loot boxes are),
+; story objects, models with the game's own broken parts. The "destruct" switch in My Mods stops it all.
+[pm_props]
+enabled                 = true
+debug                   = false      ; a log line for each hit and blast on a prop (level.props_debug(true) the same)
+hp_wood                 = 65         ; a chair (1.3 m) 3 rounds of an AK-74, a crate (1.5 m) 3, a table (1.8 m) 4
+hp_metal                = 250        ; barrels (1.5 m) an RPG close by, cans an F1 close by
+hp_glass                = 12         ; a bottle: any round
+hp_plastic              = 35
+hp_cloth                = 160        ; mattresses, bags
+hp_stone                = 300
+hp_min                  = 6
+size_min                = 0.25
+size_max                = 3
+k_fire                  = 100
+k_blast                 = 0          ; the game's own blast hits on a prop (behind cover none): blast_k instead
+k_strike                = 60
+k_burn                  = 0
+fire_wood               = 1
+fire_metal              = 0.1        ; rounds hole metal, they do not take it apart
+fire_glass              = 1
+fire_plastic            = 1
+fire_cloth              = 0.3
+fire_stone              = 0.3
+blast_k                 = 100        ; an F1 (blast 2, r 8 m) 164 at 1 m, 130 at 2 m, 71 at 4 m; an RPG (blast 5) 2.5 times that
+blast_pow               = 1.5
+blast_cover             = 0          ; the share a prop takes with the level (a slab, a wall) between it and the blast on all three rays
+keep_s                  = 600
+push_k                  = 1
+push_min                = 1.2
+push_max                = 14
+spin                    = 8
+imp_dv_wood             = 9
+imp_dv_metal            = 30
+imp_dv_glass            = 3.5
+imp_dv_plastic          = 12
+imp_dv_cloth            = 40
+imp_dv_stone            = 14
+imp_k                   = 20
+watch_s                 = 8
+frag_life               = 240
+frag_sink               = 2.5
+frag_mass_min           = 0.25
+frag_half_min           = 0.015
+max_frags               = 260
+clatter_dv              = 2.5
+max_clatter             = 3
+chips_k                 = 0.12
+max_fx                  = 4
+fx_wood                 = destroy_fx\destroy_wood_00, destroy_fx\destroy_small_box_00
+fx_metal                = hit_fx\hit_metal_02, vehiclefx\impact_metal_01
+fx_glass                = explosions\explosion_bottle, hit_fx\hit_glass_01
+fx_plastic              = destroy_fx\destroy_small_box_00
+fx_cloth                = destroy_fx\destroy_small_box_00
+fx_stone                = hit_fx\hit_stucco_home_explode
+snd_wood                = material\wood\wood_crash1_hl2, material\large_furniture\large_furniture_1
+snd_metal               = material\metal_box\collide\big_metal_1, material\large_metal_trash\collide\large_metal_trash_1
+snd_glass               = material\bottle\collide\bottle_break_1, material\glass\glass_fall01hl, material\glass\glass_fall02hl
+snd_plastic             = material\large_furniture\large_furniture_2, material\barrel\collide\barrel_1
+snd_cloth               = material\human\collide\clothes1, material\human\collide\clothes2
+snd_stone               = ambient\rnd_outdoor\rnd_rock1, ambient\rnd_outdoor\rnd_rock3
+knock_wood              = material\wood\wood_hit1_hl2, material\wood\wood_hit2_hl2
+knock_metal             = material\barrel\collide\hithard01hl, material\barrel\collide\hithard02hl, material\small-weapon\collide\hithard01hl
+knock_glass             = material\glass\glass_fall03hl, material\glass\glass_fall04hl, material\bottle\collide\bottle_1
+knock_plastic           = material\barrel\collide\barrel_1, material\barrel\collide\barrel_2
+knock_cloth             = material\human\collide\clothes2, material\human\collide\clothes3
+knock_stone             = ambient\rnd_outdoor\rnd_rock2

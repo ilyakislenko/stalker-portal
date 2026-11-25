@@ -18,6 +18,7 @@
 --       comes down, "Kruglov" lives.
 -- destruct:holes  only S0;  destruct:chips  only S1;  destruct:rpg  only S2-S4;  destruct:scene  only S5;  destruct:rocket  one rocket;
 -- destruct:here  (E56, any level, the save's spot) dents from the AK-74, the SVD and an F1 in a wall.  Logs "DESTRUCT" lines.
+-- destruct:props  (E57, any level, the save's spot) physics props shot to pieces with the AK-74, an F1 among the rest.
 
 local st = nil
 local DOWN = vector():set(0, -1, 0)
@@ -1027,6 +1028,393 @@ local function here_stage()
 	return ok and "PASS" or "FAIL"
 end
 
+-- E57 destruct:props (any level, the save's spot): breakable physics props (portal_mod_props.cpp). The props round the
+-- player listed (level.props_near: which break, which not and why); up to six that break, nearest first and one of a
+-- kind (a model once), each shot with the AK-74 one round at a time from 4-7 m (filmed from beside it) until it is gone
+-- (PASS needs three broken within 12 rounds each, their pieces flying); then an F1 set off among the most props left
+-- within 4 m; the pieces watched to rest, the frame profiled over them. "PROPS" lines.
+local function props_list(c, r)
+	local out = {}
+	for rec in (level.props_near(c, r) or ""):gmatch("([^;]+);") do
+		local id, sect, vis, why, hp, dmg, dist, mat, size = rec:match("^(%d+)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)")
+		if id then
+			out[#out + 1] = { id = tonumber(id), sect = sect, vis = vis, why = why, hp = tonumber(hp), dmg = tonumber(dmg), dist = tonumber(dist),
+				mat = mat, size = tonumber(size) or 0 }
+		end
+	end
+	table.sort(out, function(a, b) return a.dist < b.dist end)
+	return out
+end
+
+local function ptrace(fmt, ...)
+	trace("PROPS " .. fmt, ...)
+end
+
+-- where to stand to shoot at a prop: on the floor 3.5-7 m from it, its middle in plain sight (the level) from the eye;
+-- every such spot, the nearest rings first
+local function stand_spots(o, mid)
+	local out = {}
+	for _, r in ipairs({ 4.5, 3.5, 6, 7 }) do
+		for k = 0, 11 do
+			local a = k * math.pi / 6
+			local p = v3(mid.x + math.sin(a) * r, mid.y, mid.z + math.cos(a) * r)
+			local fy = floor_near(p, o:position().y)
+			if fy and math.abs(fy - o:position().y) < 1.5 then
+				p.y = fy
+				local lv = level.vertex_id(p)
+				if lv < 4294967295 then
+					local e = v3(p.x, p.y + 1.55, p.z)
+					local len, d = ray(e, mid)
+					local dist = vector():sub(mid, e):magnitude()
+					if not len or len >= dist - 0.25 then
+						out[#out + 1] = { p = p, e = e, lv = lv }
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function stand_for(o, mid)
+	return stand_spots(o, mid)[1]
+end
+
+-- a prop broken: gone, or disabled at once and destroyed a few frames later (props_near says "going")
+local function prop_gone(id)
+	local o = level.object_by_id(id)
+	if not o then
+		return true
+	end
+	for _, q in ipairs(props_list(o:position(), 0.3)) do
+		if q.id == id then
+			return q.why == "going"
+		end
+	end
+	return true -- no longer among the level's objects (the binding outlives it a frame: never call it then)
+end
+
+-- does a round from the player's eye reach the prop first (not a table, a locker or another prop before it)?
+local function clear_shot(id, mid)
+	local e = eye()
+	local fwd = vector():sub(mid, e)
+	fwd:normalize()
+	local side = v3(fwd.z, 0, -fwd.x)
+	side:normalize()
+	-- the middle and 8 cm round it (the spread, a door jamb's edge)
+	for _, o in ipairs({ v3(0, 0, 0), vector():set(side):mul(0.08), vector():set(side):mul(-0.08), v3(0, 0.08, 0), v3(0, -0.08, 0) }) do
+		local q = vector():set(mid):add(o)
+		local d = vector():sub(q, e)
+		local len = d:magnitude()
+		d:normalize()
+		local rq = level.ray_query(e, d, len + 0.5, rq_target.rqtBoth, db.actor)
+		if not (rq.result and rq.object and rq.object:id() == id) then
+			return false
+		end
+	end
+	return true
+end
+
+-- the player's own camera turned to p: from where the rounds start (device().cam_pos - the head bone is not it, the
+-- rounds of props03-07 went past their props), as pm_bar_test does
+local function aim_cam(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+-- aims at the prop and checks the crosshair: the camera's own ray must meet the prop first, at its middle or above or
+-- below it (a chair's middle is the air under its seat); false when none does
+local function aim_prop(id)
+	for _, up in ipairs({ 0, 0.15, -0.12, 0.3, -0.25 }) do
+		if prop_gone(id) then
+			return false
+		end
+		local q = level.object_by_id(id):center()
+		q.y = q.y + up
+		aim_cam(q)
+		wait(250)
+		local e, d = device().cam_pos, device().cam_dir
+		local rq = level.ray_query(e, d, 25, rq_target.rqtBoth, db.actor)
+		if rq.result and rq.object and rq.object:id() == id then
+			-- and 6 cm round the crosshair too (the spread at 4-7 m, an edge just behind a jamb)
+			local side = v3(d.z, 0, -d.x)
+			side:normalize()
+			local hit = vector():set(e):add(vector():set(d):mul(rq.range))
+			local ok = true
+			for _, o in ipairs({ vector():set(side):mul(0.06), vector():set(side):mul(-0.06), v3(0, 0.06, 0), v3(0, -0.06, 0) }) do
+				local t = vector():set(hit):add(o)
+				local dd = vector():sub(t, e)
+				local len = dd:magnitude()
+				dd:normalize()
+				local r2 = level.ray_query(e, dd, len + 0.3, rq_target.rqtBoth, db.actor)
+				if not (r2.result and r2.object and r2.object:id() == id) then
+					ok = false
+					break
+				end
+			end
+			if ok then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- stands where the crosshair meets the prop (tries the spots in turn); false when there is none
+local function take_aim(o, id)
+	local mid = o:center()
+	for i, sp in ipairs(stand_spots(o, mid)) do
+		if i > 10 then
+			break
+		end
+		move_to(sp.p)
+		wait(900)
+		if prop_gone(id) then
+			return false
+		end
+		if aim_prop(id) then
+			return true
+		end
+	end
+	return false
+end
+
+-- where props stand thick when the save's spot has few (all.spawn): the Freedom base's house on the Army Warehouses -
+-- chairs, stools, crates, computers, a kettle, a radio
+local PROPS_SPOTS = { l07_military = v3(-21.5, -7.4, -23.5) }
+
+local function props_stage()
+	local a = db.actor
+	local c = a:position()
+	ptrace("level %s at %s: %s", level.name(), vs(c), level.props_info())
+	portal_mod.give("wpn_ak74")
+	portal_mod.give("ammo_5.45x39_fmj")
+	portal_mod.give("ammo_5.45x39_fmj")
+	if level.props_debug then
+		level.props_debug(true) -- a log line for each hit on a prop
+	end
+	wait(500)
+	local all = props_list(c, 120)
+	local n_yes = 0
+	for _, p in ipairs(all) do
+		n_yes = n_yes + (p.why == "yes" and 1 or 0)
+	end
+	if n_yes < 4 and PROPS_SPOTS[level.name()] then
+		local sp = PROPS_SPOTS[level.name()]
+		for _, o in ipairs({ v3(0, 0, 0), v3(1, 0, 0), v3(-1, 0, 0), v3(0, 0, 1), v3(0, 0, -1), v3(2, 0, 2), v3(-2, 0, -2) }) do
+			local q = vector():set(sp):add(o)
+			q.y = floor_near(q, sp.y) or sp.y
+			if level.vertex_id(q) < 4294967295 then
+				c = q
+				break
+			end
+		end
+		ptrace("only %d breakable round the save's spot: to %s", n_yes, vs(c))
+		move_to(c)
+		wait(3000)
+		all = props_list(c, 120)
+	end
+	trace("PROPS profile: nothing broken yet - %s", level.props_info())
+	profile(true)
+	wait(3200)
+	profile(false)
+	local why = {}
+	for i, p in ipairs(all) do
+		why[p.why] = (why[p.why] or 0) + 1
+		if i <= 60 then
+			ptrace("  %d %s %s: %s hp %.0f at %.1f m", p.id, p.sect, p.vis, p.why, p.hp or 0, p.dist or 0)
+		end
+	end
+	local s = ""
+	for k, n in pairs(why) do
+		s = s .. string.format(" %s=%d", k, n)
+	end
+	ptrace("%d physics objects within 120 m:%s", #all, s)
+	-- the targets: one of each model, nearest first, what rounds break (not metal or stone: a safe takes a tenth of a
+	-- round's damage - the F1 is for those), not the small things (a mug: the AK's spread at 5 m)
+	-- (every such prop is a candidate: one out of the line of fire gives way to the next of its model)
+	local seen, targets = {}, {}
+	for _, p in ipairs(all) do
+		if p.why == "yes" and p.size >= 0.5 and p.mat ~= "metal" and p.mat ~= "stone" then
+			targets[#targets + 1] = p
+		end
+	end
+	if #targets == 0 then
+		return "FAIL no breakable props"
+	end
+	if level.cine_cam_off then
+		level.cine_cam_off() -- the take is the player's own view, the crosshair on the prop
+	end
+	to_slot("wpn_ak74", 2)
+	wait(2000)
+	local broken, rounds_all, shot = 0, {}, 0
+	for _, p in ipairs(targets) do
+		local o = not seen[p.vis] and shot < 6 and not prop_gone(p.id) and level.object_by_id(p.id)
+		if o then
+			local mid = o:center()
+			if not take_aim(o, p.id) then
+				ptrace("%s (%d): no clear line of fire to it", p.vis, p.id)
+			else
+				seen[p.vis] = true
+				shot = shot + 1
+				wait(600)
+				local n, gone = 0, false
+				local info0 = level.props_info()
+				for i = 1, 12 do
+					reload_if_empty()
+					if prop_gone(p.id) then
+						gone = true
+						break
+					end
+					if not aim_prop(p.id) then
+						if prop_gone(p.id) then
+							gone = true
+							break
+						end
+						ptrace("%s round %d: the crosshair is off it from here - another spot", p.vis, i)
+						if not take_aim(level.object_by_id(p.id), p.id) then
+							gone = prop_gone(p.id)
+							break
+						end
+					end
+					mid = device().cam_pos -- for the damage readout below: the prop is where the crosshair is
+					mid = vector():set(mid):add(vector():set(device().cam_dir):mul(level.ray_query(device().cam_pos, device().cam_dir, 25, rq_target.rqtBoth, db.actor).range or 3))
+					press(key_bindings.kWPN_FIRE, 60)
+					n = i
+					wait(700)
+					local rec = props_list(mid, 3)
+					local dmg = 0
+					for _, q in ipairs(rec) do
+						if q.id == p.id then
+							dmg = q.dmg or 0
+						end
+					end
+					ptrace("%s round %d: damage %.0f of %.0f  %s", p.vis, i, dmg, p.hp or 0, level.props_info())
+					if prop_gone(p.id) then
+						gone = true
+						break
+					end
+				end
+				wait(2500) -- the pieces fly and land
+				ptrace("%s (%s, %d): %s after %d rounds; %s -> %s", p.vis, p.sect, p.id, gone and "BROKEN" or "still whole", n, info0, level.props_info())
+				if gone then
+					broken = broken + 1
+					rounds_all[#rounds_all + 1] = n
+				end
+			end
+		end
+	end
+	-- an F1 among the most props left within 4 m
+	local left = props_list(a:position(), 60)
+	local best, bn = nil, 0
+	for _, p in ipairs(left) do
+		if p.why == "yes" then
+			local o = level.object_by_id(p.id)
+			if o then
+				local near = 0
+				local c1 = o:center()
+				for _, q in ipairs(left) do
+					local o2 = q.why == "yes" and q.mat ~= "metal" and level.object_by_id(q.id)
+					if o2 and o2:position():distance_to(o:position()) < 4 then
+						-- in the same room: nothing of the level between (a blast does not go through walls)
+						local c2 = o2:center()
+						local len = ray(c1, c2)
+						if not len or len >= c1:distance_to(c2) - 0.2 then
+							near = near + 1
+						end
+					end
+				end
+				if near > bn then
+					best, bn = o:center(), near
+				end
+			end
+		end
+	end
+	local blast_broke = 0
+	if best then
+		-- watched as the player sees it, 6-7 m off with the spot in plain sight
+		local spots = stand_spots({ position = function() return best end }, best)
+		local sp
+		for _, q in ipairs(spots) do
+			if q.p:distance_to(best) > 5.5 then
+				sp = q
+				break
+			end
+		end
+		sp = sp or spots[1]
+		if sp then
+			move_to(sp.p)
+		end
+		wait(1200)
+		aim_cam(best)
+		wait(1500)
+		trace("PROPS profile: before the F1, the same view")
+		profile(true)
+		wait(3200)
+		profile(false)
+		local b0 = tonumber(level.props_info():match("broken=(%d+)") or 0)
+		-- on the floor among them (not inside a table), where the AI's node is on the same floor (an item spawned on a
+		-- node of the floor above goes up there: props06's went off through the slab)
+		local gp, lv
+		local offs = { v3(0, 0, 0) }
+		for _, r in ipairs({ 0.5, 1.0, 1.5 }) do
+			for k = 0, 7 do
+				offs[#offs + 1] = v3(math.sin(k * math.pi / 4) * r, 0, math.cos(k * math.pi / 4) * r)
+			end
+		end
+		for _, off in ipairs(offs) do
+			local q = vector():set(best):add(off)
+			q.y = best.y + 0.2
+			-- the floor right under the prop (floor_near looks from 1.5 m up: it found the floor of the room above)
+			local rq = level.ray_query(q, DOWN, 6, rq_target.rqtStatic, db.actor)
+			local fy = rq.result and q.y - rq.range or nil
+			local len = fy and ray(v3(q.x, fy + 0.35, q.z), best)
+			if fy and (not len or len >= v3(q.x, fy + 0.35, q.z):distance_to(best) - 0.2) then
+				q.y = fy + 0.35
+				local v = level.vertex_id(q)
+				if v < 4294967295 and math.abs(level.vertex_position(v).y - fy) < 0.6 then
+					gp, lv = q, v
+					break
+				end
+			end
+		end
+		local se = gp and alife():create("grenade_f1", gp, lv, a:game_vertex_id())
+		local o
+		local t_end = time_global() + 3000
+		while se and not o and time_global() < t_end do
+			coroutine.yield()
+			o = level.object_by_id(se.id)
+		end
+		if o then
+			ptrace("F1 spawned at %s, wanted %s", vs(o:position()), vs(gp))
+			pcall(function() o:explode(0) end)
+		end
+		wait(4000)
+		blast_broke = tonumber(level.props_info():match("broken=(%d+)") or 0) - b0
+		ptrace("F1 among %d props at %s: %s, %d broke; %s", bn, vs(best), o and "set off" or "NOT SPAWNED", blast_broke, level.props_info())
+		for i = 1, 6 do
+			wait(1000)
+			ptrace("rest t+%d: %s", i, level.props_info())
+		end
+		trace("PROPS profile: the pieces lying")
+		profile(true)
+		wait(3200)
+		profile(false)
+	end
+	local rs = ""
+	for _, n in ipairs(rounds_all) do
+		rs = rs .. " " .. n
+	end
+	local made = tonumber(level.props_info():match("made=(%d+)") or 0)
+	local ok = broken >= math.min(3, #targets) and made > 0
+	ptrace("broken by rounds %d of %d (rounds:%s), by the F1 %d, pieces made %d -> %s", broken, shot, rs, blast_broke, made, ok and "PASS" or "FAIL")
+	return ok and "PASS" or "FAIL"
+end
+
 local function run()
 	st.t0 = time_global()
 	get_console():execute("g_god on") -- lab only: the player's own rockets and falling slabs do not end the take
@@ -1036,6 +1424,9 @@ local function run()
 	wait(4000)
 	if st.part == "here" then
 		return here_stage()
+	end
+	if st.part == "props" then
+		return props_stage() -- E57
 	end
 	local t = info("start")
 	st.tall0 = t.tall

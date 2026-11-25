@@ -40,6 +40,10 @@ Portal 2's mechanics into the Zone.
   and whatever loses its supports breaks off and falls - slabs, columns, whole floors - breaking up as it lands;
   columns left bare topple over; what falls on people kills them. One call blows the ground floor's supports and
   brings the whole site down (for a scene). What was destroyed stays in the saved game.
+- **Breakable props** (engine patch E57): crates, chairs, stools, tables, cabinets, beds, computers, radios, pictures,
+  bottles, cans, barrels and the other loose things lying about on every level break apart under rounds, blasts and hard
+  landings into pieces of their own surface that fly, clatter, lie a while and sink away (a stash box's loot is
+  handed to the game's own death callback, not yet seen in a take). Wood takes rounds, metal mostly blasts; a blast does not reach through a wall or a floor.
 
 Work in progress. The full log of decisions, engine facts and pitfalls is in [MODLOG.md](MODLOG.md).
 
@@ -69,6 +73,8 @@ change them at the top of `tools/*.py` and in `tools/build_ogsr.cmd`.
    `tools/drone_fpv_hud.py` (the FPV display: built and rendered in After Effects 2027, then cut into DDS textures and
    `pm_fpv_atlas.script`; needs After Effects, ffmpeg and Pillow).
    The T-800 scenes: `tools/t800_voice.py` (Mole's thanks, cut from the game's own voice; needs ffmpeg).
+   Destruction: `tools/destruct_build.py` (the construction site's pieces and the chips), `tools/props_build.py` (the
+   breakable props' pieces, cut from the game's own models; numpy).
 3. Install into the game: `python -I tools/deploy.py` (backs up, installs `mod/gamedata` + `_gen/gamedata`, adds
    marked hook lines to `bind_stalker.script`, `ui_main_menu.script` and `ui_mm_main.xml`). Remove with `--uninstall`.
 
@@ -324,6 +330,36 @@ apart; every other building only takes dents, chips and holes. The pieces' broke
 is pieces, and a window's thin brick infill is gone with the cut. The strength, the toppling, the explosions, the holes
 and the light are tuned in `pm_destruct.ltx`.
 
+### Breakable props (engine E57)
+
+Every loose physics object whose model `tools/props_build.py` cut - 155 of the game's models in `meshes\physics\`
+(crates, barrels, gas bottles, canisters, bottles, glasses, plates, pans, pictures, posters, fans, radios, computers,
+keyboards, tables, chairs, stools, beds, cabinets, junk) and `meshes\objects\dynamics\` - breaks. Each model is cut
+into 3-14 pieces (Voronoi cells across its own surface in its own textures, made slabs as thick as a plank, a sheet or a
+pane, with walls along the cut); props.bin holds each piece's box and mass. A prop takes damage until it has had its
+hit points (`[pm_props]` in `config/portal_mod/pm_destruct.ltx`: its material's a metre times its size - wood 65, a
+chair 82, a 1.5 m crate 95, a table 131; metal 250, a safe 447; glass 12): an AK-74 round does 35 to wood, plastic or
+glass and 3.5 to metal (`fire_*`) - three rounds break a chair or a crate -, a blow 60 x its power, a blast 100 x its hit
+x (1 - d / radius)^1.5 - an F1 breaks a chair or a crate within 3 m, an instrument within 4 m, pictures and monitors within
+5-6 m, not a safe. A blast reaches only what it sees: rays from it to the prop's middle, top and foot, the share of
+them the level does not stop (`blast_cover`; it went through floor slabs before). A prop a hit has thrown breaks if it lands hard (`imp_dv_*`). Then its scripts get its death (a stash
+box spills its loot), it goes for good, and its pieces fly as bodies of their own from its place with its speed and
+spin, pushed away from the hit (the harder the hit the faster), clatter as they land, lie for 4 minutes and sink into
+the ground (260 at most at once: the oldest sink first). Wood and stone throw splinters where rounds hit (the
+destruction's chips), every break has its dust and its material's sound. Not taken: doors, lamps, fences, anomalies,
+bodies (other tracks), objects that have a story id or logic of their own (a loot box with `[drop_box]` is taken), and
+the game's own breakable boxes (`physic_destroyable_object` with a `[destroyed]` model - they keep breaking their own
+way). Rounds go through a prop into what is behind it, as in the game. Its cost: the props' update takes 0.1 ms a frame;
+at the Freedom base on the Army Warehouses the frame was 9.8-10.0 ms before an F1 and 9.6-10.3 ms with its 26 pieces
+lying in sight. `level.props_info()`, `level.props_near(pos, radius)`, `level.props_break(id)`,
+`level.props_debug(true)` (or `debug = true` in `[pm_props]`: a log line for each hit and blast; every break is logged
+anyway). My Mods' destruction switch stops it.
+
+Not yet: the pieces do not break again and hurt no one; a broken prop is not saved (a loaded save has it whole again,
+its pieces gone); the game's own breakable boxes break as before, into their own parts; a stash box spilling its loot
+when it breaks is the game's own death callback, not yet seen in a take. The F1 distances above come from the formula: in the
+lab takes every rifle target broke (6 of 6 twice), an F1 has not yet gone off by a prop since the rays went in.
+
 ## My Mods
 
 The main menu has a **My Mods** button (between Save and Options). It opens a window with a switch for each mod. Apply
@@ -381,4 +417,9 @@ down; `solve_debug = true` in `pm_destruct.ltx` logs each pass of the solver: wh
 `destruct:here` (engine E56, any level from where its save stands - on the bar's level 100 m off at the long concrete
 wall: the AK-74 eight rounds at one spot (a dent within five), the SVD three at another (a dent from the first), an F1
 before the wall (a crater of 0.15 m or more), filmed as the player sees them and close; then the SVD over a 9 x 4 grid
-of the wall and the frame profiled at the same view before and after).
+of the wall and the frame profiled at the same view before and after), `destruct:props` (engine E57, save `military`
+- the Freedom base on the Army Warehouses: the frame profiled with nothing broken; up to six wooden, plastic or glass
+props of different models over 0.5 m shot with an AK-74 as the player sees it, twelve rounds each, each round only once
+the camera's own ray (from `device().cam_pos`) meets the prop at the crosshair and 6 cm round it - another spot when it
+does not; an F1 on the floor among the most props in plain sight of each other, the frame profiled at that view before
+it and with the pieces lying after; PASS when three props broke to rounds and pieces were made).

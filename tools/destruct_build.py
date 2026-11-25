@@ -985,15 +985,17 @@ def cform_cut(fr, cform, solid, mtls, box):
 
 # ---------------------------------------------------------------------------------------------------------------- output
 def write_piece_ogf(path, children, box_lo, box_hi, mass, bound=None):
-    """MT_SKELETON_RIGID with one bone, a child per texture (VF_1L vertices, 'models\\model'). `bound`: more points the
-    headers' box and sphere take in (E56: a dent's bowl has its centre - where its light is traced - out of the wall)."""
+    """MT_SKELETON_RIGID with one bone, a child per texture (VF_1L vertices, 'models\\model'; a key (texture, shader) for
+    another shader - E57's props keep their own). `bound`: more points the headers' box and sphere take in (E56: a dent's
+    bowl has its centre - where its light is traced - out of the wall)."""
     from p2_gun_ogf import (OGF_HEADER, OGF_TEXTURE, OGF_VERTICES, OGF_INDICES, OGF_CHILDREN, OGF_S_BONE_NAMES,
                             OGF_S_IKDATA, MT_SKELETON_GEOMDEF_ST, chunk, sz, header)
     from bullet_ogf import tangents
     MT_SKELETON_RIGID, VF_1L = 10, 0x12071980
     kids = b""
     allP = []
-    for ci, (tex, (P, N, UV, idx)) in enumerate(sorted(children.items())):
+    for ci, (key, (P, N, UV, idx)) in enumerate(sorted(children.items())):
+        tex, shd = key if isinstance(key, tuple) else (key, "models\\model")
         P, N, UV = np.concatenate(P), np.concatenate(N), np.concatenate(UV)
         idx = np.concatenate(idx)
         assert len(P) < 65536, (path, tex, len(P))
@@ -1004,7 +1006,7 @@ def write_piece_ogf(path, children, box_lo, box_hi, mass, bound=None):
         verts = struct.pack("<II", VF_1L, len(P)) + rows.tobytes()
         ib = struct.pack("<I", idx.size) + idx.astype("<u2").tobytes()
         child = chunk(OGF_HEADER, header(MT_SKELETON_GEOMDEF_ST, P if bound is None else np.concatenate([P, bound])))
-        child += chunk(OGF_TEXTURE, sz(tex) + sz("models\\model"))
+        child += chunk(OGF_TEXTURE, sz(tex) + sz(shd))
         child += chunk(OGF_VERTICES, verts) + chunk(OGF_INDICES, ib)
         kids += chunk(ci, child)
         allP.append(P)
