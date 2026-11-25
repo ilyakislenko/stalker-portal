@@ -25,6 +25,7 @@
 // stay (with the saved game, asleep where they lay).
 #include "stdafx.h"
 #include <algorithm>
+#include <mutex> // E61: the rounds through glass come from the bullets' thread
 #include "portal_mod_statics.h"
 #include "portal_mod_destruct.h"
 #include "portal_mod_features.h"
@@ -56,7 +57,8 @@ enum : u8
     C_POLE,
     C_PANEL,
     C_LAMP,
-    C_WIRE
+    C_WIRE,
+    C_GLASS // E61: a pane of glass: it shatters (its triangles go, no body: a burst of glass where it stood)
 };
 enum : u8
 {
@@ -248,6 +250,17 @@ Cfg C;
 State S;
 Global G;
 
+// E61: rounds through what they pass whole (glass: shoot factor 1, no hit event of the game's), queued from the bullets'
+// thread, taken at the next update
+struct Pass
+{
+    Fvector p, d;
+    u32 tri;
+    float dmg;
+};
+std::mutex g_pass_lock;
+xr_vector<Pass> g_pass;
+
 float cfg_f(LPCSTR s, LPCSTR k, float def) { return pSettings->line_exist(s, k) ? pSettings->r_float(s, k) : def; }
 bool cfg_b(LPCSTR s, LPCSTR k, bool def) { return pSettings->line_exist(s, k) ? !!pSettings->r_bool(s, k) : def; }
 
@@ -349,6 +362,7 @@ void kind_cfg(Kind& k)
         {"mesh_fence", 6.f, 30.f, 30.f, 300.f, 0.3f, 110.f, 2.f, 0.8f, 0.f},
         {"lamp", 0.f, 2.f, 1.f, 50.f, 1.f, 110.f, 2.f, 3.f, 0.f},
         {"wire", 0.f, 1e6f, 1e6f, 1e6f, 0.f, 0.f, 0.f, 0.f, 0.f},
+        {"glass", 0.f, 1.f, 1.f, 40.f, 1.f, 400.f, 0.f, 0.f, 0.f}, // E61: any round, any blast that reaches it
     };
     for (const D& d : defs)
         if (k.name == d.name)
@@ -670,6 +684,30 @@ void break_obj(u32 id, bool from_save, const Fmatrix* saved_xf, u8 saved_state)
     if (k.cls == C_WIRE)
     {
         o.state = ST_GONE;
+        return;
+    }
+    if (k.cls == C_GLASS) // E61: the pane is gone; shards burst over it and fall
+    {
+        o.state = ST_GONE;
+        if (from_save)
+            return;
+        make_sounds();
+        Fvector sz;
+        o.box.getsize(sz);
+        const float area = _max(_max(sz.x * sz.y, sz.z * sz.y), sz.x * sz.z);
+        Fvector d = o.push;
+        if (d.square_magnitude() < 1e-6f)
+            d.set(0.f, -1.f, 0.f);
+        d.normalize_safe();
+        const int n = iFloor(clampr(area / 0.6f, 1.f, 4.f));
+        for (int i = 0; i < n; ++i)
+        {
+            Fvector q{::Random.randF(o.box.min.x, o.box.max.x), ::Random.randF(o.box.min.y, o.box.max.y), ::Random.randF(o.box.min.z, o.box.max.z)};
+            play_fx(C.fx_break[M_GLASS], q, d);
+        }
+        const Fvector c = obj_centre(o);
+        play_snd(S.snd_break[M_GLASS], c, clampr(0.6f + area * 0.3f, 0.6f, 1.6f));
+        Msg("* [statics] glass %u (%.2f m2) shatters by %s, %.1f m from the camera", id, area, o.why, c.distance_to(Device.vCameraPosition));
         return;
     }
     if (k.cls == C_POLE && o.stump >= 0 && o.stump < (int)S.models.size())
@@ -1185,11 +1223,11 @@ void load_level(size_t nv, size_t nt)
     }
     rebuild_tri_obj();
     S.loaded = true;
-    u32 cls[4]{};
+    u32 cls[8]{};
     for (const Obj& o : S.objs)
-        ++cls[S.kinds[o.kind].cls & 3];
-    Msg("* [statics] %s: %u poles, %u fence pieces, %u lamps, %u wires; %u collision (%u cut into %u) and %u render triangles of theirs", S.level.c_str(),
-        cls[0], cls[1], cls[2], cls[3], (u32)S.ctris.size(), (u32)S.repl.size(), (u32)S.add.size(), (u32)S.cut_key.size());
+        ++cls[S.kinds[o.kind].cls & 7];
+    Msg("* [statics] %s: %u poles, %u fence pieces, %u lamps, %u wires, %u panes of glass; %u collision (%u cut into %u) and %u render triangles of theirs",
+        S.level.c_str(), cls[0], cls[1], cls[2], cls[3], cls[C_GLASS], (u32)S.ctris.size(), (u32)S.repl.size(), (u32)S.add.size(), (u32)S.cut_key.size());
 }
 
 void remap_cform(const xr_vector<u8>& cut)
@@ -1315,6 +1353,17 @@ void bullet_hit(const Fvector& point, const Fvector& dir, u32 tri, float dmg)
     damage((u32)id, dmg * k.round_k, dir, 0.f, "rounds");
 }
 
+bool owns(u32 tri) { return S.loaded && obj_of_tri(tri) >= 0; } // E62
+
+void pass_hit(const Fvector& point, const Fvector& dir, u32 tri, float dmg) // E61: any thread
+{
+    if (dmg <= 0.f)
+        return;
+    std::lock_guard<std::mutex> lk(g_pass_lock);
+    if (g_pass.size() < 256)
+        g_pass.push_back(Pass{point, dir, tri, dmg});
+}
+
 float thin_at(u32 tri)
 {
     if (!S.loaded || !on())
@@ -1361,8 +1410,16 @@ void explosion(const Fvector& pos, float radius, float hit, float impulse)
 void update()
 {
     load_cfg();
+    static xr_vector<Pass> pass; // E61: the rounds through glass since the last update
+    {
+        std::lock_guard<std::mutex> lk(g_pass_lock);
+        pass.swap(g_pass);
+    }
     if (!S.loaded || !g_pGameLevel || !Level().ObjectSpace.GetStaticModel())
+    {
+        pass.clear();
         return;
+    }
     if (!S.applied)
     {
         S.applied = true;
@@ -1376,6 +1433,9 @@ void update()
         S.gen = G.gen;
         apply_saved();
     }
+    for (const Pass& e : pass)
+        bullet_hit(e.p, e.d, e.tri, e.dmg); // E61
+    pass.clear();
     if (!S.queue.empty())
     {
         xr_vector<u32> q;
@@ -1394,6 +1454,10 @@ void update()
 
 void reset()
 {
+    {
+        std::lock_guard<std::mutex> lk(g_pass_lock); // E61: no round of this level's taken on the next
+        g_pass.clear();
+    }
     stash();
     for (Obj& o : S.objs)
     {
@@ -1508,14 +1572,14 @@ void load_game(LPCSTR sav_path)
 LPCSTR lua_info()
 {
     static string512 buf;
-    u32 standing = 0, moving = 0, lying = 0, gone = 0, cls[4]{};
+    u32 standing = 0, moving = 0, lying = 0, gone = 0, cls[8]{};
     for (const Obj& o : S.objs)
     {
-        ++cls[S.kinds[o.kind].cls & 3];
+        ++cls[S.kinds[o.kind].cls & 7]; // E61: 4 the panes of glass
         (o.state == ST_STANDING ? standing : o.state == ST_MOVING ? moving : o.state == ST_LYING ? lying : gone)++;
     }
-    xr_sprintf(buf, "level=%s objects=%u poles=%u fences=%u lamps=%u wires=%u standing=%u moving=%u lying=%u gone=%u broken=%u shots=%u crushed=%u enabled=%d",
-        S.level.size() ? S.level.c_str() : "-", (u32)S.objs.size(), cls[0], cls[1], cls[2], cls[3], standing, moving, lying, gone, S.broken, S.shots,
+    xr_sprintf(buf, "level=%s objects=%u poles=%u fences=%u lamps=%u wires=%u glass=%u standing=%u moving=%u lying=%u gone=%u broken=%u shots=%u crushed=%u enabled=%d",
+        S.level.size() ? S.level.c_str() : "-", (u32)S.objs.size(), cls[0], cls[1], cls[2], cls[3], cls[4], standing, moving, lying, gone, S.broken, S.shots,
         S.crushed, on() ? 1 : 0);
     return buf;
 }

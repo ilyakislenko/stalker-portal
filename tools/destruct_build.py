@@ -1142,7 +1142,69 @@ def write_dents():
             bound = np.array([[0.0, 0.0, 1.0]])  # the light traced 0.28 of the radius out of the wall, not inside it
             write_piece_ogf(out / f"{mname}_{k}.ogf", children, Pf.min(0), Pf.max(0), 1.0, bound=bound)
             n += 1
+    n += write_earth_dents(out)
     print(f"dents: {n} models in {out}")
+
+
+EARTH_RIM = 1.05  # E60: where a crater's bowl meets the ground, x its radius (portal_mod_craters.cpp rim_k)
+
+
+def write_earth_dents(out):
+    """E60: fresh earth - a crater's or a pit's bowl, as the engine digs its collision (portal_mod_craters.cpp): DENT_DEPTH
+    (1 - (rho / EARTH_RIM)^2) deep inside EARTH_RIM, then flat out to DENT_RIM (under the ground's ragged cut), a little
+    lumpy (clods). Its own generator, so the materials' bowls stay as they were."""
+    rng = np.random.default_rng(61)
+    NA, NR = 26, 9
+    n = 0
+    for k in range(DENT_VARIANTS):
+        blast = k >= 4
+        rough = 0.16 if blast else 0.10
+        rho = DENT_RIM * (1 - (1 - np.linspace(0, 1, NR + 1)) ** 1.4)
+        P = [np.array([0.0, 0.0, -DENT_DEPTH * rng.uniform(0.95, 1.05)])]
+        ring_idx = [[0]]
+        phase = rng.uniform(0, 2 * np.pi, 3)
+        for ri in range(1, NR + 1):
+            a = np.arange(NA) * 2 * np.pi / NA + (ri % 2) * np.pi / NA
+            rr = rho[ri] * (1 + (rng.uniform(-0.05, 0.05, NA) if ri < NR else 0))
+            prof = np.clip(1 - (rr / EARTH_RIM) ** 2, 0, 1)
+            lump = 1 + rough * (0.6 * np.sin(3 * a + phase[0]) + 0.4 * np.sin(5 * a + phase[1]))
+            z = -DENT_DEPTH * prof * lump * rng.uniform(1 - rough, 1 + rough, NA)
+            z += np.where(rr >= EARTH_RIM, 0.0, rng.uniform(-0.015, 0.015, NA))  # clods in the bowl
+            if ri == NR:
+                z[:] = 0.0
+            ring_idx.append(list(range(len(P), len(P) + NA)))
+            P.extend(np.stack([rr * np.cos(a), rr * np.sin(a), z], 1))
+        P = np.array(P)
+        tris = []
+        for j in range(NA):
+            tris.append((0, ring_idx[1][j], ring_idx[1][(j + 1) % NA]))
+        for ri in range(1, NR):
+            A, B = ring_idx[ri], ring_idx[ri + 1]
+            for j in range(NA):
+                a0, a1 = A[j], A[(j + 1) % NA]
+                if ri % 2 == 1:
+                    b0, b1 = B[j], B[(j + 1) % NA]
+                else:
+                    b0, b1 = B[(j - 1) % NA], B[j]
+                tris.append((a0, b1, a1))
+                tris.append((a0, b0, b1))
+        T = np.array(tris)
+        V = P[T]
+        nrm = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+        flip = nrm[:, 2] < 0  # up, out of the ground
+        T[flip] = T[flip][:, ::-1]
+        V = P[T]
+        nrm = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+        Pf = V.reshape(-1, 3)
+        N = np.repeat(nrm, 3, 0)
+        uv = Pf[:, :2] * (0.6 if blast else 0.35) + rng.uniform(0, 1, 2)
+        idx = np.arange(len(Pf)).reshape(-1, 3)
+        children = {"grnd\\grnd_dirt_dark": ([Pf], [N], [uv], [idx])}
+        bound = np.array([[0.0, 0.0, 1.0]])
+        write_piece_ogf(out / f"earth_{k}.ogf", children, Pf.min(0), Pf.max(0), 1.0, bound=bound)
+        n += 1
+    return n
 
 
 def szs(t):

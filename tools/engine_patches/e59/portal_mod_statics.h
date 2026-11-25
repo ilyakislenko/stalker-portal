@@ -7,6 +7,7 @@
 // turns over its stump away from the shots or the blast (the lamps on it ride with it, the wires off it snap), a fence
 // piece is thrown over, a lamp drops in a burst of glass. What a falling body reaches is hit by its weight and speed.
 // Kept across level changes and with the saved game (<save>.sav.statics).
+// E61: panes of glass (glas\* textures) shatter under a round or a blast: gone, a burst of glass, no body.
 #pragma once
 
 namespace CDB
@@ -23,6 +24,9 @@ void append_cform(xr_vector<Fvector>& out_v, xr_vector<CDB::TRI>& out_t); // ...
 void on_ib(bool fast, u32 ib, const u16* data, u32 count); // portal_mod_destruct_ib (the renderer reads the level's IBs)
 void bullet_hit(const Fvector& point, const Fvector& dir, u32 tri, float dmg); // portal_mod_destruct::bullet_hit
 float thin_at(u32 tri); // ... a standing plank fence piece's triangle: its thickness (E54b holes in it), else 0
+bool owns(u32 tri); // E62: a level collision triangle of a pole's, fence piece's, lamp's, pane's (a breach leaves it alone)
+void pass_hit(const Fvector& point, const Fvector& dir, u32 tri, float dmg); // E61: a round through a triangle it passes
+// whole (glass): queued (the bullets' thread), taken as a bullet_hit at the next update
 void explosion(const Fvector& pos, float radius, float hit, float impulse); // portal_mod_destruct::explosion
 void update(); // portal_mod_destruct::update (main thread)
 void reset(); // portal_mod_destruct::shutdown (the level goes, before the physics world)

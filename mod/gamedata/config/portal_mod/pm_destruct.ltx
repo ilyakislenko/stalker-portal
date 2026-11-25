@@ -109,7 +109,30 @@ hole_radius_max         = 0.33
 hole_min_damage_thin    = 1
 hole_radius_min_thin    = 0.02
 hole_radius_k_thin      = 0.012
-max_holes               = 64
+; E60: a sheet - tin, steel plate, slate (a garage's wall, a roof, a shed): every round holes it where it hits (its far
+; face measured if it has one, else sheet_thickness), hole_radius_min_sheet + hole_radius_k_sheet per point of damage
+; past hole_need_sheet x the thickness; rounds within a few cm of a hole widen it, the others open their own.
+hole_need_sheet         = 12
+hole_radius_min_sheet   = 0.008
+hole_radius_k_sheet     = 0.004
+sheet_thickness         = 0.004
+max_holes               = 64         ; (E62: a breach is never dropped for a new one)
+; E62: breaches - a blast within breach_reach (m) of a flat face of stone, concrete, brick or wood (not a building's
+; piece, a pole, a fence) no thicker than breach_max_thickness opens a hole through it: on its faces breach_k x
+; sqrt(the blast's hit) x sqrt(1 - its distance / breach_reach) x breach_<material> x (1.25 - thickness / max, 0.35..1),
+; from breach_radius_min up to breach_radius_max (an RPG-7 at a 25 cm brick wall 0.84 m, an F1 half a metre off a 12 cm
+; one 0.54 m); kept off the floor and the ceiling (the shaders cut what is inside its sphere); another blast there widens
+; it (the radii add as squares). Its collision is cut in a square of breach_cut_k x the radius ([pm_craters]' pool):
+; whoever fits walks through. Bullets fly through it.
+breach_k                = 0.5
+breach_reach            = 1.2
+breach_max_thickness    = 0.5
+breach_radius_min       = 0.12
+breach_radius_max       = 1.0
+breach_cut_k            = 0.75
+breach_concrete         = 0.8
+breach_brick            = 1.0
+breach_wood             = 1.3
 ; dents in any face (engine E56): a round of at least dent_min_damage into stone, concrete, brick, asphalt, tile or wood
 ; - any thickness, one face or two - adds up with the rounds before it within the dent's radius + dent_merge (m) on the
 ; same face; past dent_need it is a dent: the face cut away inside a ragged edge with a thin dark lip, fresh dust round it
@@ -129,6 +152,8 @@ dent_scale_brick        = 1.15
 dent_scale_wood         = 1.3
 dent_radius_max         = 0.32
 dent_radius_max_blast   = 0.75
+dent_scale_earth        = 1.6        ; E60: a pit rounds dig in the ground (earth, grass, dirt, sand, gravel)
+dent_radius_max_earth   = 0.45       ; past [pm_craters] pit_radius_min its collision is dug too
 dent_depth              = 0.45
 dent_band               = 0.5
 dent_band_blast         = 1.2
@@ -314,7 +339,8 @@ fx_leaves               = nature\tree_leaves_falling_01
 ; tools/statics_build.py). Hit points: hp_k_<kind> x its measure (a pole: its section over the cut, m2; a fence piece:
 ; its face, m2) + hp_add_<kind>, within hp_min_<kind> .. hp_max_<kind>. A round does the ammo's [pm_destruct_ammo] x its
 ; speed x round_k_<kind>; a blast blast_k_<kind> x its hit x (1 - d / radius)^blast_pow (d to its box) x the share of
-; 2 rays that reach it. Kinds: wood_pole, concrete_pole, metal_pole, wood_fence, concrete_fence, mesh_fence, lamp, wire.
+; 2 rays that reach it. Kinds: wood_pole, concrete_pole, metal_pole, wood_fence, concrete_fence, mesh_fence, lamp, wire,
+; glass (E61: a pane of any glas\* texture - one round or a blast that reaches it shatters it: gone, no body).
 [pm_statics]
 enabled                 = true
 debug                   = false      ; a log line for each hit (level.statics_debug(true))
@@ -366,3 +392,27 @@ fx_break_glass          = explosions\explosion_bottle, hit_fx\hit_glass_01
 snd_creak               = ambient\x18\x18_creak_1, ambient\x18\x18_creak_2
 fx_spark                = anomaly2\electra_entrance_small ; a wire snapping off a falling pole
 snd_spark               = anomaly\electra_hit1
+
+; E60: craters in the ground. A blast over earth, grass, dirt, sand or gravel digs a crater into the level's own collision
+; (whoever stands there drops into it, what lies there rolls in), drawn as a dent of fresh earth: radius radius_k x
+; sqrt(the blast's hit) x sqrt(1 - its height over the ground / reach), radius_min .. radius_max, depth_k x the radius,
+; no deeper than max_depth all told (craters dug into craters); a wall, a slab or a trunk round it keeps it short of
+; itself. Rounds into the ground dig a pit (an E56 dent of earth, [pm_destruct] dent_scale_earth); from pit_radius_min
+; its collision is dug too, again each time it is pit_grow wider (one a pit_gap s). pool_tris: the collision triangles
+; kept for craters on a level (each takes ~2 x its grid + the ground round it cut). Kept with the saved game.
+[pm_craters]
+enabled                 = true
+radius_k                = 0.42       ; an F1 (hit 2) on the ground: 0.6 m, an RPG-7 (5): 0.94 m
+radius_min              = 0.25
+radius_max              = 1.8
+depth_k                 = 0.4
+max_depth               = 1.6
+reach                   = 1.6        ; a blast higher over the ground than this digs nothing
+steep                   = 0.6        ; the ground's normal's y at least (a steeper slope is not dug)
+rim_k                   = 1.05       ; where the bowl meets the ground, x the radius (the earth bowls' too)
+skirt                   = 0.25
+pit_radius_min          = 0.16
+pit_grow                = 1.25
+pit_gap                 = 0.3
+pool_tris               = 49152
+max_craters             = 160

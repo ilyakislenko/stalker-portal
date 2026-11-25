@@ -10,7 +10,9 @@ Reads each level's baked files from the user's own archives (tools/destruct_leve
   - fences (wooden planks and rails, concrete slabs, mesh panels): every piece of a fence texture is one, a long run cut
     every 4.6 m;
   - lamps (bulbs, floodlights, hanging lamps): the touching pieces of lamp textures; one on a pole rides on it when it falls;
-  - wires: a wire touching a pole's top goes with it (hidden) when it comes down.
+  - wires: a wire touching a pole's top goes with it (hidden) when it comes down;
+  - panes of glass (E61; any glas\* texture): every piece is one, a big one cut into cells about 1.6 m; it has no model -
+    it shatters (drawn and collision out, a burst of glass).
 For each: its models (its own triangles, textures and UVs, in its own frame; the same shape twice is one model), its boxes
 for the physics, its mass, the level collision triangles that are its own, the render triangles to cut out of the level's
 index buffers (normal and fast geometry, every LOD of a progressive mesh).
@@ -44,11 +46,11 @@ LEVELS = ["l01_escape", "l02_garbage", "l03_agroprom", "l03u_agr_underground", "
           "l12_stancia", "l12_stancia_2", "l12u_sarcofag", "l12u_control_monolith"]
 
 # classes and materials (portal_mod_statics.cpp's order)
-POLE, PANEL, LAMP, WIRE = 0, 1, 2, 3
+POLE, PANEL, LAMP, WIRE, PANE = 0, 1, 2, 3, 4  # PANE: E61, a pane of glass (no model, no body: it shatters)
 WOOD, CONCRETE, METAL, GLASS = 0, 1, 2, 3
 KINDS = [("wood_pole", POLE, WOOD), ("concrete_pole", POLE, CONCRETE), ("metal_pole", POLE, METAL),
          ("wood_fence", PANEL, WOOD), ("concrete_fence", PANEL, CONCRETE), ("mesh_fence", PANEL, METAL),
-         ("lamp", LAMP, GLASS), ("wire", WIRE, METAL)]
+         ("lamp", LAMP, GLASS), ("wire", WIRE, METAL), ("glass", PANE, GLASS)]
 KIND = {k[0]: i for i, k in enumerate(KINDS)}
 TEX_KIND = {
     "wood\\wood_stolb_iov": "wood_pole",
@@ -65,6 +67,15 @@ TEX_KIND = {
     "prop\\prop_provod_05": "wire", "wood\\wood_wire": "wire", "crete\\crete_provoda_ql": "wire",
 }
 DENSITY = {WOOD: 650.0, CONCRETE: 2400.0, METAL: 7800.0, GLASS: 2500.0}
+GLASS_CELL = 1.6  # m: E61, a pane bigger than this (a shop window, a skylight) is cut into cells about this big
+
+
+def tex_kind(tex):
+    """The kind of an object a level texture makes (None: the level's own). E61: any glas\\* texture is a pane of glass."""
+    k = TEX_KIND.get(tex)
+    if k is None and tex.startswith("glas\\"):
+        k = "glass"
+    return k
 # the level's shaders -> the models' (shaders.xr has models\model, model_aref, selflight, transparent ...)
 GROUND_MTL = ("earth", "grass", "asphalt", "gravel", "dirt", "sand", "water", "bush", "tree", "mud", "swamp")
 PANEL_LEN = 4.6  # m: a fence run longer than this is cut into pieces about this long
@@ -403,7 +414,7 @@ def kind_pieces(L, kinds):
     by_tex = defaultdict(list)
     for i, v in enumerate(L.lv.visuals):
         if v["type"] in (MT_NORMAL, MT_PROGRESSIVE) and "g" in v:
-            k = TEX_KIND.get(L.lv.texture(i).lower())
+            k = tex_kind(L.lv.texture(i).lower())
             if k in kinds:
                 by_tex[k].append(i)
     out = defaultdict(list)
@@ -465,7 +476,7 @@ def neighbours(L, lo, hi, skip_kinds=True):
     out = []
     for i in L.visuals_in(lo, hi):
         tex = L.lv.texture(int(i)).lower()
-        if tex.startswith("terrain\\") or (skip_kinds and tex in TEX_KIND):
+        if tex.startswith("terrain\\") or (skip_kinds and tex_kind(tex)):
             continue
         vv = L.get(int(i))
         m = ((vv.T.min(1) >= lo) & (vv.T.max(1) <= hi)).all(1)
@@ -634,13 +645,58 @@ def make_panels(L, pieces):
     return out
 
 
+def split_cells(parts, T, cell=GLASS_CELL):
+    """E61: a pane bigger than cell x cell in its own plane: cut into cells by its triangles' centres."""
+    P = T.reshape(-1, 3)
+    c = P.mean(0)
+    w, v = np.linalg.eigh(np.cov((P - c).T) + np.eye(3) * 1e-9)
+    ax = v[:, [2, 1]]  # its two long ways
+    uv = (P - c) @ ax
+    lo, hi = uv.min(0), uv.max(0)
+    nb = np.maximum(np.ceil((hi - lo) / cell - 0.3), 1).astype(int)
+    if (nb == 1).all():
+        return [parts]
+    cuv = (T.mean(1) - c) @ ax
+    b = np.clip(((cuv - lo) / np.maximum(hi - lo, 1e-6) * nb).astype(int), 0, nb - 1)
+    key = b[:, 0] * nb[1] + b[:, 1]
+    rows = []
+    for pi, pt in enumerate(parts):
+        rows += [(pi, j) for j in pt.sel]
+    rows = np.array(rows)
+    out = []
+    for k in np.unique(key):
+        m = np.nonzero(key == k)[0]
+        sub = []
+        for pi in np.unique(rows[m, 0]):
+            sub.append(Part(parts[pi].vis, rows[m][rows[m, 0] == pi, 1]))
+        out.append(sub)
+    return out
+
+
+def tri_area(T):
+    return 0.5 * np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1)
+
+
+def make_glass(L, pieces):
+    """E61: the panes of glass: every piece of a glas\\* texture, a big one cut into cells."""
+    out = []
+    for parts, T in pieces.get("glass", []):
+        if len(T) < 1 or tri_area(T).sum() < 0.03:
+            continue  # a sliver, a shard drawn on a frame
+        for sub in split_cells(parts, T):
+            o = Obj(KIND["glass"])
+            o.parts = sub
+            out.append(o)
+    return out
+
+
 def whole_parts_in(L, lo, hi):
     """Whole connected pieces (by shared corners, over the whole visual) of the visuals in the box that lie wholly in it:
     any texture but the terrain's and the objects' own kinds (a lamp's housing, not a cut-out bit of the wall it hangs on)."""
     out = []
     for i in L.visuals_in(lo, hi):
         tex = L.lv.texture(int(i)).lower()
-        if tex.startswith("terrain\\") or tex in TEX_KIND:
+        if tex.startswith("terrain\\") or tex_kind(tex):
             continue
         vv = L.get(int(i))
         if len(vv.T) > 20000:
@@ -891,6 +947,7 @@ C_ALLOW = {
     (PANEL, CONCRETE): ("concrete", "metal", "setka", "default", "wood"),
     (PANEL, METAL): ("setka", "metal", "tin", "default", "wood"),
     (LAMP, WOOD): ("tin", "metal", "glass", "default"),
+    (PANE, GLASS): ("glass",),  # E61: only the glass (not the frame's wood or metal it sits in)
 }
 C_STEP = 0.25  # m: between the points a collision triangle is sampled at
 _GRID = {}
@@ -1024,7 +1081,7 @@ def assign_cform(L, TT, allow):
 def build_level(name, args):
     t0 = time.time()
     L = LevelData(name)
-    pieces = kind_pieces(L, set(TEX_KIND.values()))
+    pieces = kind_pieces(L, set(TEX_KIND.values()) | {"glass"})  # E61: the panes too
     poles = make_poles(L, pieces)
     # what rides on a pole is not an object of its own
     rider_keys = set()
@@ -1039,9 +1096,10 @@ def build_level(name, args):
     lamps = [o for o in lamps if o.parts]
     panels = [o for o in panels if not any((p.vis.i, int(j)) in rider_keys for p in o.parts for j in p.sel)]
     wires = make_wires(L, pieces, poles)
-    objs = poles + panels + lamps + wires
-    print(f"{name}: poles {len(poles)}, fence pieces {len(panels)}, lamps {len(lamps)}, wires {len(wires)} "
-          f"({time.time() - t0:.1f} s)")
+    glass = make_glass(L, pieces)  # E61: last (the links count the others by their places)
+    objs = poles + panels + lamps + wires + glass
+    print(f"{name}: poles {len(poles)}, fence pieces {len(panels)}, lamps {len(lamps)}, wires {len(wires)}, "
+          f"panes of glass {len(glass)} ({time.time() - t0:.1f} s)")
     # lamps on a pole ride on it when it falls: linked
     pole_tops = []
     for o in poles:
@@ -1140,7 +1198,7 @@ def build_level(name, args):
             pivot = np.array([ctr[0], hc, ctr[2]])
             yaw = frame_of(P, pivot)
             geo = [part_geom(p) for p in o.parts]
-            rec["top"] = build_model(o, geo, pivot, yaw, models) if cls != WIRE else -1
+            rec["top"] = build_model(o, geo, pivot, yaw, models) if cls not in (WIRE, PANE) else -1
             Pb = P
             if cls == PANEL:
                 # its body's box stays out of the ground it is dug into (ODE would throw it out)
@@ -1160,6 +1218,9 @@ def build_level(name, args):
                 rec["mass"] = max(face * thick * DENSITY[mat] * (0.05 if o.kind == KIND["mesh_fence"] else 1.0), 1.0)
             elif cls == LAMP:
                 rec["mass"] = float(np.clip(8 * hh.prod() * 300.0, 2.0, 40.0))
+            elif cls == PANE:
+                rec["measure"] = float(tri_area(T).sum())
+                rec["mass"] = max(rec["measure"] * 0.005 * DENSITY[GLASS], 0.1)
             else:
                 rec["mass"] = 5.0
             rec["h"] = float(P[:, 1].max() - hc)
