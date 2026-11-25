@@ -1,0 +1,655 @@
+-- Lab scenario "lights" (engine E75, xrGame/portal_mod_lights.cpp): breakable lights, at night. Save "bar" (any level).
+--   L0  the level's lights logged (level.lights_info, every light within 400 m: kind, state, where);
+--   L1  the room: the densest cluster of lit lights the player can stand among and see (outside the level's no-weapon
+--       zones); filmed wide as he sees it; L5 first: My Mods' "lights" off, two rounds at the nearest lit bulb - it must
+--       stay lit - and on again; then the AK-74 one round at a time at each lit bulb in sight (up to 3 rounds each),
+--       then at those seen only through a mesh or bars, until the room is dark; filmed wide again - lit before and after;
+--   L2  a stalker with his head torch on, 6-8 m off in the dark room (held by script, looking at the player): one round
+--       at the torch's lens (level.lights_torch_pos) - the torch must go out, the stalker live;
+--   L3  the player's torch on: an enemy round in it (level.lights_actor_torch_damage, the same path a real one takes) -
+--       flickering; a second - dead; 9 s without a hit, the torch key - 3 s of repair, then whole and lit;
+--   L4  My Mods' "lights" off, saved as "pm_lights_test" and loaded: the broken lights and the stalker's torch still
+--       broken, the engine's switch loaded off; on again.
+-- lights:scan  only L0 (and the clusters);  lights:room  L0-L1;  lights:torch  L0-L2 (the torch in the room);
+-- lights:actor  only L3.  Logs "LIGHTS" lines.
+
+local st = nil
+local SAVE = "pm_lights_test"
+local PSTOR = "pm_lights_l4"
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(v)
+	return string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+end
+
+local function trace(fmt, ...)
+	portal_mod.trace("LIGHTS " .. string.format(fmt, ...))
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(f, ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		if f() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return f()
+end
+
+local function aim_cam(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+local function press(bind, ms)
+	local dik = bind_to_dik(bind)
+	level.send_event_key_press(dik)
+	wait(ms or 80)
+	level.send_event_key_release(dik)
+end
+
+local function to_slot(section, slot)
+	local a = db.actor
+	local item = a:object(section)
+	if not item then
+		return false
+	end
+	local held = a:item_in_slot(slot)
+	if held and held:id() ~= item:id() then
+		a:move_to_ruck(held)
+	end
+	a:move_to_slot(item, false)
+	a:activate_slot(slot)
+	return true
+end
+
+local function give(section, n)
+	local a = db.actor
+	for i = 1, n or 1 do
+		alife():create(section, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	end
+end
+
+local function reload_if_empty()
+	local w = db.actor:active_item()
+	if w and w:get_ammo_in_magazine() == 0 then
+		press(key_bindings.kWPN_RELOAD, 80)
+		wait(3500)
+	end
+end
+
+-- inside one of the level's no-weapon zones (sr_no_weapon: the Bar's 100 Rads hides the player's weapon)
+local function no_weapon_at(p)
+	for id, s in pairs(db.storage) do
+		if type(s) == "table" and s.active_scheme == "sr_no_weapon" then
+			local o = level.object_by_id(id)
+			if o and o:inside(p) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function ak_ready()
+	bind_stalker.restore_weapon() -- (a no-weapon zone hid it)
+	local w = db.actor:active_item()
+	if not w or w:section() ~= "wpn_ak74" then
+		to_slot("wpn_ak74", 2)
+		wait(1500)
+	end
+	reload_if_empty()
+end
+
+-- the first static hit from a to b: true when nothing of the level stands before b (within `slack` m of it)
+local function clear(a, b, slack)
+	local d = vector():sub(b, a)
+	local len = d:magnitude()
+	d:normalize()
+	local rq = level.ray_query(a, d, len + 1, rq_target.rqtStatic, db.actor)
+	return not rq.result or rq.range > len - (slack or 0.35)
+end
+
+local function lights(c, r)
+	return pm_lights.near(c, r)
+end
+
+local function light_state(l)
+	for _, q in ipairs(lights(l.pos, 0.6)) do
+		if q.id == l.id then
+			return q.state
+		end
+	end
+	return "?"
+end
+
+local function lit_in(list)
+	local n = 0
+	for _, l in ipairs(list) do
+		if light_state(l) == "on" then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+local function info(tag)
+	trace("%s: %s", tag, level.lights_info())
+end
+
+-- L0 -----------------------------------------------------------------------------------------------------------------
+local function scan_stage()
+	info("L0")
+	local all = lights(db.actor:position(), 400)
+	local kinds = {}
+	for _, l in ipairs(all) do
+		kinds[l.kind .. "/" .. l.state] = (kinds[l.kind .. "/" .. l.state] or 0) + 1
+	end
+	local s = {}
+	for k, v in pairs(kinds) do
+		s[#s + 1] = k .. "=" .. v
+	end
+	trace("L0 %d lights within 400 m: %s", #all, table.concat(s, " "))
+	for i, l in ipairs(all) do
+		if i <= 120 then
+			trace("L0 #%d id %d %s %s at %s range %.1f, %.0f m", i, l.id, l.kind, l.state, vs(l.pos), l.range or 0, l.dist)
+		end
+	end
+	return all
+end
+
+-- the player's spot for a cluster: an AI vertex 2-8 m from its middle, on its floor, from where the most of its bulbs
+-- are in plain sight of the eye
+local function spot_for(cl)
+	local best, best_n = nil, -1
+	for r = 2, 8, 1.5 do
+		for k = 0, 11 do
+			local a = k * math.pi / 6
+			local q = v3(cl.c.x + math.sin(a) * r, cl.floor + 0.5, cl.c.z + math.cos(a) * r)
+			local lv = level.vertex_id(q)
+			if lv and lv < 4294967295 then
+				local vp = level.vertex_position(lv)
+				local eye = v3(vp.x, vp.y + 1.6, vp.z)
+				if math.abs(vp.y - cl.floor) < 1.2 and vp:distance_to(q) < 1.5 and not no_weapon_at(vp) and not no_weapon_at(eye) then
+					local n = 0
+					for _, l in ipairs(cl.list) do
+						if eye:distance_to(l.pos) > 1.8 and clear(eye, l.pos, 0.35) then
+							n = n + 1
+						end
+					end
+					if n > best_n then
+						best, best_n = { p = vp, lv = lv, eye = eye }, n
+					end
+				end
+			end
+		end
+	end
+	return best, best_n
+end
+
+-- the densest clusters of lit lights within 9 m (their floor: 2.6 m under the lowest bulb)
+local function clusters(all)
+	local lit = {}
+	for _, l in ipairs(all) do
+		if l.state == "on" then
+			lit[#lit + 1] = l
+		end
+	end
+	local out = {}
+	for _, a in ipairs(lit) do
+		local cl = { list = {}, c = v3(0, 0, 0), low = 999 }
+		for _, b in ipairs(lit) do
+			if a.pos:distance_to(b.pos) < 9 and math.abs(a.pos.y - b.pos.y) < 3 then
+				cl.list[#cl.list + 1] = b
+				cl.c:add(b.pos)
+				cl.low = math.min(cl.low, b.pos.y)
+			end
+		end
+		cl.c:mul(1 / #cl.list)
+		cl.floor = cl.low - 2.6
+		cl.seed = a
+		out[#out + 1] = cl
+	end
+	table.sort(out, function(x, y) return #x.list > #y.list end)
+	return out
+end
+
+local function wide(cl, ms)
+	aim_cam(v3(cl.c.x, cl.c.y - 0.9, cl.c.z))
+	wait(ms)
+end
+
+-- L1 -----------------------------------------------------------------------------------------------------------------
+local function room_stage(all)
+	local cls = clusters(all)
+	trace("L1 %d clusters; the densest: %s", #cls, #cls > 0 and (#cls[1].list .. " lights round " .. vs(cls[1].c)) or "-")
+	local cl, sp, n = nil, nil, -1
+	local tried = {}
+	for i = 1, math.min(#cls, 12) do
+		local c = cls[i]
+		local key = math.floor(c.c.x) .. ":" .. math.floor(c.c.z)
+		if not tried[key] and #c.list >= 2 then
+			tried[key] = true
+			local s, k = spot_for(c)
+			trace("L1 cluster %d: %d lights round %s, floor %.1f; spot %s sees %d", i, #c.list, vs(c.c), c.floor, s and vs(s.p) or "-", k)
+			if s and k > n then
+				cl, sp, n = c, s, k
+			end
+		end
+	end
+	if not cl or n < 2 then
+		return false, "no room"
+	end
+	st.room = cl
+	st.spot = sp
+	db.actor:set_actor_position(sp.p)
+	wait(2500)
+	local before = lit_in(cl.list)
+	trace("L1 the room: %d lights round %s, the player at %s; lit %d", #cl.list, vs(cl.c), vs(sp.p), before)
+	wide(cl, 4000)
+	-- nearest first
+	local eye = device().cam_pos
+	table.sort(cl.list, function(x, y) return x.pos:distance_to(eye) < y.pos:distance_to(eye) end)
+	-- L5: My Mods' "lights" off - a round through the nearest lit bulb leaves it lit; on again
+	-- (a bare light first: the game's own hanging lamp still dies to a round in its light bone, as it always did)
+	st.l5 = "no lamp"
+	local l5 = {}
+	for pass = 1, 2 do
+		for _, l in ipairs(cl.list) do
+			if (pass == 1) == (l.kind == "light") then
+				l5[#l5 + 1] = l
+			end
+		end
+	end
+	for _, l in ipairs(l5) do
+		if light_state(l) == "on" and eye:distance_to(l.pos) > 1.8 and clear(device().cam_pos, l.pos, 0.35) then
+			mod_manager.set_enabled("lights", false)
+			wait(300)
+			local sw = level.lights_enabled()
+			for r = 1, 2 do
+				ak_ready()
+				aim_cam(l.pos)
+				wait(350)
+				press(key_bindings.kWPN_FIRE, 60)
+				wait(500)
+			end
+			local s = light_state(l)
+			mod_manager.set_enabled("lights", true)
+			wait(300)
+			trace("L5 My Mods off (engine %s): 2 rounds at light %d -> %s; on again (engine %s)", tostring(sw), l.id, s,
+				tostring(level.lights_enabled()))
+			st.l5 = (sw == false and s == "on" and level.lights_enabled()) and "ok" or ("off: " .. s)
+			break
+		end
+	end
+	local shots, broke = 0, 0
+	for _, l in ipairs(cl.list) do
+		if light_state(l) == "on" and eye:distance_to(l.pos) > 1.8 and clear(device().cam_pos, l.pos, 0.35) then
+			for r = 1, 3 do
+				ak_ready()
+				aim_cam(l.pos)
+				wait(350)
+				press(key_bindings.kWPN_FIRE, 60)
+				shots = shots + 1
+				wait(450)
+				local s = light_state(l)
+				trace("L1 light %d (%s) at %s, %.1f m: round %d -> %s", l.id, l.kind, vs(l.pos), device().cam_pos:distance_to(l.pos), r, s)
+				if s ~= "on" then
+					broke = broke + 1
+					wait(500)
+					break
+				end
+			end
+		end
+	end
+	-- the ones the eye sees through a mesh or bars (rounds pass chain-link and glass): tried too, until the room is dark
+	for _, l in ipairs(cl.list) do
+		if light_state(l) == "on" and device().cam_pos:distance_to(l.pos) > 1.8 then
+			for r = 1, 3 do
+				ak_ready()
+				aim_cam(l.pos)
+				wait(350)
+				press(key_bindings.kWPN_FIRE, 60)
+				shots = shots + 1
+				wait(450)
+				local s = light_state(l)
+				trace("L1 light %d (%s) at %s, %.1f m, not in plain sight: round %d -> %s", l.id, l.kind, vs(l.pos),
+					device().cam_pos:distance_to(l.pos), r, s)
+				if s ~= "on" then
+					broke = broke + 1
+					wait(500)
+					break
+				end
+			end
+		end
+	end
+	wait(800)
+	local after = lit_in(cl.list)
+	trace("L1 %d rounds, %d lights broken; lit %d -> %d of %d", shots, broke, before, after, #cl.list)
+	info("L1 after")
+	wide(cl, 4500)
+	st.l1 = { before = before, after = after, broke = broke }
+	return broke >= 2 and after <= math.floor(before / 3) and st.l5 == "ok", string.format("broke %d, lit %d -> %d; My Mods off: %s", broke,
+		before, after, st.l5)
+end
+
+-- L2 -----------------------------------------------------------------------------------------------------------------
+local function torch_stage()
+	local a = db.actor
+	local e = device().cam_pos
+	local d = device().cam_dir
+	local q, lv
+	for _, r in ipairs({ 7, 6, 8, 5, 9, 4 }) do
+		for _, ang in ipairs({ 0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2 }) do
+			local h = -d:getH() + ang
+			local p = v3(a:position().x + math.sin(h) * r, a:position().y + 0.3, a:position().z + math.cos(h) * r)
+			local v = level.vertex_id(p)
+			if v and v < 4294967295 then
+				local vp = level.vertex_position(v)
+				if math.abs(vp.y - a:position().y) < 1.2 and clear(e, v3(vp.x, vp.y + 1.7, vp.z), 0.4) then
+					q, lv = vp, v
+					break
+				end
+			end
+		end
+		if q then
+			break
+		end
+	end
+	if not q then
+		return false, "no spot for the stalker"
+	end
+	local id = alife():create("bar_stalker_respawn_1", q, lv, a:game_vertex_id()).id
+	if not wait_for(function() return level.object_by_id(id) ~= nil end, 8000) then
+		return false, "the stalker did not come online"
+	end
+	local npc = level.object_by_id(id)
+	wait(500)
+	if not npc:object("device_torch") then
+		alife():create("device_torch", npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), id)
+		wait_for(function() return npc:object("device_torch") ~= nil end, 4000)
+	end
+	npc:script(true, script_name())
+	local function hold()
+		if npc:alive() then
+			if not npc:get_script() then
+				npc:script(true, script_name())
+			end
+			npc:set_npc_position(q)
+			npc:reset_action_queue()
+			action(npc, anim("idle_2_idle_1"), look(look.point, device().cam_pos), cond(cond.time_end, 100000))
+		end
+	end
+	hold()
+	local torch = npc:object("device_torch")
+	if torch then
+		torch:enable_attachable_item(true)
+	end
+	local on = wait_for(function()
+		for _, t in ipairs(pm_lights.torches(npc:position(), 1)) do
+			if t.npc_id == id and t.state == "on" then
+				return true
+			end
+		end
+		if torch then
+			torch:enable_attachable_item(true)
+		end
+		return false
+	end, 6000)
+	trace("L2 stalker %d at %s, %.1f m; his torch %s", id, vs(q), q:distance_to(a:position()), on and "on" or "NOT ON")
+	if not on then
+		return false, "his torch did not come on"
+	end
+	hold()
+	aim_cam(v3(q.x, q.y + 1.3, q.z))
+	wait(3000)
+	local broken = false
+	for r = 1, 4 do
+		hold()
+		wait(300)
+		local p = pm_lights.torch_pos(id)
+		if not p or not npc:alive() then
+			break
+		end
+		ak_ready()
+		aim_cam(p)
+		wait(400)
+		p = pm_lights.torch_pos(id) or p
+		aim_cam(p)
+		wait(100)
+		press(key_bindings.kWPN_FIRE, 60)
+		wait(600)
+		local s = "?"
+		for _, t in ipairs(pm_lights.torches(npc:position(), 1)) do
+			if t.npc_id == id then
+				s = t.state
+			end
+		end
+		trace("L2 round %d at the torch %s (%.2f m): torch %s, stalker %s (health %.2f)", r, vs(p), device().cam_pos:distance_to(p), s,
+			npc:alive() and "alive" or "DEAD", npc.health)
+		if s == "broken" then
+			broken = true
+			break
+		end
+		hold()
+	end
+	aim_cam(v3(q.x, q.y + 1.3, q.z))
+	wait(3500)
+	st.npc = id
+	return broken and npc:alive(), string.format("torch %s, stalker %s", broken and "broken" or "lit", npc:alive() and "alive" or "dead")
+end
+
+-- L3 -----------------------------------------------------------------------------------------------------------------
+local function actor_torch_on()
+	local t = db.actor:object("device_torch")
+	if t then
+		t:switch_torch(true)
+	end
+end
+
+local function actor_stage()
+	local a = db.actor
+	if level.lights_actor_torch() == "none" then
+		give("device_torch")
+		wait(800)
+		local t = a:object("device_torch")
+		if t then
+			a:move_to_slot(t, false)
+		end
+		wait(500)
+	end
+	level.lights_actor_torch_repair()
+	actor_torch_on()
+	wait(2500)
+	trace("L3 the player's torch: %s", level.lights_actor_torch())
+	level.lights_actor_torch_damage()
+	local s1 = level.lights_actor_torch()
+	trace("L3 an enemy round: %s", s1)
+	wait(6000)
+	level.lights_actor_torch_damage()
+	local s2 = level.lights_actor_torch()
+	trace("L3 a second: %s", s2)
+	wait(2500)
+	actor_torch_on() -- under fire (the round 2.5 s ago): it stays dead
+	wait(300)
+	local s3 = level.lights_actor_torch()
+	trace("L3 switched on under fire: %s", s3)
+	wait(7000)
+	-- out of fire: the torch key
+	local w = a:active_item()
+	press(key_bindings.kTORCH, 80)
+	wait(400)
+	local s4 = level.lights_actor_torch()
+	if s4 ~= "repair" then
+		actor_torch_on()
+		wait(300)
+		s4 = level.lights_actor_torch()
+		trace("L3 the key did not start it (held %s); switched on by script: %s", w and w:section() or "nothing", s4)
+	end
+	trace("L3 switched on out of fire: %s", s4)
+	wait(3500)
+	local s5 = level.lights_actor_torch()
+	trace("L3 3.5 s later: %s", s5)
+	wait(3000)
+	return s1 == "flicker" and s2 == "dead" and s3 == "dead" and s4 == "repair" and s5 == "ok",
+		string.format("%s %s %s %s %s", s1, s2, s3, s4, s5)
+end
+
+-- L4 -----------------------------------------------------------------------------------------------------------------
+local function save_stage(ok_so_far, why)
+	local broken = {}
+	if st.room then
+		for _, l in ipairs(st.room.list) do
+			if light_state(l) == "broken" then
+				broken[#broken + 1] = tostring(l.id)
+			end
+		end
+	end
+	xr_logic.pstor_store(db.actor, PSTOR, string.format("%s|%d|%s|%s", ok_so_far and "PASS" or "FAIL", st.npc or 0, table.concat(broken, ","),
+		st.room and string.format("%.2f,%.2f,%.2f", st.room.c.x, st.room.c.y, st.room.c.z) or ""))
+	trace("L4 saving (%s; %d broken lights, stalker %d), My Mods' lights off", why or "", #broken, st.npc or 0)
+	mod_manager.set_enabled("lights", false) -- saved and loaded switched off: the engine reads it as the level is made
+	wait(300)
+	get_console():execute("save " .. SAVE)
+	wait(1500)
+	get_console():execute("load " .. SAVE)
+	wait(120000)
+	return "FAIL the load did not happen"
+end
+
+local function after_load()
+	get_console():execute("g_god on")
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	local saved = xr_logic.pstor_retrieve(db.actor, PSTOR, "")
+	xr_logic.pstor_store(db.actor, PSTOR, "")
+	local verdict, npc, ids, c = saved:match("^([^|]*)|([^|]*)|([^|]*)|(.*)$")
+	wait(4000)
+	info("L4 after load")
+	local still, n = 0, 0
+	local room = nil
+	if c and c ~= "" then
+		local x, y, z = c:match("([^,]+),([^,]+),([^,]+)")
+		room = v3(tonumber(x), tonumber(y), tonumber(z))
+	end
+	for sid in string.gmatch(ids or "", "([^,]+)") do
+		n = n + 1
+		for _, l in ipairs(lights(room or db.actor:position(), 30)) do
+			if l.id == tonumber(sid) and l.state == "broken" then
+				still = still + 1
+			end
+		end
+	end
+	local tstate = "?"
+	for _, t in ipairs(pm_lights.torches(db.actor:position(), 60)) do
+		if t.npc_id == tonumber(npc) then
+			tstate = t.state
+		end
+	end
+	local off = level.lights_enabled()
+	mod_manager.set_enabled("lights", true)
+	wait(300)
+	local on = level.lights_enabled()
+	trace("L4 after load: %d of %d broken lights still broken; the stalker's torch %s; the engine's switch loaded %s, on again %s", still,
+		n, tstate, tostring(off), tostring(on))
+	if room then
+		aim_cam(v3(room.x, room.y - 0.9, room.z))
+	end
+	wait(4000)
+	return (verdict == "PASS" and still == n and (tonumber(npc) == 0 or tstate == "broken") and off == false and on == true) and "PASS"
+		or "FAIL"
+end
+
+local function run()
+	st.t0 = time_global()
+	get_console():execute("g_god on")
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	if level.lights_debug then
+		level.lights_debug(true)
+	end
+	pm_cinema.set_hour(23) -- night
+	wait(3000)
+	if not level.lights_info then
+		return "FAIL no engine E75"
+	end
+	if st.part == "actor" then
+		local ok, why = actor_stage()
+		return (ok and "PASS " or "FAIL ") .. why
+	end
+	if not db.actor:object("wpn_ak74") then
+		give("wpn_ak74")
+	end
+	give("ammo_5.45x39_fmj", 6)
+	wait(1500)
+	local all = scan_stage()
+	if st.part == "scan" then
+		local cls = clusters(all)
+		for i = 1, math.min(#cls, 10) do
+			local s, k = spot_for(cls[i])
+			trace("L0 cluster %d: %d lit round %s; spot %s sees %d", i, #cls[i].list, vs(cls[i].c), s and vs(s.p) or "-", k)
+		end
+		return "PASS scan"
+	end
+	local ok1, why1 = room_stage(all)
+	trace("L1 %s: %s", ok1 and "PASS" or "FAIL", why1)
+	if st.part == "room" then
+		return (ok1 and "PASS " or "FAIL ") .. why1
+	end
+	local ok2, why2 = torch_stage()
+	trace("L2 %s: %s", ok2 and "PASS" or "FAIL", why2)
+	if st.part == "torch" then
+		return (ok1 and ok2 and "PASS " or "FAIL ") .. why1 .. "; " .. why2
+	end
+	local ok3, why3 = actor_stage()
+	trace("L3 %s: %s", ok3 and "PASS" or "FAIL", why3)
+	return save_stage(ok1 and ok2 and ok3, why1 .. "; " .. why2 .. "; " .. why3)
+end
+
+function update()
+	if not st then
+		if not db.actor or not db.storage[db.actor:id()] then
+			return
+		end
+		local sc = portal_mod.setting("autotest") or ""
+		local resumed = xr_logic.pstor_retrieve(db.actor, PSTOR, "") ~= ""
+		st = { part = sc:match("^[^:]+:(.+)$") or "", co = coroutine.create(resumed and after_load or run) }
+		trace("scenario %s%s", sc, resumed and " (L4: after the load)" or "")
+		if not resumed then
+			portal_mod.trace("AUTOTEST armed (lights) level=" .. level.name()) -- tools/lab.py starts recording on this
+		end
+	end
+	if st.done then
+		return
+	end
+	if db.actor.health < 0.9 then
+		db.actor.health = 1
+	end
+	local ok, res = coroutine.resume(st.co)
+	if not ok then
+		trace("error: %s", tostring(res))
+		res = "FAIL error"
+	end
+	if coroutine.status(st.co) == "dead" or not ok then
+		st.done = true
+		portal_mod.trace("AUTOTEST RESULT " .. tostring(res))
+		get_console():execute("hud_draw 1")
+		get_console():execute("hud_crosshair 1")
+		portal_mod.finish_autotest()
+	end
+end

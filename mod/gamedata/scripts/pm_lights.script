@@ -1,0 +1,109 @@
+-- Breakable lights (engine E75, xrGame/portal_mod_lights.cpp): what a script or the AI bot can read and do.
+-- The engine does the breaking itself (rounds through bulbs and head torches, enemy rounds into the player's torch, the
+-- repair when the torch is switched on out of fire); My Mods' "lights" row switches it (mod_manager.push_engine).
+--
+--   pm_lights.near(pos, radius)   -> { {id, kind = "lamp"|"light", state = "on"|"off"|"broken"|"dying", pos, range, dist}, ... }
+--                                    nearest first; "lamp": its own model; "light": a bare light in a lamp of the level's
+--   pm_lights.lit_count(pos, radius) -> how many of them are lit
+--   pm_lights.torches(pos, radius) -> { {npc_id, torch_id, state = "on"|"off"|"broken", pos, dist}, ... } NPCs wearing a torch
+--   pm_lights.torches_on(pos, radius) -> { npc_id, ... } whose torch is lit
+--   pm_lights.actor_torch()       -> "none"|"ok"|"flicker"|"dead"|"repair"
+--   pm_lights.break_light(id), pm_lights.break_torch(npc_id), pm_lights.torch_pos(npc_id) (vector or nil)
+--   pm_lights.info()              -> level.lights_info() as a table (lamps, lights, lit, broken, torches, torches_on...)
+
+local function have()
+	return level and level.lights_near ~= nil
+end
+
+local function num(s)
+	return tonumber(s) or s
+end
+
+function near(pos, radius)
+	local out = {}
+	if not have() then
+		return out
+	end
+	for rec in string.gmatch(level.lights_near(pos, radius or 50) or "", "([^;]+);") do
+		local f = {}
+		for x in string.gmatch(rec, "([^|]+)") do
+			f[#f + 1] = x
+		end
+		if #f >= 8 then
+			out[#out + 1] = { id = tonumber(f[1]), kind = f[2], state = f[3], pos = vector():set(tonumber(f[4]), tonumber(f[5]), tonumber(f[6])),
+				range = tonumber(f[7]), dist = tonumber(f[8]) }
+		end
+	end
+	return out
+end
+
+function lit_count(pos, radius)
+	local n = 0
+	for _, l in ipairs(near(pos, radius)) do
+		if l.state == "on" then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+function torches(pos, radius)
+	local out = {}
+	if not have() then
+		return out
+	end
+	for rec in string.gmatch(level.lights_torches(pos, radius or 50) or "", "([^;]+);") do
+		local f = {}
+		for x in string.gmatch(rec, "([^|]+)") do
+			f[#f + 1] = x
+		end
+		if #f >= 7 then
+			out[#out + 1] = { npc_id = tonumber(f[1]), torch_id = tonumber(f[2]), state = f[3], pos = vector():set(tonumber(f[4]), tonumber(f[5]), tonumber(f[6])),
+				dist = tonumber(f[7]) }
+		end
+	end
+	return out
+end
+
+function torches_on(pos, radius)
+	local out = {}
+	for _, t in ipairs(torches(pos, radius)) do
+		if t.state == "on" then
+			out[#out + 1] = t.npc_id
+		end
+	end
+	return out
+end
+
+function actor_torch()
+	return have() and level.lights_actor_torch() or "none"
+end
+
+function break_light(id)
+	return have() and level.lights_break(id) or false
+end
+
+function break_torch(npc_id)
+	return have() and level.lights_torch_break(npc_id) or false
+end
+
+function torch_pos(npc_id)
+	if not have() then
+		return nil
+	end
+	local p = level.lights_torch_pos(npc_id)
+	if p.x == 0 and p.y == 0 and p.z == 0 then
+		return nil
+	end
+	return p
+end
+
+function info()
+	local t = {}
+	if have() then
+		for k, v in string.gmatch(level.lights_info() or "", "([%w_]+)=(%S+)") do
+			t[k] = num(v)
+		end
+	end
+	return t
+end

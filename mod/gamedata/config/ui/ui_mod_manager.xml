@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="windows-1251" ?>
 <!-- My Mods window (scripts\mod_manager.script), styled like the options window (ui_mm_opt.xml). Nine rows, 41 px apart:
-     a mod's switch and title, under it one line of what it does. -->
+     a mod's switch and title, under it one line of what it does. More than nine mods: pages of nine (btn_prev / btn_next,
+     E75), the rows of each page in the same nine slots. -->
 <window>
 	<background x="0" y="0" width="1024" height="768">
 		<texture>ui\ui_static_mm_back_03</texture>
@@ -75,6 +76,25 @@
 		<desc_9 x="80" y="397" width="450" height="18">
 			<text font="letterica16" r="150" g="140" b="130"/>
 		</desc_9>
+
+		<!-- pages of nine rows (more mods than nine): < / > and "page / pages" between them; hidden with one page -->
+		<btn_prev x="38" y="429" width="62" height="48">
+			<text font="graffiti19" align="c">&lt;</text>
+			<texture>ui_button_main02</texture>
+			<text_color>
+				<e r="227" g="199" b="178"/> <t r="180" g="153" b="155"/> <d r="106" g="95" b="91"/> <h r="0" g="0" b="0"/>
+			</text_color>
+		</btn_prev>
+		<page x="100" y="443" width="57" height="20">
+			<text font="letterica16" r="215" g="195" b="170" align="c">1 / 1</text>
+		</page>
+		<btn_next x="157" y="429" width="62" height="48">
+			<text font="graffiti19" align="c">&gt;</text>
+			<texture>ui_button_main02</texture>
+			<text_color>
+				<e r="227" g="199" b="178"/> <t r="180" g="153" b="155"/> <d r="106" g="95" b="91"/> <h r="0" g="0" b="0"/>
+			</text_color>
+		</btn_next>
 
 		<btn_accept x="219" y="429" width="157" height="48">
 			<text font="graffiti19" align="c">ui_mm_apply</text>

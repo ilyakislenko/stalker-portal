@@ -1,0 +1,50 @@
+; portal-mod E75: lights break (xrGame/portal_mod_lights.cpp reads this file itself; it is not part of system.ltx).
+; The lights of a level are its hanging_lamp objects: a lamp with a model of its own (its bulb on a light bone) or a bare
+; light put in one of the level's own lamps. My Mods' "Breakable Lights" switches it all off.
+
+[pm_lights]
+lamp_radius         = 0.16      ; m: a round passing this close to a lamp's bulb breaks it (its model's own bones too)
+light_radius        = 0.22      ; m: ... to a bare light (in a lamp of the level's geometry)
+static_radius       = 0.40      ; m: a round into the level this close to a light (its fixture) breaks it
+torch_radius        = 0.075     ; m: a round passing this close to an NPC's head torch's lens takes it out (the round stops)
+torch_hit_radius    = 0.12      ; m: a round into an NPC's body this close to his lit torch takes it out too
+torch_hit_power     = 0.04      ; the knock the NPC gets from a round stopped by his torch (he flinches, knows the shooter)
+torch_hit_impulse   = 60
+e59_link            = 1.2       ; m: a bare light within this of one of E59's lamps (level.pms) goes out with it
+hemi_radius         = 1.5       ; m: the level's hemi lights (build_lights) this close to a broken lamp go out
+test_dist           = 250       ; m from the camera: bulbs and torches farther are not tested
+
+; the player's torch: the chance an enemy round in the head / neck / chest breaks it a step (whole -> flicker -> dead)
+actor_p_head        = 0.55
+actor_p_neck        = 0.35
+actor_p_spine2      = 0.08
+repair_quiet        = 8         ; s without an enemy round: switching a damaged torch on then repairs it
+repair_time         = 3         ; s of fiddling (its light off), then it is whole and on
+
+flash_range         = 7         ; m: the bulb's last flash as it goes
+flash_ms            = 70
+flash_color         = 1.7, 1.6, 2.0
+torch_flash_range   = 2.5
+die_ms              = 380       ; a bare light whose lamp went flickers this long, then goes
+
+fx_glass            = hit_fx\hit_glass_01, explosions\explosion_bottle
+fx_spark            = anomaly2\electra_entrance_small
+fx_torch            = anomaly2\electra_entrance_small
+snd_glass           = material\bullet\collide\glass01hl, material\bullet\collide\glass02hl, material\bullet\collide\glass03hl, material\bullet\collide\glass04hl
+snd_break           = material\bottle\collide\bottle_break_1, material\glass\glass_fall01hl, material\glass\glass_fall02hl
+snd_pop             = anomaly\electra_hit1, anomaly\electra_hit
+snd_sparks          = ambient\sparks1
+snd_flicker         = anomaly\electra_hit
+snd_click           = ambient\switch_1, ambient\switch_2
+snd_repair_start    = interface\inv_detach_addon
+snd_repair_end      = interface\inv_attach_addon
+vol_glass           = 1.0
+vol_break           = 1.0
+vol_pop             = 1.0
+vol_sparks          = 0.8
+vol_flicker         = 0.35
+vol_click           = 0.7
+vol_repair          = 0.8
+vol_torch           = 0.8
+
+debug               = false     ; a log line for each round that finds a light (level.lights_debug(true) too)
