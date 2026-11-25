@@ -1,0 +1,51 @@
+-- The T-800's machine vision (engine E76, xrGame/portal_mod_vision.cpp) for scripts and the bot.
+--   pm_vision.targets()   a table, one entry per target in sight: id, num, name, faction, rank, weapon, health (0..1),
+--                         dist (m), threat (0..1), hostile, aiming (its weapon on the robot), visible, monster, ghost,
+--                         locked, primary, x, y (its box's middle on the screen, 0..1). Works anywhere, a coroutine too
+--                         (level.vision_targets() returns nil inside one: luabind puts its table on the main thread).
+--   pm_vision.on(on), pm_vision.toggle(), pm_vision.active()   the J key's state
+--   pm_vision.available()   an engine with E76 and My Mods' switch on
+
+local BOOL = { hostile = true, aiming = true, visible = true, monster = true, ghost = true, locked = true, primary = true }
+local NUM = { id = true, num = true, health = true, dist = true, threat = true, x = true, y = true }
+
+function available()
+	return level.vision_on ~= nil and (not level.vision_switched or level.vision_switched())
+end
+
+function targets()
+	local out = {}
+	if not level.vision_targets_text then
+		return out
+	end
+	for line in string.gmatch(level.vision_targets_text(), "[^\n]+") do
+		local e = {}
+		for k, v in string.gmatch(line, "([%w_]+)=([^\t]*)") do
+			if BOOL[k] then
+				e[k] = v == "1"
+			elseif NUM[k] then
+				e[k] = tonumber(v)
+			else
+				e[k] = v
+			end
+		end
+		out[#out + 1] = e
+	end
+	return out
+end
+
+function on(v)
+	if level.vision_on then
+		level.vision_on(v and true or false)
+	end
+end
+
+function toggle()
+	if level.vision_toggle then
+		level.vision_toggle()
+	end
+end
+
+function active()
+	return level.vision_active ~= nil and level.vision_active()
+end

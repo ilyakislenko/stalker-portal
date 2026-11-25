@@ -1,0 +1,619 @@
+-- Lab scenario "vision" (engine E76, xrGame/portal_mod_vision.cpp): the T-800's machine vision. Save "all" (Cordon).
+--   vision          fight, then ghost
+--   vision:fight    three bandits ahead (13-22 m); the vision on by its key (J, through the level's key path as a player
+--                   presses it); the boot; the view swept across them; held on the first one - the lock, the card typed
+--                   out; single AK-74 rounds until he falls (the kill stamp), the same with the second; the third shoots
+--                   at the robot (the hit glitch). The bandits' data and the HUD's state logged every second.
+--   vision:ghost    a bloodsucker 14 m ahead, hostile: it goes invisible as it attacks (a script makes it if it does not
+--                   by itself) - the heat shape and the dashed box; the view held on it
+--   vision:replay   the fight recorded (E53), then played back from an orbiting camera with the vision on
+--   vision:export   the fight's last seconds as the HUD layer alone (level.vision_export(1)), then the plate (2)
+-- Logs "VISIONTEST" lines and marks ("mark <name> t=<ms>") for the frames. The robot does not die here.
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("VISIONTEST " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+-- the clock: the game's, or the replay's real clock while a replay is open (the world stands still in it)
+local function now()
+	if level.replay_active and level.replay_active() then
+		return level.replay_clock() * 1000
+	end
+	return time_global()
+end
+
+local function wait(ms)
+	local t = now() + ms
+	while now() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = now() + ms
+	while now() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function wrap(a)
+	while a > math.pi do a = a - 2 * math.pi end
+	while a < -math.pi do a = a + 2 * math.pi end
+	return a
+end
+
+local function look_at(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+-- the view onto p, set outright each frame (the recoil's kick is in the camera's own angles, so it goes too).
+-- Not by the error against device().cam_dir: that is a frame behind, and adding the error again every frame swings
+-- the view round the target for good.
+local function aim_at(p)
+	local want = vector():sub(p, device().cam_pos)
+	want:normalize()
+	local c = actor_camera(0)
+	c.yaw = -want:getH()
+	c.pitch = -want:getP()
+	db.actor:set_actor_direction(-want:getH())
+end
+
+-- a round of the robot's that the take cannot wait on: the bandit falls the way a burst would drop him (logged)
+local function script_round(id)
+	local o = level.object_by_id(id)
+	if not o or not o:alive() then
+		return
+	end
+	local h = hit()
+	h.type = hit.fire_wound
+	h.power = 0.45
+	h.impulse = 120
+	h.draftsman = db.actor
+	h.direction = vector():sub(o:position(), db.actor:position()):normalize()
+	h:bone("bip01_spine2")
+	o:hit(h)
+end
+
+-- the view turned smoothly from where it looks onto p over ms
+local function turn_to(p, ms, fn)
+	local from = vector():set(device().cam_dir)
+	local t0 = now()
+	while true do
+		local k = math.min(1, (now() - t0) / ms)
+		local e = k * k * (3 - 2 * k)
+		local want = vector():sub(p, device().cam_pos)
+		want:normalize()
+		local d = vector():set(from):mul(1 - e):add(vector():set(want):mul(e))
+		d:normalize()
+		aim_at(vector():set(device().cam_pos):add(d:mul(20)))
+		if fn then fn() end
+		if k >= 1 then
+			return
+		end
+		coroutine.yield()
+	end
+end
+
+local function ground(p, r)
+	local lv = level.vertex_id(p)
+	if lv and lv < 4294967295 then
+		local q = level.vertex_position(lv)
+		if q:distance_to(p) <= (r or 1.5) then
+			return q, lv
+		end
+	end
+	return nil
+end
+
+local function clear_ray(a, b)
+	local d = vector():sub(b, a)
+	local dist = d:magnitude()
+	d:normalize()
+	local rq = level.ray_query(a, d, dist, rq_target.rqtStatic, db.actor)
+	return not rq.result
+end
+
+local function dir_at(fwd, deg)
+	local t = math.rad(deg)
+	return v3(fwd.x * math.cos(t) + fwd.z * math.sin(t), 0, -fwd.x * math.sin(t) + fwd.z * math.cos(t))
+end
+
+local EYE = 1.6
+local SPOTS = { v3(-150, -20, -110), v3(-120, -18, -60), v3(-90, -15, -140), v3(-180, -20, -40), v3(-60, -12, -90) }
+
+local function find_spot(layout)
+	for _, q in ipairs(SPOTS) do
+		local g = ground(q, 30)
+		if g then
+			for h = 0, 15 do
+				local fwd = dir_at(v3(0, 0, 1), h * 22.5)
+				local ok, pts = true, {}
+				local eye = vector():set(g):add(v3(0, EYE, 0))
+				for i, l in ipairs(layout) do
+					local want = vector():set(g):add(dir_at(fwd, l[1]):mul(l[2]))
+					local p = ground(want, 2.5)
+					if not p or math.abs(p.y - g.y) > 3 or not clear_ray(eye, vector():set(p):add(v3(0, 1.2, 0))) then
+						ok = false
+						break
+					end
+					pts[i] = p
+				end
+				if ok then
+					trace("spot %s heading %d", vs(g), h)
+					return g, fwd, pts
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function spawn(sec, p)
+	local lv = level.vertex_id(p)
+	if not lv or lv >= 4294967295 then
+		return nil
+	end
+	return alife():create(sec, level.vertex_position(lv), lv, db.actor:game_vertex_id()).id
+end
+
+local function online(ids, ms)
+	return wait_for(function()
+		for _, id in ipairs(ids) do
+			if not level.object_by_id(id) then
+				return false
+			end
+		end
+		return true
+	end, ms)
+end
+
+local function hostile(ids)
+	for _, id in ipairs(ids) do
+		local o = level.object_by_id(id)
+		if o then
+			pcall(function() o:set_relation(game_object.enemy, db.actor) end)
+		end
+	end
+end
+
+local function release(ids)
+	for _, id in ipairs(ids) do
+		local se = alife():object(id)
+		if se then
+			alife():release(se, true)
+		end
+	end
+end
+
+-- a bandit held where he was put, gun up, his eyes on the robot (the danger stance under script control, as the T-800
+-- scenes hold their men; no scripted aim/fire, that crashed there): in the open for the take, not off into the bushes
+local function hold(id)
+	local o = level.object_by_id(id)
+	if not o or not o:alive() then
+		return false
+	end
+	local ok, err = pcall(function()
+		if not o:get_script() then
+			o:script(true, "pm_vision_test")
+		end
+		o:reset_action_queue()
+		local p = db.actor:bone_position("bip01_head")
+		local w, ai = o:best_weapon(), o:active_item()
+		if w and not ai then
+			action(o, anim(anim.danger), _G.look(_G.look.fire_point, p), object(w, object.idle), cond(cond.time_end, 100000))
+		else
+			action(o, anim(anim.danger), _G.look(_G.look.fire_point, p), cond(cond.time_end, 100000))
+		end
+	end)
+	if not ok then
+		trace("hold %d failed: %s", id, tostring(err))
+	end
+	return ok
+end
+
+local function let_go(id)
+	local o = level.object_by_id(id)
+	if o and o:get_script() then
+		pcall(function() o:script(false, "pm_vision_test") end)
+	end
+end
+
+local function alive(id)
+	local o = level.object_by_id(id)
+	return o ~= nil and o:alive()
+end
+
+local function chest(id)
+	local o = level.object_by_id(id)
+	if not o then
+		return nil
+	end
+	local ok, p = pcall(function() return o:bone_position("bip01_spine2") end)
+	if ok and p then
+		return p
+	end
+	return vector():set(o:position()):add(v3(0, 1.3, 0))
+end
+
+local function arm(gun, ammo, boxes)
+	local a = db.actor
+	alife():create(gun, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	for _ = 1, boxes do
+		alife():create(ammo, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	end
+	wait_for(function() return a:object(gun) ~= nil end, 4000)
+	local g = a:object(gun)
+	if not g then
+		return false
+	end
+	local held = a:item_in_slot(2)
+	if held and held:id() ~= g:id() then
+		a:move_to_ruck(held)
+	end
+	a:move_to_slot(g, false)
+	wait(300)
+	a:activate_slot(2)
+	wait_for(function() return a:active_item() and a:active_item():section() == gun end, 5000)
+	wait(1000)
+	local dik = bind_to_dik(key_bindings.kWPN_RELOAD)
+	level.send_event_key_press(dik)
+	wait(80)
+	level.send_event_key_release(dik)
+	wait(3000)
+	return true
+end
+
+local function press_key(dik, ms)
+	level.send_event_key_press(dik)
+	wait(ms or 60)
+	level.send_event_key_release(dik)
+end
+
+local function log_vision(tag)
+	if not level.vision_info then
+		return
+	end
+	trace("%s: %s", tag, level.vision_info())
+	local t = pm_vision.targets()
+	for _, e in ipairs(t) do
+		trace("  target %d #%d %s | %s | %s | %s | hp %.2f dist %.1f threat %.2f hostile %s aiming %s visible %s ghost %s locked %s primary %s at %.2f,%.2f",
+			e.id, e.num, e.name, e.faction, e.rank, e.weapon, e.health, e.dist, e.threat, tostring(e.hostile), tostring(e.aiming),
+			tostring(e.visible), tostring(e.ghost), tostring(e.locked), tostring(e.primary), e.x, e.y)
+	end
+end
+
+local function every_second(tag)
+	local last = 0
+	return function()
+		if now() - last >= 1000 then
+			last = now()
+			log_vision(tag)
+		end
+	end
+end
+
+local function vision_on()
+	if level.vision_active and level.vision_active() then
+		return true
+	end
+	press_key(DIK_keys.DIK_J)
+	local ok = wait_for(function() return level.vision_active and level.vision_active() end, 500)
+	if not ok and level.vision_on then
+		trace("the key did not turn it on: vision_on()")
+		level.vision_on(true)
+	end
+	trace("mark vision_on t=%d key %s", now(), tostring(ok))
+	return level.vision_active and level.vision_active()
+end
+
+-- three bandits; the sweep, the lock, two of them shot down; the third's rounds at the robot
+local function fight(record)
+	local a = db.actor
+	local spot, fwd, pts = find_spot({ { -16, 10 }, { 4, 13 }, { 22, 16 } })
+	if not spot then
+		trace("fight: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	look_at(vector():set(spot):add(dir_at(fwd, -40):mul(20)):add(v3(0, EYE, 0)))
+	wait(1500)
+	if not arm("wpn_ak74", "ammo_5.45x39_fmj", 3) then
+		trace("fight: no rifle")
+		return false
+	end
+	if record and level.replay_record then
+		trace("record: %s", tostring(level.replay_record(true)))
+	end
+	local ids = { spawn("esc_bandit_respawn_1", pts[1]), spawn("esc_bandit_respawn_1", pts[2]), spawn("esc_bandit_respawn_1", pts[3]) }
+	if not ids[1] or not ids[2] or not ids[3] or not online(ids, 8000) then
+		trace("fight: bandits not online")
+		return false
+	end
+	st.fight_ids = ids
+	for _, id in ipairs(ids) do
+		hold(id)
+	end
+	trace("mark fight_ready t=%d", now())
+	wait(800)
+	if not vision_on() then
+		trace("fight: the vision is not on")
+		return false
+	end
+	local tick = every_second("fight")
+	wait_for(function() tick() return false end, 2600) -- the boot
+	-- the sweep, left to right across them
+	trace("mark sweep t=%d", now())
+	turn_to(vector():set(spot):add(dir_at(fwd, 34):mul(20)):add(v3(0, EYE, 0)), 3200, tick)
+	hostile(ids)
+	-- each in turn: held on its chest (the lock, the card), single rounds until it falls
+	local fire = bind_to_dik(key_bindings.kWPN_FIRE)
+	local downs = 0
+	for n = 1, 2 do
+		local id = ids[n]
+		if alive(id) then
+			turn_to(chest(id), 600, tick)
+			trace("mark lock_%d t=%d", n, now())
+			wait_for(function()
+				local c = chest(id)
+				if c then aim_at(c) end
+				tick()
+				return false
+			end, 1600)
+			log_vision("lock " .. n)
+			trace("mark fire_%d t=%d", n, now())
+			local t_end = now() + 9000
+			local t_help = now() + 2500
+			local next_shot = 0
+			local helped = false
+			while now() < t_end and alive(id) do
+				local c = chest(id)
+				if c then aim_at(c) end
+				if now() >= next_shot then
+					level.send_event_key_press(fire)
+					wait(40)
+					level.send_event_key_release(fire)
+					next_shot = now() + 420
+					if now() > t_help then
+						if not helped then
+							trace("fire_%d: still up after 2.5 s, the rounds helped by a script hit", n)
+							helped = true
+						end
+						script_round(id)
+					end
+				end
+				tick()
+				coroutine.yield()
+			end
+			if not alive(id) then
+				downs = downs + 1
+				trace("mark down_%d t=%d", n, now())
+			end
+			wait_for(function() tick() return false end, 1300) -- the kill stamp
+		end
+	end
+	-- the third: let go to his own AI, the view on him while he shoots (the hit glitch, the damage box)
+	if alive(ids[3]) then
+		let_go(ids[3])
+		turn_to(chest(ids[3]), 700, tick)
+		trace("mark third t=%d", now())
+		wait_for(function()
+			local c = chest(ids[3])
+			if c then aim_at(c) end
+			tick()
+			return false
+		end, 4000)
+	end
+	log_vision("fight end")
+	trace("mark fight_end t=%d downs %d", now(), downs)
+	if record and level.replay_record then
+		st.take = level.replay_record(false)
+		trace("take %s", tostring(st.take))
+	end
+	return downs >= 1
+end
+
+local function ghost()
+	local a = db.actor
+	local spot, fwd, pts = find_spot({ { 0, 14 } })
+	if not spot then
+		trace("ghost: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	look_at(vector():set(spot):add(fwd:mul(20)):add(v3(0, EYE, 0)))
+	wait(1200)
+	local id = spawn("bloodsucker_normal", pts[1])
+	if not id or not online({ id }, 8000) then
+		trace("ghost: no bloodsucker")
+		return false
+	end
+	st.ghost_id = id
+	vision_on() -- (no set_relation: a mutant is hostile by itself, and a stalker's relation call on one is not safe)
+	local tick = every_second("ghost")
+	local saw = false
+	local forced = false
+	local t_end = now() + 11000
+	trace("mark ghost t=%d", now())
+	while now() < t_end do
+		local c = chest(id)
+		if c then aim_at(c) end
+		tick()
+		for _, e in ipairs(pm_vision.targets()) do
+			if e.ghost and not saw then
+				saw = true
+				trace("mark ghost_seen t=%d dist %.1f", now(), e.dist)
+			end
+		end
+		if not saw and not forced and now() > t_end - 6000 then
+			local o = level.object_by_id(id)
+			if o then
+				pcall(function() o:set_invisible(true) end)
+				forced = true
+				trace("mark ghost_forced t=%d", now())
+			end
+		end
+		coroutine.yield()
+	end
+	log_vision("ghost end")
+	release({ id })
+	return saw
+end
+
+-- the recorded fight from an orbiting camera with the vision on
+local function replay_part()
+	if not st.take or not level.replay_open then
+		trace("replay: no take")
+		return false
+	end
+	local ids = st.fight_ids or {}
+	local center = db.actor:position()
+	local o = ids[1] and level.object_by_id(ids[1])
+	if o then
+		center = vector():set(o:position())
+	end
+	if not level.replay_open(st.take) then
+		trace("replay: the take did not open")
+		return false
+	end
+	st.replaying = true
+	coroutine.yield()
+	trace("mark replay t=%d %s", now(), level.replay_info())
+	local len = level.replay_length()
+	level.replay_seek(math.max(0, len - 16))
+	if not (level.vision_active and level.vision_active()) then
+		level.vision_on(true)
+	end
+	local t0 = now()
+	local seen = 0
+	local tick = every_second("replay")
+	while now() - t0 < 12000 and level.replay_active() do
+		local k = (now() - t0) / 12000
+		local ang = 2.2 + k * 1.6
+		local p = v3(center.x + 9 * math.sin(ang), center.y + 2.4, center.z + 9 * math.cos(ang))
+		level.replay_cam(p, vector():sub(v3(center.x, center.y + 1.0, center.z), p), 55, 0)
+		tick()
+		seen = math.max(seen, #pm_vision.targets())
+		coroutine.yield()
+	end
+	log_vision("replay end")
+	level.replay_close()
+	st.replaying = false
+	coroutine.yield()
+	return seen > 0
+end
+
+local function export_part()
+	if not level.vision_export then
+		return false
+	end
+	vision_on()
+	level.vision_export(1)
+	trace("mark export_hud t=%d", now())
+	wait(3000)
+	level.vision_export(2)
+	trace("mark export_plate t=%d", now())
+	wait(2000)
+	level.vision_export(0)
+	return true
+end
+
+local function run()
+	wait(3500)
+	st.each = function()
+		if db.actor and db.actor:alive() then
+			db.actor.health = 1
+		end
+	end
+	pm_cinema.set_hour(13)
+	get_console():execute("hud_draw 1")
+	get_console():execute("hud_crosshair 1")
+	wait(1000)
+	local part = (portal_mod.setting("autotest") or ""):match(":(.+)$")
+	trace("part %s, E76 %s, info %s", tostring(part), tostring(level.vision_info ~= nil), level.vision_info and level.vision_info() or "-")
+	local res = {}
+	if not part or part == "fight" or part == "replay" or part == "export" then
+		local ok = fight(part == "replay")
+		res[#res + 1] = "fight " .. (ok and "PASS" or "FAIL")
+		if part == "export" then
+			res[#res + 1] = "export " .. (export_part() and "PASS" or "FAIL")
+		end
+		if part == "replay" then
+			res[#res + 1] = "replay " .. (replay_part() and "PASS" or "FAIL")
+		end
+		release(st.fight_ids or {})
+	end
+	if not part or part == "ghost" then
+		if level.vision_active and level.vision_active() then
+			level.vision_on(false)
+			wait(600)
+		end
+		res[#res + 1] = "ghost " .. (ghost() and "PASS" or "FAIL")
+	end
+	local all = #res > 0
+	for _, r in ipairs(res) do
+		if r:find("FAIL") then
+			all = false
+		end
+	end
+	st.verdict = (all and "PASS" or "FAIL") .. " " .. table.concat(res, ", ")
+end
+
+local function step()
+	if st.each then
+		pcall(st.each)
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT " .. (st.verdict or "DONE") .. " (vision)")
+		end
+		portal_mod.finish_autotest()
+	end
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local t = time_global()
+	if not st then
+		st = { t = t + 1000 }
+		portal_mod.trace("AUTOTEST armed (vision) level " .. level.name())
+		return
+	end
+	if st.done or t < st.t or st.replaying then
+		return
+	end
+	step()
+end
+
+-- while the replay is open the world stands still: its frames come from here
+function replay_update(dt)
+	if st and st.replaying and not st.done then
+		step()
+	end
+end

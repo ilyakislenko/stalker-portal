@@ -1,0 +1,8 @@
+// portal-mod E76: a glyph or a bar: the atlas' coverage times the vertex colour, premultiplied
+#include "common.h"
+
+float4 main(p_TL I) : SV_Target
+{
+    float a = s_base.Sample(smp_rtlinear, I.Tex0).a * I.Color.a;
+    return float4(I.Color.rgb * a, a);
+}

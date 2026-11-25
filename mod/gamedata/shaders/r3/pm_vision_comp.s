@@ -1,0 +1,13 @@
+-- portal-mod E76: the machine vision's grade (rt_Generic_0 -> rt_Generic_combine)
+function element_0(shader, t_base, t_second, t_detail)
+	shader:begin("stub_screen_space", "pm_vision_comp")
+		:fog(false)
+		:zb(false, false)
+	shader:dx10texture("s_image", "$user$generic0")
+	shader:dx10texture("s_position", "$user$position")
+	shader:dx10texture("s_heat", "$user$heat")
+	shader:dx10texture("s_pm_hud", "$user$pm_vhud")
+	shader:dx10texture("s_pm_glow", "$user$pm_vq0")
+	shader:dx10sampler("smp_rtlinear")
+	shader:dx10sampler("smp_nofilter")
+end

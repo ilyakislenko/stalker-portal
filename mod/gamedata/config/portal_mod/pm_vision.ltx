@@ -1,0 +1,120 @@
+; portal-mod E76: the T-800's machine vision (engine patch E76, xrGame/portal_mod_vision.cpp). UTF-8 here, cp1251 in the game (deploy.py).
+; The key turns it on and off in the game and in a replay; My Mods' "Machine Vision" switch turns the feature off.
+; Lua: level.vision_on(on), vision_toggle(), vision_targets_text(), vision_info(), vision_tune(name, value),
+; vision_export(mode), vision_reload() (reads this file again); pm_vision.targets() is the target list as a table.
+; A text with spaces is in quotes: the game's ini reader drops every space outside them.
+[pm_vision]
+key          = kJ          ; the toggle key (a key name of the game's: kJ, kF7, ...)
+range        = 120         ; m: creatures farther are not read out
+card_range   = 80          ; m: the priority target's card only this near
+lock_radius  = 0.14        ; of the screen's height round its middle: the lock takes the one nearest the crosshair
+lock_time    = 0.40        ; s under the crosshair before the lock
+type_cps     = 55          ; the typed text's characters a second
+color        = 255, 244, 238   ; the HUD (the After Effects comp's)
+color_threat = 255, 70, 46     ; a high threat, the lock
+color_warm   = 255, 160, 96    ; a medium threat
+color_heat   = 255, 196, 72    ; the heat readings
+; the look (level.vision_tune(name, value) changes them live)
+tint         = 0.66        ; the red tritone's strength
+heat         = 1.0         ; the body heat's strength
+heat_range   = 140         ; m: the heat fades out to here
+scan_lines   = 0.22
+grain        = 0.12
+aberration   = 1.0
+vignette     = 0.35
+glow         = 1.6
+hide_game_hud  = true      ; the game's own HUD (minimap, bars, news) off while the vision is up, back after
+hide_crosshair = true      ; and its crosshair
+aim_mark       = true      ; the vision's own faint aim mark in its place (not in a replay)
+
+[pm_vision_text]
+target_prefix = Ц
+mode_scan     = "РЕЖИМ: ОБЗОР"
+mode_lock     = "РЕЖИМ: ЗАХВАТ ЦЕЛИ"
+mode_threat   = "РЕЖИМ: ЗАЧИСТКА"
+threat        = УГРОЗА
+threat_high   = ВЫСОКАЯ
+threat_mid    = СРЕДНЯЯ
+threat_low    = НИЗКАЯ
+threat_none   = НЕТ
+lock          = ЗАХВАТ
+stamp_kill    = ЛИКВИДИРОВАН
+weapon        = ОРУЖИЕ
+no_weapon     = НЕТ
+health        = ЗДОРОВЬЕ
+dist          = ДИСТ
+m             = М
+aiming        = "ОРУЖИЕ НАПРАВЛЕНО НА МЕНЯ"
+enemy_of      = "СЧИТАЕТ МЕНЯ ВРАГОМ"
+hunting       = "ОХОТИТСЯ НА МЕНЯ"
+weapon_away   = "НЕ В РУКАХ"
+fauna         = "ФАУНА ЗОНЫ"
+mutant        = МУТАНТ
+unknown       = ОБЪЕКТ
+heat          = ТЕПЛО
+heat_source   = "ИСТОЧНИК: НЕ ВИДЕН ОПТИКЕ"
+hull          = КОРПУС
+power         = ЭНЕРГИЯ
+servo         = "СЕРВО ОК"
+hostiles      = ВРАЖДЕБНЫХ
+targets       = ЦЕЛЕЙ
+north         = С
+east          = В
+south         = Ю
+west          = З
+azimuth       = АЗ
+pitch         = УГ
+boot_title    = "ВИЗУАЛЬНЫЙ ПРОЦЕССОР: АКТИВЕН"
+boot_1        = "ОПТИКА ........... НОРМА"
+boot_2        = "ТЕПЛОВИЗОР ....... НОРМА"
+boot_3        = "НАВЕДЕНИЕ ........ НОРМА"
+log_boot      = "МАШИННОЕ ЗРЕНИЕ: ВКЛ"
+log_found     = ОБНАРУЖЕН
+log_lock      = ЗАХВАТ
+log_kill      = ЛИКВИДИРОВАН
+log_heat      = "ТЕПЛОВОЙ СЛЕД: ОПТИКА НЕ ВИДИТ"
+log_hit       = "ПОВРЕЖДЕНИЕ КОРПУСА"
+log_armor     = "ПОПАДАНИЕ В БРОНЮ"
+dmg_title     = "ВНЕШНИЕ ПОВРЕЖДЕНИЯ"
+dmg_hits      = ПОПАДАНИЙ
+dmg_suit      = КОМБИНЕЗОН
+dmg_endo      = ЭНДОСКЕЛЕТ
+dmg_minor     = НЕЗНАЧИТЕЛЬНО
+dmg_moderate  = СРЕДНИЕ
+dmg_severe    = КРИТИЧЕСКИЕ
+dmg_note_minor = "ЦАРАПИНЫ КРАСКИ"
+dmg_note      = "ПРОБИТИЕ БРОНИ"
+
+; the communities of SoC as the HUD names them (others: the game's own string table)
+[pm_vision_faction]
+stalker  = ОДИНОЧКА
+bandit   = БАНДИТ
+dolg     = ДОЛГ
+freedom  = СВОБОДА
+army     = ВОЕННЫЕ
+military = ВОЕННЫЕ
+ecolog   = ЭКОЛОГ
+killer   = НАЁМНИК
+monolith = МОНОЛИТ
+zombied  = ЗОМБИРОВАННЫЙ
+trader   = ТОРГОВЕЦ
+arena_enemy = "БОЕЦ АРЕНЫ"
+
+; mutants by a piece of their section's name (the longest match wins)
+[pm_vision_species]
+pseudodog    = ПСЕВДОСОБАКА
+dog          = "СЛЕПОЙ ПЁС"
+flesh        = ПЛОТЬ
+boar         = КАБАН
+bloodsucker  = КРОВОСОС
+snork        = СНОРК
+controller   = КОНТРОЛЁР
+burer        = БЮРЕР
+chimera      = ХИМЕРА
+zombie       = ЗОМБИ
+poltergeist  = ПОЛТЕРГЕЙСТ
+rat          = КРЫСА
+tushkano     = ТУШКАН
+gigant       = ПСЕВДОГИГАНТ
+fracture     = ИЗЛОМ
+cat          = КОТ

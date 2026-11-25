@@ -1,0 +1,14 @@
+// portal-mod E76: x the heat (hotter where it faces the camera), y = 1 marks a ghost for the grade
+#include "common.h"
+
+struct p_g
+{
+    float3 n : TEXCOORD0;
+    float4 old : TEXCOORD1;
+};
+
+float4 main(p_g I) : SV_Target
+{
+    float facing = saturate(-normalize(I.n).z);
+    return float4(0.55 + 0.45 * facing, 1.0, 0.0, 1.0);
+}

@@ -1,0 +1,14 @@
+// portal-mod E76: a 9-tap gaussian in 5 bilinear taps along pm_vdir
+#include "common.h"
+
+Texture2D s_pm_src;
+uniform float4 pm_vdir; // the step, in texture coordinates
+
+float4 main(p_screen I) : SV_Target
+{
+    float2 d = pm_vdir.xy;
+    float4 c = s_pm_src.Sample(smp_rtlinear, I.tc0) * 0.2270270270;
+    c += (s_pm_src.Sample(smp_rtlinear, I.tc0 + d * 1.3846153846) + s_pm_src.Sample(smp_rtlinear, I.tc0 - d * 1.3846153846)) * 0.3162162162;
+    c += (s_pm_src.Sample(smp_rtlinear, I.tc0 + d * 3.2307692308) + s_pm_src.Sample(smp_rtlinear, I.tc0 - d * 3.2307692308)) * 0.0702702703;
+    return c;
+}

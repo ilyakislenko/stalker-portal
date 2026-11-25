@@ -1,0 +1,19 @@
+// portal-mod E76: 4 bilinear taps cover the 4x4 pixels under a quarter-size pixel
+#include "common.h"
+
+Texture2D s_pm_hud;
+Texture2D s_heat;
+uniform float4 pm_vtex; // 1 / width, 1 / height of the full frame
+
+float4 main(p_screen I) : SV_Target
+{
+    float4 h = 0;
+    float heat = 0;
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        float2 o = float2((k & 1) ? 1.0 : -1.0, (k & 2) ? 1.0 : -1.0) * pm_vtex.xy;
+        h += s_pm_hud.Sample(smp_rtlinear, I.tc0 + o);
+        heat += s_heat.Sample(smp_rtlinear, I.tc0 + o).x;
+    }
+    return float4(h.rgb * 0.25, heat * 0.25);
+}
