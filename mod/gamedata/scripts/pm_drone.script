@@ -1,0 +1,1667 @@
+-- The drone (user, 2026-11-24): "a drone you can send out and call back and drop at a given spot, so a mini screen of
+-- shared vision shows up on the screen". A small quadcopter (config\portal_mod\pm_drone.ltx, model tools/drone_ogf.py)
+-- the player carries in the backpack:
+--   B  out of the backpack from the hand, or (already out) to where the crosshair points: it hovers by it (over a floor
+--      3 m up and 2.5 m short of it, before a wall 1.6 m out) and its camera looks at that point;
+--   K  sets it down where the crosshair points, on the ground the physics holds (not on a bush or a tree's crown); it
+--      lies there, the camera over its body looking the way it flew;
+--   U  calls it back: it flies to the hand and goes into the backpack - from wherever it is (user 2026-11-24: set down
+--      where no one could reach it, or flown out past the level's edge, the drone was lost for good): lying, flat, fallen
+--      under the level, on another level - what cannot fly back comes back into the backpack all the same (rescue);
+--   O  takes the controls: it flies as a real quadcopter in acro mode (user, 2026-11-24: «чтобы он мог летать на все
+--      360 градусов, там, вверх ногами, по воздуху ... прям как настоящий дрон 1 в 1»). The rotors push along its own
+--      up, gravity pulls, the air drags. A mode-2 radio's sticks: the mouse is the right stick (pitch and roll as rates:
+--      let go and it holds its attitude - flips, rolls, upside down), W/S/A/D the left one (throttle up / cut, yaw);
+--      no throttle key holds the thrust that hovers it level, Shift+W is full. Space held is angle mode: it levels out
+--      and holds its height. The main view is its camera, fixed on the body and tilted up, so it rolls with it (engine
+--      E21's cine_cam, E48 its roll); it bounces off walls and the ground, and into them too fast the motors stop and it
+--      falls. The player stands still. O again gives the view back; it levels out and hovers.
+-- Using it in the inventory launches it as B does; dropping it (G) leaves it where it falls, transmitting.
+-- While it is out, a mini screen in the top right corner shows its camera: engine E45 renders the world from it into
+-- "$user$drone0" (level.drone_view, paced here at RATE_MS) and the HUD draws that texture with a frame and its numbers.
+-- In flight it is a world item (the same section) carried pose by pose by engine E41 (level.portal_pose_object, no
+-- collisions); set down, the physics has it and the player can also pick it up with F like any item.
+-- portal_mod.script calls update(), on_key_press(dik, bind), on_key_release(dik, bind), reset() and destroy().
+
+SECTION = "pm_drone"
+
+local UP = vector():set(0, 1, 0)
+local DOWN = vector():set(0, -1, 0)
+local RANGE = 250        -- m: farthest point it is sent to (and the crosshair's reach)
+local VMAX = 14          -- m/s cruise
+local ACC = 9            -- m/s^2
+local HOVER_H = 3.0      -- m over a floor it is sent to,
+local HOVER_BACK = 2.5   -- m short of it toward the player: its camera sees the point and around it, not the grass
+                         -- under itself (take drone_03: straight over the point the picture was all grass)
+local STANDOFF = 1.6     -- m back from a wall / an object it is sent to
+local BOTTOM = 0.092     -- m from the model's origin down to its skids (tools/drone_ogf.py: bounds y -0.0915)
+local LENS = { fwd = 0.18, up = -0.045 }  -- the camera under the nose
+local FOV = 72           -- the camera's vertical field of view
+local RATE_MS = 33       -- a picture every 33 ms (30 a second)
+local PIP = { x = 652, y = 16, w = 300, h = 225 } -- in the HUD's 1024x768: on a 16:9 screen 16:9 like the picture
+local PIP_FPV = { x = 712, y = 36, w = 208, h = 156 } -- under the FPV display: 1335..1725 x 51..270 of a 1920x1080 screen
+local NOISE_MS = 380     -- the feed shows noise this long when it starts
+local SND = "ambient\\x16\\x16_engine1_run"
+
+local G = 9.81
+-- the battery (user 2026-11-24: «зарядку»): a 4S pack, in units of power x seconds. It draws 0.12 for the camera and
+-- the link and thr^1.4 x 1.6 for the motors, so hovering (throttle 0.25) empties it in 6 minutes, full throttle in
+-- a minute and a quarter; lying on the ground transmitting, in 40 minutes. In the backpack it charges in 3 minutes.
+local BAT_CAP = 126
+local BAT_CHARGE_S = 180
+local BAT_LOW, BAT_CRIT = 0.2, 0.05  -- a warning; it lands where it is
+local OUT_BELOW = 20     -- m under the level's lowest point: fallen out of it (the physics stops a body at 30, PHWorld)
+-- the link: full to 180 m, none at 480 m; a wall or the ground between the player and it takes nearly half
+local LINK_FULL, LINK_NONE = 180, 480
+
+local st = nil
+local hud = nil
+local osd = nil          -- the flight display over the main view while it is flown by hand
+local keys = nil
+local ACRO = nil         -- flown by hand (pm_drone.ltx acro_*)
+
+function trace(fmt, ...)
+	portal_mod.trace("[drone] " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function along(p, dir, k)
+	return vector():set(p):add(vector():set(dir):mul(k))
+end
+
+local function flat(d)
+	local f = v3(d.x, 0, d.z)
+	if f:magnitude() < 1e-4 then
+		return v3(0, 0, 1)
+	end
+	return f:normalize()
+end
+
+local function lerp_v(a, b, k)
+	return v3(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k)
+end
+
+local function cfg_key(name, default)
+	local ini = system_ini()
+	local v = ini:section_exist(SECTION) and ini:line_exist(SECTION, name) and ini:r_string(SECTION, name) or default
+	return DIK_keys[v] or DIK_keys[default]
+end
+
+local function cfg(name, default)
+	local ini = system_ini()
+	if not (ini:section_exist(SECTION) and ini:line_exist(SECTION, name)) then
+		return default
+	end
+	return type(default) == "number" and ini:r_float(SECTION, name) or ini:r_string(SECTION, name)
+end
+
+local function load_keys()
+	keys = {
+		send = cfg_key("key_send", "DIK_B"),
+		land = cfg_key("key_land", "DIK_K"),
+		recall = cfg_key("key_recall", "DIK_U"),
+		manual = cfg_key("key_manual", "DIK_O"),
+		mode = cfg_key("key_mode", "DIK_C"),    -- flown by hand: the normal mode <-> acro
+	}
+	ACRO = {
+		gain = cfg("acro_mouse_gain", 2.2),            -- it turns this many times what the mouse would turn the view
+		rate = math.rad(cfg("acro_max_rate", 800)),    -- the fastest roll / pitch (a racing quad: 600-1000 deg/s)
+		yaw = math.rad(cfg("acro_yaw_rate", 240)),     -- yaw on A/D
+		twr = cfg("acro_thrust_to_weight", 4),         -- full throttle lifts this many times its weight
+		tilt = math.rad(cfg("acro_camera_tilt", 20)),  -- the camera's uptilt on the body
+		fov = cfg("acro_fov", 82),
+		mouse_x = cfg("acro_mouse_x", "roll"),         -- roll (mode 2), or yaw (then A/D roll)
+		invert = cfg("acro_invert_pitch", 0) ~= 0,     -- 0: the mouse pushed forward tips the nose down, as a stick does
+		crash = cfg("acro_crash_speed", 13),           -- m/s into a wall or the ground: the motors stop, it falls
+		start = cfg("manual_mode", "normal") == "acro" and "acro" or "normal", -- the mode O starts in
+		ngain = cfg("normal_mouse_gain", 1),          -- normal mode: the mouse turns it as it would the player's view
+		nspeed = cfg("normal_speed", 11),              -- m/s on W/S/A/D
+		nfast = cfg("normal_speed_fast", 20),          -- with Shift
+		nclimb = cfg("normal_climb", 4),               -- m/s on Space / Ctrl (x1.5 with Shift)
+		ntilt = math.rad(cfg("normal_max_tilt", 35)),  -- its steepest lean
+	}
+end
+
+local function enabled()
+	return not mod_manager or not mod_manager.enabled or mod_manager.enabled("drone")
+end
+
+-- ------------------------------------------------------------------------------------------------------------- world
+-- a surface the physics does not hold (bushes, leaves): rays stop on it, a body falls through
+local function passable(rq)
+	local ok, yes = pcall(function() return rq.mtl ~= nil and rq.mtl.Flags:test(SGameMtlFlags.flPassable) end)
+	return ok and yes
+end
+
+-- the floor below p; solid: the first one the physics stands on (take drone_03: set down on a tree's crown at the
+-- crosshair, it fell 10 m through it once the physics had it)
+local function ground_below(p, reach, solid)
+	local from = v3(p.x, p.y + 0.3, p.z)
+	local left = (reach or 200) + 0.3
+	for _ = 1, 10 do
+		local rq = level.ray_query(from, DOWN, left, rq_target.rqtStatic, db.actor)
+		if not rq.result then
+			return nil
+		end
+		if not (solid and passable(rq)) then
+			return from.y - rq.range
+		end
+		from = v3(from.x, from.y - rq.range - 0.03, from.z)
+		left = left - rq.range - 0.03
+		if left <= 0 then
+			return nil
+		end
+	end
+	return nil
+end
+
+local function clear(a, b, pad)
+	local d = vector():sub(b, a)
+	local len = d:magnitude()
+	if len < 0.05 then
+		return true
+	end
+	d:div(len)
+	local rq = level.ray_query(a, d, len, rq_target.rqtStatic, db.actor)
+	return not rq.result or rq.range > len - (pad or 0.3)
+end
+
+-- the floor the physics stands on below p (for the lab scenario)
+function solid_ground(p, reach)
+	return ground_below(p, reach, true)
+end
+
+-- where the crosshair points: the point, the static surface's normal there (nil: none or an object), the object hit
+function aim()
+	local eye, dir = pm_portals.eye_view()
+	local rq = level.ray_query(eye, dir, RANGE, rq_target.rqtBoth, db.actor)
+	local dist = rq.result and rq.range or RANGE
+	local p = along(eye, dir, dist)
+	local n = nil
+	if rq.result then
+		local ns = level.ray_query_normal(eye, dir, dist + 0.3)
+		if ns:magnitude() > 0.5 then
+			n = ns
+		end
+	end
+	return p, n, rq.result and rq.object or nil, eye, dir
+end
+
+-- hover point for a point sent to: over a floor, back from a wall or an object, never into the ground
+local function hover_for(p, n, eye)
+	local h
+	if n and n.y > 0.6 then
+		local over = along(p, UP, HOVER_H)
+		h = along(over, flat(vector():sub(eye, p)), HOVER_BACK)
+		if not clear(over, h) then
+			h = over
+		end
+	else
+		local back = n and vector():set(n) or vector():sub(eye, p):normalize()
+		h = along(p, back, STANDOFF)
+		h.y = h.y + 0.6
+	end
+	local g = ground_below(h, 30)
+	if g and h.y < g + 1.2 then
+		h.y = g + 1.2
+	end
+	return h
+end
+
+-- where it sets down for a point aimed at: on a floor there, at a wall's foot, under a point in the air
+local function landing_for(p, n, eye)
+	local q = vector():set(p)
+	if not (n and n.y > 0.6) then
+		local back = n and vector():set(n) or vector():sub(eye, p):normalize()
+		q = along(p, flat(back), 0.45)
+	end
+	local g = ground_below(v3(q.x, q.y + 0.5, q.z), 60, true)
+	if g then
+		q.y = g
+	end
+	return v3(q.x, q.y + BOTTOM, q.z)
+end
+
+-- waypoints from a to b: straight if clear, else up to a height where it is clear over both ends, then down
+local function plan(a, b)
+	if clear(a, b) then
+		return { b }
+	end
+	local top = math.max(a.y, b.y)
+	for _, h in ipairs({ 2, 4, 7, 11, 16, 22, 30 }) do
+		local A = v3(a.x, top + h, a.z)
+		local B = v3(b.x, top + h, b.z)
+		if clear(a, A) and clear(A, B) and clear(B, b) then
+			return { A, B, b }
+		end
+	end
+	return { v3(a.x, top + 30, a.z), v3(b.x, top + 30, b.z), b }
+end
+
+-- ----------------------------------------------------------------------------------------------------------- object
+local function obj()
+	return st and st.id and level.object_by_id(st.id) or nil
+end
+
+local function release_world()
+	if st.id then
+		local se = alife():object(st.id)
+		if se then
+			alife():release(se, true)
+		end
+	end
+	st.id = nil
+end
+
+local function spawn_world(p)
+	local a = db.actor
+	local se = alife():create(SECTION, p, a:level_vertex_id(), a:game_vertex_id())
+	st.id = se.id
+	-- never offline: past the ALife's switch distance (~150 m off the player) an item goes offline - its model stopped
+	-- where it was while the drone flew on, and set down out there it lay out of the script's reach (pm_heli, pm_cinema)
+	pcall(function() alife():set_switch_offline(se.id, false) end)
+	pcall(function() alife():set_switch_online(se.id, true) end)
+	trace("spawned world drone id %d at (%.1f, %.1f, %.1f)", se.id, p.x, p.y, p.z)
+end
+
+-- the drone's body pose: +z along its heading on the plane square to its tilted up
+local function body_axes()
+	local t = vector():set(st.tilt)
+	local up = v3(t.x, 1, t.z):normalize()
+	local h = v3(math.sin(st.yaw), 0, math.cos(st.yaw))
+	local fwd = vector():set(h):sub(vector():set(up):mul(h:dotproduct(up))):normalize()
+	return fwd, up
+end
+
+-- the camera's look in the normal mode: on the gimbal, the heading and the tilt, level (no roll)
+local function gimbal_axes(a)
+	local cg, sg = math.cos(a.gp), math.sin(a.gp)
+	local sy, cy = math.sin(a.yaw), math.cos(a.yaw)
+	return v3(cg * sy, -sg, cg * cy), v3(sg * sy, cg, sg * cy)
+end
+
+-- v turned by angle a about the unit axis k (Rodrigues)
+local function rot(v, k, a)
+	local c, s = math.cos(a), math.sin(a)
+	local kv = vector():crossproduct(k, v)
+	local kd = k:dotproduct(v) * (1 - c)
+	return v3(v.x * c + kv.x * s + k.x * kd, v.y * c + kv.y * s + k.y * kd, v.z * c + kv.z * s + k.z * kd)
+end
+
+-- the acro body's axes made square again after a turn (forward kept); returns its right
+local function ortho(a)
+	a.f:normalize()
+	local r = vector():crossproduct(a.u, a.f)
+	if r:magnitude() < 1e-4 then
+		r = vector():crossproduct(UP, a.f)
+		if r:magnitude() < 1e-4 then
+			r = v3(1, 0, 0)
+		end
+	end
+	r:normalize()
+	a.u = vector():crossproduct(a.f, r)
+	return r
+end
+
+-- the acro body turned toward level, its heading kept (angle mode; and after it is flown by hand); true once level
+local function level_out(dt, rate)
+	local a = st.ac
+	local axis = vector():crossproduct(a.u, UP)
+	local s = axis:magnitude()
+	local ang = math.atan2(s, a.u:dotproduct(UP))
+	if ang < 0.01 then
+		return true
+	end
+	if s < 1e-4 then
+		axis = vector():set(a.f) -- exactly upside down: roll over
+	else
+		axis:div(s)
+	end
+	local step = math.min(ang, rate * dt)
+	a.u = rot(a.u, axis, step)
+	a.f = rot(a.f, axis, step)
+	ortho(a)
+	return ang - step < 0.01
+end
+
+local function pose()
+	local o = obj()
+	if not o or o:parent() then
+		return
+	end
+	local fwd, up
+	if st.ac then
+		fwd, up = st.ac.f, st.ac.u -- flown by hand (or levelling out after it): its own attitude
+	else
+		fwd, up = body_axes()
+	end
+	local bob = st.mode == "hover" and 0.025 * math.sin(time_global() * 0.0021) or 0
+	level.portal_pose_object(st.id, along(st.pos, UP, bob), fwd, up, false)
+end
+
+-- ------------------------------------------------------------------------------------------------------------ sound
+local function sound_update(on)
+	if on then
+		if not st.snd then
+			st.snd = sound_object(SND)
+		end
+		if not st.snd:playing() then
+			st.snd:play_at_pos(db.actor, st.pos, 0, sound_object.s3d + sound_object.looped)
+		end
+		st.snd:set_position(st.pos)
+		local sp = st.vel:magnitude()
+		if st.manual and st.ac then
+			st.snd.frequency = 1.45 + st.ac.thr * 0.9 -- the motors' pitch follows the throttle
+		else
+			st.snd.frequency = 1.65 + math.min(sp, VMAX) * 0.035
+		end
+		st.snd.volume = 0.55
+	elseif st.snd and st.snd:playing() then
+		st.snd:stop()
+	end
+end
+
+local function beep()
+	local s = sound_object("detectors\\DA-2_beep1")
+	s:play(db.actor, 0, sound_object.s2d)
+end
+
+-- -------------------------------------------------------------------------------------------------------------- HUD
+local function new_static(parent, x, y, w, h, tex, color)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(x, y, w, h)
+	if tex then
+		s:InitTexture(tex)
+		s:SetStretchTexture(true)
+	end
+	if color then
+		s:SetColor(color)
+	end
+	parent:AttachChild(s)
+	return s
+end
+
+local function new_text(parent, x, y, w, h, font, align)
+	local s = new_static(parent, x, y, w, h)
+	s:SetFont(font)
+	s:SetTextAlign(align or CGameFont.alLeft)
+	s:SetTextColor(235, 255, 255, 255)
+	return s
+end
+
+-- fpv: flown by hand under the FPV display - a smaller screen of the player's eyes in the top right corner, between
+-- the display's compass and its corner, no status line (the display shows it all)
+local function hud_open(fpv, quiet)
+	if hud then
+		return
+	end
+	local PIP = fpv and PIP_FPV or PIP
+	local w = CUIWindow()
+	local bar = fpv and 8 or 30
+	w:Init(PIP.x - 4, PIP.y - 4, PIP.w + 8, PIP.h + bar)
+	hud = { wnd = w, t0 = time_global(), fpv = fpv }
+	hud.back = new_static(w, 0, 0, PIP.w + 8, PIP.h + bar, "portal_mod\\pm_white", GetARGB(170, 0, 0, 0))
+	hud.video = new_static(w, 4, 4, PIP.w, PIP.h)
+	local ok = level.drone_view ~= nil and pcall(function() hud.video:InitTextureEx("$user$drone0", "hud\\set") end)
+	if not ok then
+		hud.video:InitTexture("portal_mod\\pm_drone_noise")
+		hud.no_engine = true
+	end
+	hud.video:SetStretchTexture(true)
+	hud.noise = new_static(w, 4, 4, PIP.w, PIP.h, "portal_mod\\pm_drone_noise")
+	hud.frame = new_static(w, 4, 4, PIP.w, PIP.h, "portal_mod\\pm_drone_frame", GetARGB(200, 255, 255, 255))
+	hud.rec = new_text(w, 14, 10, 80, 16, GetFontLetterica16Russian())
+	hud.rec:SetTextColor(255, 255, 60, 50)
+	hud.name = new_text(w, 70, 10, 120, 16, GetFontLetterica16Russian())
+	hud.name:SetText(fpv and "ОПЕРАТОР" or "ДРОН-1")
+	hud.mode = new_text(w, PIP.w - 150, 10, 140, 16, GetFontLetterica16Russian(), CGameFont.alRight)
+	hud.info = new_text(w, 8, PIP.h + 8, PIP.w - 8, 18, GetFontLetterica16Russian())
+	hud.speed = new_text(w, PIP.w - 120, PIP.h + 8, 120, 18, GetFontLetterica16Russian(), CGameFont.alRight)
+	if fpv then
+		hud.mode:Show(false)
+		hud.info:Show(false)
+		hud.speed:Show(false)
+	end
+	get_hud():AddDialogToRender(w)
+	if not quiet then
+		beep()
+	end
+	trace("screen on (engine view %s%s)", tostring(not hud.no_engine), fpv and ", fpv layout" or "")
+end
+
+local function hud_close()
+	if not hud then
+		return
+	end
+	pcall(function() get_hud():RemoveDialogToRender(hud.wnd) end)
+	hud = nil
+	trace("screen off")
+end
+
+-- the same screen in the other layout (drawn over everything opened before it)
+local function hud_relayout(fpv)
+	if hud and hud.fpv ~= fpv then
+		local t0 = hud.t0
+		hud_close()
+		hud_open(fpv, true)
+		hud.t0 = t0 -- no noise: the picture goes on
+	end
+end
+
+local MODE_TEXT = { launch = "ВЗЛЕТ", fly = "ПОЛЕТ", hover = "ЗАВИС", land = "ПОСАДКА", landed = "НА ЗЕМЛЕ",
+	recall = "ВОЗВРАТ", manual = "АКРО" }
+
+local function hud_update(now)
+	if not hud then
+		return
+	end
+	local age = now - hud.t0
+	local live = not hud.no_engine and age > NOISE_MS and st.views > 2 and st.bat > 0 and st.lq > 6
+	hud.noise:Show(not live)
+	if not live then
+		local v = math.random(150, 255)
+		hud.noise:SetColor(GetARGB(255, v, v, v))
+	end
+	hud.rec:SetText(math.floor(now / 500) % 2 == 0 and "[ЗАП]" or "")
+	if st.manual then
+		hud.mode:SetText(st.ac and st.ac.mode == "normal" and "НОРМАЛ" or (st.held[key_bindings.kJUMP] and "ГОРИЗОНТ" or "АКРО"))
+	else
+		hud.mode:SetText(MODE_TEXT[st.mode] or "")
+	end
+	local a = db.actor:position()
+	local g = ground_below(st.pos, 200, true)
+	local alt = g and (st.pos.y - BOTTOM - g) or 0
+	if hud.no_engine then
+		hud.info:SetText("НЕТ ВИДЕО: нужен движок E45")
+	else
+		hud.info:SetText(string.format("Д %d м   В %.1f м   БАТ %d%%", math.floor(st.pos:distance_to(a) + 0.5), math.max(alt, 0),
+			math.floor(st.bat * 100 + 0.5)))
+	end
+	hud.speed:SetText(string.format("%d м/с", math.floor(st.vel:magnitude() + 0.5)))
+end
+
+-- flown by hand: an FPV goggles' display over the main view - mode, flight time, throttle, height, speed, the centre
+local function osd_open()
+	if osd then
+		return
+	end
+	local w = CUIWindow()
+	w:Init(0, 0, 1024, 768)
+	osd = { wnd = w }
+	local font = GetFontLetterica18Russian and GetFontLetterica18Russian() or GetFontLetterica16Russian()
+	osd.mode = new_text(w, 40, 36, 300, 22, font)
+	osd.time = new_text(w, 684, 36, 300, 22, font, CGameFont.alRight)
+	osd.cross = new_text(w, 482, 372, 60, 22, font, CGameFont.alCenter)
+	osd.cross:SetText("-  +  -")
+	osd.thr = new_text(w, 40, 706, 300, 22, font)
+	osd.alt = new_text(w, 362, 706, 300, 22, font, CGameFont.alCenter)
+	osd.speed = new_text(w, 684, 706, 300, 22, font, CGameFont.alRight)
+	get_hud():AddDialogToRender(w)
+end
+
+local function osd_close()
+	if not osd then
+		return
+	end
+	pcall(function() get_hud():RemoveDialogToRender(osd.wnd) end)
+	osd = nil
+end
+
+local function osd_update(now)
+	local a = osd and st.ac
+	if not a then
+		return
+	end
+	osd.mode:SetText(a.mode == "normal" and "НОРМАЛ" or (st.held[key_bindings.kJUMP] and "ГОРИЗОНТ" or "АКРО"))
+	local s = math.floor((now - a.t0) / 1000)
+	osd.time:SetText(string.format("%02d:%02d", math.floor(s / 60), s % 60))
+	osd.thr:SetText(string.format("ГАЗ %d%%", math.floor(a.thr * 100 + 0.5)))
+	local g = ground_below(st.pos, 200, true)
+	osd.alt:SetText(string.format("В %.1f м", g and math.max(0, st.pos.y - BOTTOM - g) or 0))
+	osd.speed:SetText(string.format("%d км/ч", math.floor(st.vel:magnitude() * 3.6 + 0.5)))
+end
+
+-- -------------------------------------------------------------------------------------------- battery and the link
+-- what it draws (power units) and the throttle it flies at: flown by hand its own; flown by orders the thrust its
+-- acceleration takes against gravity; lying on the ground only the camera and the link
+local function power_draw()
+	if st.mode == "landed" then
+		return 0.05, 0
+	end
+	local thr
+	if st.manual and st.ac then
+		thr = st.ac.thr
+	else
+		thr = math.min(1, vector():set(st.acc):add(v3(0, G, 0)):magnitude() / (ACRO.twr * G))
+	end
+	return 0.12 + thr ^ 1.4 * 1.6, thr
+end
+
+local function battery_update(now, dt)
+	if st.mode == "pocket" then
+		st.bat = math.min(1, st.bat + dt / BAT_CHARGE_S)
+	else
+		st.bat = math.max(0, st.bat - power_draw() * dt / BAT_CAP)
+	end
+	if now - st.bat_t > 3000 then
+		st.bat_t = now
+		pcall(xr_logic.pstor_store, db.actor, "pm_drone_bat", st.bat)
+	end
+end
+
+-- the 4S pack's voltage: 16.8 full, 14.0 empty, sagging under throttle
+local function volts()
+	local _, thr = power_draw()
+	return 4 * (3.5 + 0.7 * st.bat ^ 0.75) - thr * 0.9
+end
+
+-- link quality 0..100: by the distance from the player's head, nearly halved through a wall or a hill
+local function link_update(now, dt)
+	if now - st.lq_t > 200 then
+		st.lq_t = now
+		local eye = along(db.actor:position(), UP, 1.6)
+		local d = st.pos:distance_to(eye)
+		local q = 100 * math.max(0, math.min(1, (LINK_NONE - d) / (LINK_NONE - LINK_FULL)))
+		if d > 1.5 then
+			local rq = level.ray_query(eye, vector():sub(st.pos, eye):div(d), d - 0.5, rq_target.rqtStatic, db.actor)
+			if rq.result then
+				q = q * 0.55 - 8
+			end
+		end
+		st.lq_want = math.max(0, q)
+		if st.link_test then -- the lab's stand-in for flying out of range (pm_drone_test drone:power)
+			st.lq_want = st.link_test
+		end
+	end
+	st.lq = st.lq + ((st.lq_want or st.lq) - st.lq) * math.min(1, dt * 3)
+end
+
+local function warning()
+	if st.mode ~= "pocket" and st.lq <= 2 then
+		return "lost", true
+	elseif st.bat <= 0 then
+		return "empty", true
+	elseif st.bat <= BAT_CRIT then
+		return "critbat", true
+	elseif st.lq < 25 then
+		return "weak", false
+	elseif st.bat <= BAT_LOW then
+		return "lowbat", false
+	end
+	return nil, false
+end
+
+-- the FPV display's numbers (pm_drone_fpv.update)
+local function fpv_data(now)
+	local a = db.actor:position()
+	local d, n = st.cam_dir, st.cam_n or UP
+	local h = v3(d.x, 0, d.z)
+	if h:magnitude() > 0.2 then
+		st.fpv_heading = (math.deg(math.atan2(h.x, h.z)) + 360) % 360
+	end
+	local hr = math.rad(st.fpv_heading or 0)
+	local fh, rh = v3(math.sin(hr), 0, math.cos(hr)), v3(math.cos(hr), 0, -math.sin(hr))
+	local to = v3(a.x - st.pos.x, 0, a.z - st.pos.z)
+	local g = ground_below(st.pos, 300, true)
+	local warn, red = warning()
+	local failsafe = st.lq <= 2
+	return {
+		mode = failsafe and "failsafe" or (st.ac.mode == "normal" and "normal" or (st.held[key_bindings.kJUMP] and "horizon" or "acro")),
+		thr = st.ac.thr, bat = st.bat, volt = volts(), lq = st.lq,
+		dist = st.pos:distance_to(a), home = math.atan2(to:dotproduct(rh), to:dotproduct(fh)),
+		alt = g and math.max(0, st.pos.y - BOTTOM - g) or 0, vs = st.vel.y, speed = st.vel:magnitude() * 3.6,
+		heading = st.fpv_heading or 0, t = (now - (st.launched_t or now)) / 1000,
+		lat = 51.27 + st.pos.z / 111320, lon = 30.07 + st.pos.x / 69600, warn = warn, warn_red = red,
+		cam = { d = d, n = n, r = vector():crossproduct(n, d), k = 540 / math.tan(math.rad(ACRO.fov) / 2) },
+	}
+end
+
+-- --------------------------------------------------------------------------------------------------------- camera
+local function lens()
+	if st.mode == "landed" then
+		-- lying, it looks out from over its body: the nose camera 5 cm off a slope went under the ground's surface and
+		-- showed the fog colour from below (takes drone_02/03)
+		local p = along(st.pos, UP, 0.14)
+		local g = ground_below(p, 0.5)
+		if g and p.y < g + 0.18 then
+			p.y = g + 0.18
+		end
+		return p
+	end
+	if st.ac then
+		return along(along(st.pos, st.ac.f, LENS.fwd), st.ac.u, LENS.up)
+	end
+	local fwd, up = body_axes()
+	return along(along(st.pos, fwd, LENS.fwd), UP, LENS.up)
+end
+
+-- the camera is on a gimbal: level (no roll), turned toward what it looks at
+local function camera_want()
+	local p = lens()
+	if st.look then
+		local d = vector():sub(st.look, p)
+		if d:magnitude() > 0.5 then
+			return p, d:normalize()
+		end
+	end
+	local h = v3(math.sin(st.yaw), 0, math.cos(st.yaw))
+	local pitch = st.mode == "landed" and 0.04 or -0.22
+	return p, v3(h.x, pitch, h.z):normalize()
+end
+
+local function view_update(now, dt)
+	if st.manual then
+		-- the main view is its camera, fixed on the body and tilted up: it rolls and flips with it (E48); the mini screen
+		-- shows the player's own eyes
+		local a, t = st.ac, ACRO.tilt
+		local d = along(vector():set(a.f):mul(math.cos(t)), a.u, math.sin(t))
+		local n = along(vector():set(a.u):mul(math.cos(t)), a.f, -math.sin(t))
+		if a.mode == "normal" then -- on its gimbal: level, where the mouse turned it
+			d, n = gimbal_axes(a)
+		end
+		local p = lens()
+		st.cam_dir, st.cam_n = d, n
+		if level.cine_cam_up then
+			level.cine_cam_up(p, d, n, ACRO.fov)
+		else
+			level.cine_cam(p, d, ACRO.fov)
+		end
+		if level.drone_view and now - st.view_t >= RATE_MS then
+			local c = actor_camera(0)
+			level.drone_view(vector():set(c.position), vector():set(c.direction), UP, db.actor:id(), 0)
+			st.view_t, st.views = now, st.views + 1
+		end
+		return
+	end
+	local p, want = camera_want()
+	st.cam_dir = st.cam_dir and lerp_v(st.cam_dir, want, math.min(1, dt * 5)):normalize() or want
+	if level.drone_view and now - st.view_t >= RATE_MS then
+		local sway = 0.004 * math.sin(now * 0.0017)
+		local d = v3(st.cam_dir.x + sway, st.cam_dir.y, st.cam_dir.z - sway):normalize()
+		level.drone_view(p, d, UP, st.id or 65535, FOV)
+		st.view_t, st.views = now, st.views + 1
+	end
+end
+
+-- -------------------------------------------------------------------------------------------------------- movement
+local function set_route(points, mode, look)
+	st.route = points
+	st.mode = mode
+	st.look = look
+	st.stuck_t = nil
+end
+
+local function steer(dt, goal, vmax)
+	local d = vector():sub(goal, st.pos)
+	local dist = d:magnitude()
+	local want = v3(0, 0, 0)
+	if dist > 0.02 then
+		local sp = math.min(vmax, math.sqrt(2 * ACC * 0.8 * dist), dist * 3.5)
+		want = vector():set(d):mul(sp / dist)
+	end
+	-- an obstacle ahead (going sideways, short of the goal): climb over it. Only the horizontal motion is probed and never
+	-- past the goal - probing along a descent saw the floor under the hover point as an obstacle and held it 2 m up
+	-- (take drone_02)
+	local vh = v3(st.vel.x, 0, st.vel.z)
+	local sph = vh:magnitude()
+	if sph > 0.5 then
+		local togo = v3(d.x, 0, d.z):magnitude()
+		local reach = math.min(sph * 0.5 + 0.6, togo + 0.3)
+		local rq = level.ray_query(st.pos, vh:div(sph), reach, rq_target.rqtStatic, db.actor)
+		if rq.result then
+			want.x, want.z = want.x * 0.3, want.z * 0.3
+			want.y = math.max(want.y, 3)
+		end
+	end
+	local dv = vector():sub(want, st.vel)
+	local m = dv:magnitude()
+	local lim = ACC * dt
+	if m > lim then
+		dv:mul(lim / m)
+	end
+	st.acc = vector():set(dv):div(math.max(dt, 1e-3))
+	st.vel:add(dv)
+	st.pos:add(vector():set(st.vel):mul(dt))
+	-- never into the ground (except setting down)
+	if st.mode ~= "land" then
+		local g = ground_below(st.pos, 1)
+		if g and st.pos.y < g + 0.45 then
+			st.pos.y = g + 0.45
+			st.vel.y = math.max(st.vel.y, 0)
+		end
+	end
+	return dist
+end
+
+local function face(dt, dir_h)
+	if dir_h:magnitude() < 1e-3 then
+		return
+	end
+	local want = math.atan2(dir_h.x, dir_h.z)
+	local d = (want - st.yaw + math.pi) % (2 * math.pi) - math.pi
+	local step = 3.2 * dt
+	st.yaw = st.yaw + math.max(-step, math.min(step, d))
+end
+
+local function attitude(dt)
+	-- leans into its acceleration and its speed, as a quadcopter does
+	local t = v3(st.acc.x * 0.035 + st.vel.x * 0.02, 0, st.acc.z * 0.035 + st.vel.z * 0.02)
+	local m = t:magnitude()
+	if m > 0.42 then
+		t:mul(0.42 / m)
+	end
+	st.tilt = lerp_v(st.tilt, t, math.min(1, dt * 6))
+end
+
+-- the first surface the physics holds along a ray (leaves and bushes are flown through, as a body falls through them)
+local function solid_hit(from, dir, len)
+	local p, base, left = vector():set(from), 0, len
+	for _ = 1, 6 do
+		local rq = level.ray_query(p, dir, left, rq_target.rqtStatic, db.actor)
+		if not rq.result then
+			return nil
+		end
+		if not passable(rq) then
+			return base + rq.range
+		end
+		local adv = rq.range + 0.05
+		p = along(p, dir, adv)
+		base, left = base + adv, left - adv
+		if left <= 0 then
+			return nil
+		end
+	end
+	return nil
+end
+
+-- flown by hand: a step along its velocity; into a wall or the ground it stops short of it (its arms' reach sideways,
+-- its skids' downward) and bounces off. Returns the speed it struck with, if it did
+local function acro_move(dt)
+	local step = vector():set(st.vel):mul(dt)
+	local len = step:magnitude()
+	if len < 1e-5 then
+		return nil
+	end
+	local dir = vector():set(step):div(len)
+	local rad = 0.1 + 0.14 * (1 - math.abs(dir.y))
+	local hit = solid_hit(st.pos, dir, len + rad)
+	if not hit then
+		st.pos:add(step)
+		return nil
+	end
+	st.pos = along(st.pos, dir, math.max(0, hit - rad))
+	local n = level.ray_query_normal(st.pos, dir, rad + 0.6)
+	if not n or n:magnitude() < 0.5 then
+		n = vector():set(dir):mul(-1)
+	end
+	local vn = st.vel:dotproduct(n)
+	if vn >= 0 then
+		return nil
+	end
+	st.vel:sub(vector():set(n):mul(vn * 1.3)):mul(0.8) -- a third of it back off the surface, the rest slides on
+	return -vn
+end
+
+-- ----------------------------------------------------------------------------------------------------------- orders
+local function hand_point()
+	local eye, dir = pm_portals.eye_view()
+	local head = along(db.actor:position(), UP, 1.6)
+	if eye:distance_to(head) > 3 then
+		-- the view still its camera: the frame the controls were taken from the player (the return home, the failsafe).
+		-- Take drone_rescue_01: the hand point by the drone then, the "no closer" watch read 0.7 m and rescued it 6 s
+		-- into its way home (and under 0.45 m it would have been put into the backpack on the spot)
+		eye, dir = head, db.actor:direction()
+	end
+	local f = flat(dir)
+	local r = v3(f.z, 0, -f.x)
+	return v3(eye.x + f.x * 0.55 + r.x * 0.35, eye.y - 0.25, eye.z + f.z * 0.55 + r.z * 0.35)
+end
+
+local function new_state()
+	local bat = 1
+	pcall(function() bat = xr_logic.pstor_retrieve(db.actor, "pm_drone_bat", 1) end)
+	return { mode = "pocket", pos = v3(0, 0, 0), vel = v3(0, 0, 0), acc = v3(0, 0, 0), tilt = v3(0, 0, 0), yaw = 0,
+		route = {}, views = 0, view_t = 0, held = {}, manual = false, bat = bat or 1, lq = 100, lq_t = 0, bat_t = 0 }
+end
+
+local function launch_from_hand(goal_fn)
+	local item = db.actor:object(SECTION)
+	if item then
+		local se = alife():object(item:id())
+		if se then
+			alife():release(se, true)
+		end
+	end
+	st.item_id, st.item_gone = nil, nil
+	local p = hand_point()
+	st.pos = p
+	st.vel = v3(0, 2.5, 0)
+	local eye, dir = pm_portals.eye_view()
+	st.yaw = math.atan2(dir.x, dir.z)
+	spawn_world(p)
+	st.launched_t = time_global()
+	goal_fn()
+	-- first up out of the hand
+	table.insert(st.route, 1, along(p, UP, 1.2))
+	st.mode = st.mode == "land" and "land" or "launch"
+	hud_open()
+end
+
+function send_to_aim()
+	local p, n, o, eye = aim()
+	local h = hover_for(p, n, eye)
+	set_route(plan(st.pos, h), "fly", p)
+	trace("send -> hover (%.1f, %.1f, %.1f) looking at (%.1f, %.1f, %.1f), %d waypoints", h.x, h.y, h.z, p.x, p.y, p.z, #st.route)
+end
+
+function land_at_aim()
+	local p, n, o, eye = aim()
+	local q = landing_for(p, n, eye)
+	local over = along(q, UP, 1.6)
+	local r = plan(st.pos, over)
+	table.insert(r, q)
+	set_route(r, "land", nil)
+	st.land_yaw = math.atan2(q.x - st.pos.x, q.z - st.pos.z)
+	trace("land -> (%.1f, %.1f, %.1f), %d waypoints", q.x, q.y, q.z, #st.route)
+end
+
+function recall()
+	set_route({}, "recall", nil)
+	st.rc_best, st.rc_t = nil, nil
+	trace("recall")
+end
+
+-- a world drone the player did not launch this session (a save loaded with it out, dropped with G)
+local function adopt(o)
+	st.id = o:id()
+	pcall(function() alife():set_switch_offline(st.id, false) end)
+	pcall(function() alife():set_switch_online(st.id, true) end)
+	st.pos = vector():set(o:position())
+	st.vel = v3(0, 0, 0)
+	local d = o:direction()
+	st.yaw = math.atan2(d.x, d.z)
+	st.mode = "landed"
+	st.route = {}
+	trace("adopted world drone id %d at (%.1f, %.1f, %.1f)", st.id, st.pos.x, st.pos.y, st.pos.z)
+	hud_open()
+end
+
+local function find_world()
+	local best, bd = nil, 1e9
+	for id, se in alife():objects() do
+		if se:section_name() == SECTION and se.parent_id == 65535 then
+			local o = level.object_by_id(id)
+			if o then
+				local d = o:position():distance_to(db.actor:position())
+				if d < bd then
+					best, bd = o, d
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function to_pocket()
+	release_world()
+	st.ac = nil
+	portal_mod.give(SECTION)
+	st.item_id, st.item_gone = nil, nil
+	st.mode = "pocket"
+	st.route = {}
+	st.rth_done, st.crit_done = nil, nil
+	sound_update(false)
+	hud_close()
+	beep()
+	trace("in the backpack")
+end
+
+local function manual(on)
+	if on == st.manual then
+		return
+	end
+	st.manual = on
+	st.held = {}
+	local block = { key_bindings.kWPN_FIRE, key_bindings.kWPN_ZOOM, key_bindings.kUSE, key_bindings.kWPN_RELOAD, key_bindings.kDROP }
+	for _, b in ipairs(block) do
+		pcall(on and level.block_action or level.unblock_action, b)
+	end
+	if on then
+		local was = st.mode
+		st.route = {}
+		st.look = nil
+		st.mode = "manual"
+		local c = actor_camera(0)
+		st.pre_manual = { yaw = c.yaw, pitch = c.pitch }
+		c.pitch = 0 -- the player's view is the mouse's zero: what it turns it by each frame is the stick (acro_step)
+		local f, u
+		if st.ac then
+			f, u = st.ac.f, st.ac.u -- still levelling out from the last flight by hand
+		else
+			f, u = body_axes()
+		end
+		-- lying on the ground the motors idle (W lifts it), in the air they hold it
+		st.ac = { f = vector():set(f), u = vector():set(u), thr = was == "landed" and 0 or 1 / ACRO.twr,
+			pend_p = 0, pend_r = 0, pend_y = 0, cy = c.yaw, cp = 0, t0 = time_global(),
+			sum_p = 0, sum_r = 0, sum_y = 0, inv_ms = 0, hits = 0,
+			mode = st.fly_mode or ACRO.start, yaw = math.atan2(f.x, f.z), gp = 0.2 }
+		-- the FPV display (made in After Effects) over its camera, the game's own HUD off (E49); without them a text one
+		if pm_drone_fpv.available() then
+			pm_drone_fpv.open()
+			hud_relayout(true) -- the mini screen of the player's eyes: smaller, in the corner, over the display
+		else
+			osd_open()
+		end
+		if level.drone_fpv_hud then
+			level.drone_fpv_hud(true)
+		end
+		trace("manual on (acro, from %s, display %s)", was, pm_drone_fpv.available() and "fpv" or "text")
+	else
+		level.cine_cam_off()
+		if level.drone_fpv_hud then
+			level.drone_fpv_hud(false)
+		end
+		if st.pre_manual then
+			local c = actor_camera(0)
+			c.yaw, c.pitch = st.pre_manual.yaw, st.pre_manual.pitch
+		end
+		st.mode = "hover" -- st.ac stays until fly() has levelled it out
+		st.route = {}
+		st.look = nil
+		osd_close()
+		pm_drone_fpv.close()
+		hud_relayout(false)
+		trace("manual off")
+	end
+end
+
+-- the motors stop (a crash, a flat battery): it falls, the physics has it
+local function motors_off(why)
+	local f, u
+	if st.ac then
+		f, u = st.ac.f, st.ac.u
+	else
+		f, u = body_axes()
+	end
+	f, u = vector():set(f), vector():set(u)
+	local v = vector():set(st.vel)
+	trace("motors off (%s) at (%.1f, %.1f, %.1f), %.1f m/s: it falls", why, st.pos.x, st.pos.y, st.pos.z, v:magnitude())
+	if st.manual then
+		manual(false)
+	end
+	st.ac = nil
+	st.mode = "landed"
+	st.route = {}
+	st.vel = v3(0, 0, 0)
+	st.tilt = v3(0, 0, 0)
+	if st.id then
+		level.portal_pose_object(st.id, st.pos, f, u, true)
+		-- E41 zeroes the shell's velocities and its bodies sleep: posed in the air they stay there (take drone_power_01:
+		-- 8.9 m up with its motors off, unmoved 3.5 s later). Woken and pushed to the speed it flew at in one physics
+		-- step (0.02 s), it falls on along its own path
+		local o = obj()
+		local sh = o and o:get_physics_shell()
+		if sh then
+			pcall(function() sh:Enable() end)
+			local el = sh:get_element_by_order(0)
+			local k = (el and el:get_mass() or 1) / 0.02
+			if v:magnitude() > 15 then
+				v:normalize():mul(15)
+			end
+			sh:apply_force(v.x * k, v.y * k - 0.05, v.z * k)
+		end
+	end
+	beep()
+end
+
+-- the battery nearly flat: it lands where it is (fast down to 2 m over the ground, then gently)
+local function land_below(why)
+	if st.manual then
+		manual(false)
+	end
+	local g = ground_below(st.pos, 300, true) or (st.pos.y - 2)
+	local q = v3(st.pos.x, g + BOTTOM, st.pos.z)
+	local over = v3(q.x, math.min(st.pos.y, g + 2), q.z)
+	set_route({ over, q }, "land", nil)
+	st.land_yaw = st.yaw
+	trace("forced landing (%s) at (%.1f, %.1f, %.1f)", why, q.x, q.y, q.z)
+end
+
+-- into a wall or the ground too fast: the motors stop and it falls, the physics has it (B lifts it again)
+local function crash(impact)
+	motors_off(string.format("a crash at %.1f m/s", impact))
+	portal_mod.news(string.format("Дрон: удар на %d м/с - моторы встали, он упал. Лежит и передаёт; B - поднять снова.",
+		math.floor(impact + 0.5)))
+end
+
+local body_step -- the physics of a frame flown by hand (below)
+
+-- one frame flown by hand: the sticks, the attitude, the throttle, the forces, the step
+local function acro_step(now, dt)
+	local a, h = st.ac, st.held
+	-- the right stick is the mouse: what it turned the player's view by this frame, the view then put back
+	local c = actor_camera(0)
+	local dx = (c.yaw - a.cy + math.pi) % (2 * math.pi) - math.pi
+	local dy = c.pitch - a.cp
+	c.yaw, c.pitch = a.cy, a.cp
+	local mx = dx * ACRO.gain
+	local my = -dy * ACRO.gain * (ACRO.invert and -1 or 1) -- the mouse pushed forward: nose down
+	local side = (h[key_bindings.kR_STRAFE] and 1 or 0) - (h[key_bindings.kL_STRAFE] and 1 or 0)
+	local function add(name, v)
+		a[name] = math.max(-3 * math.pi, math.min(3 * math.pi, a[name] + v))
+	end
+	local roll_keys, yaw_keys = 0, 0
+	if ACRO.mouse_x == "yaw" then
+		add("pend_y", mx)
+		roll_keys = side * ACRO.rate * 0.4 * dt
+	else
+		add("pend_r", mx)
+		yaw_keys = side * ACRO.yaw * dt
+	end
+	add("pend_p", my)
+	-- the flight controller follows the stick at most at its top rate
+	local function take(name)
+		local s = a[name] * math.min(1, dt * 28)
+		local lim = ACRO.rate * dt
+		s = math.max(-lim, math.min(lim, s))
+		a[name] = a[name] - s
+		return s
+	end
+	local dp, dr, dyw = take("pend_p"), take("pend_r") + roll_keys, take("pend_y") + yaw_keys
+	-- no link: the failsafe - it levels out and holds where it is, deaf to the sticks
+	local failsafe = st.lq <= 2
+	local angle_mode = h[key_bindings.kJUMP] or failsafe
+	if angle_mode then
+		dp, dr, a.pend_p, a.pend_r = 0, 0, 0, 0
+	end
+	if failsafe then
+		dyw, a.pend_y = 0, 0
+		h = {}
+	end
+	-- nose down about its right, roll right about its forward, yaw right about its up
+	local r = vector():crossproduct(a.u, a.f)
+	if dp ~= 0 then
+		a.f, a.u = rot(a.f, r, dp), rot(a.u, r, dp)
+	end
+	if dr ~= 0 then
+		a.u = rot(a.u, a.f, -dr)
+	end
+	if dyw ~= 0 then
+		a.f = rot(a.f, a.u, dyw)
+	end
+	ortho(a)
+	if angle_mode then
+		level_out(dt, math.rad(360))
+	end
+	a.sum_p, a.sum_r, a.sum_y = a.sum_p + dp, a.sum_r + dr, a.sum_y + dyw
+
+	-- the left stick: throttle (no key: the thrust that hovers it level), and in angle mode it holds its height
+	local hover = 1 / ACRO.twr
+	local want = hover
+	if angle_mode then
+		want = hover / math.max(0.4, a.u.y) - st.vel.y * 0.05
+		if h[key_bindings.kFWD] then want = want + 0.3 end
+		if h[key_bindings.kBACK] then want = want - 0.2 end
+	elseif h[key_bindings.kFWD] then
+		want = h[key_bindings.kACCEL] and 1 or 0.65
+	elseif h[key_bindings.kBACK] then
+		want = 0.03
+	end
+	want = math.max(0.03, math.min(1, want))
+	a.thr = a.thr + math.max(-5 * dt, math.min(5 * dt, want - a.thr)) -- the motors spin up and down in a fifth of a second
+	body_step(dt)
+end
+
+-- one frame flown by hand in the normal mode (user, 2026-11-24: «на мышку шевелить дроном, его камерой ... супер
+-- удобно»), as a camera drone flies: the mouse turns it (yaw) and tilts its camera on the gimbal, the picture stays
+-- level; W/S/A/D fly it along the view's heading, Space / Ctrl up / down, Shift faster; no key - it brakes and holds
+-- where it is. The flight controller works out the tilt and the thrust that give that velocity (35 deg at most), the
+-- body tilts there in about a tenth of a second, and the same physics as acro moves it (body_step)
+local function normal_step(now, dt)
+	local a, h = st.ac, st.held
+	local c = actor_camera(0)
+	local dx = (c.yaw - a.cy + math.pi) % (2 * math.pi) - math.pi
+	local dy = c.pitch - a.cp
+	c.yaw, c.pitch = a.cy, a.cp
+	if st.lq <= 2 then -- no link: the failsafe - deaf to the mouse and the keys, it holds where it is
+		dx, dy, h = 0, 0, {}
+	end
+	a.yaw = a.yaw + dx * ACRO.ngain
+	a.gp = math.max(-math.rad(30), math.min(math.rad(88), a.gp + dy * ACRO.ngain))
+	a.sum_y = a.sum_y + dx * ACRO.ngain
+	local fh = v3(math.sin(a.yaw), 0, math.cos(a.yaw))
+	local rh = v3(fh.z, 0, -fh.x)
+	local fwd = (h[key_bindings.kFWD] and 1 or 0) - (h[key_bindings.kBACK] and 1 or 0)
+	local side = (h[key_bindings.kR_STRAFE] and 1 or 0) - (h[key_bindings.kL_STRAFE] and 1 or 0)
+	local vert = (h[key_bindings.kJUMP] and 1 or 0) - (h[key_bindings.kCROUCH] and 1 or 0)
+	local fast = h[key_bindings.kACCEL]
+	local hv = v3(fh.x * fwd + rh.x * side, 0, fh.z * fwd + rh.z * side)
+	if hv:magnitude() > 1 then
+		hv:normalize()
+	end
+	hv:mul(fast and ACRO.nfast or ACRO.nspeed)
+	local vt = v3(hv.x, vert * ACRO.nclimb * (fast and 1.5 or 1), hv.z)
+	-- the acceleration toward that velocity, as much as the tilt allows; the thrust that gives it
+	local want = vector():sub(vt, st.vel):mul(2.5)
+	local wh = math.sqrt(want.x * want.x + want.z * want.z)
+	local amax = G * math.tan(ACRO.ntilt)
+	if wh > amax then
+		want.x, want.z = want.x * amax / wh, want.z * amax / wh
+	end
+	want.y = math.max(-7, math.min(8, want.y))
+	local T = vector():set(want):add(v3(0, G, 0)):add(vector():set(st.vel):mul(0.12 + 0.028 * st.vel:magnitude()))
+	T.y = math.max(0.3 * G, T.y)
+	local th, lim = math.sqrt(T.x * T.x + T.z * T.z), T.y * math.tan(ACRO.ntilt)
+	if th > lim then
+		T.x, T.z = T.x * lim / th, T.z * lim / th
+	end
+	local thr = math.max(0.03, math.min(1, T:magnitude() / (ACRO.twr * G)))
+	-- the body tilts toward that thrust, its nose along the heading
+	a.u = lerp_v(a.u, vector():set(T):normalize(), math.min(1, dt * 10)):normalize()
+	local f = vector():set(fh):sub(vector():set(a.u):mul(fh:dotproduct(a.u)))
+	if f:magnitude() > 1e-3 then
+		a.f = f:normalize()
+	end
+	a.thr = a.thr + math.max(-8 * dt, math.min(8 * dt, thr - a.thr))
+	body_step(dt)
+end
+
+-- thrust along its up, gravity, the air's drag; collisions, a crash, the ground (both modes)
+body_step = function(dt)
+	local a = st.ac
+	local acc = along(v3(0, -G, 0), a.u, a.thr * ACRO.twr * G)
+	acc:sub(vector():set(st.vel):mul(0.12 + 0.028 * st.vel:magnitude()))
+	st.acc = acc
+	st.vel:add(vector():set(acc):mul(dt))
+	local impact = acro_move(dt)
+	if impact then
+		a.hits = a.hits + 1
+		a.max_hit = math.max(a.max_hit or 0, impact)
+		if impact > ACRO.crash then
+			crash(impact)
+			return
+		end
+	end
+	-- on the ground its skids rest there
+	local g = ground_below(st.pos, 0.4, true)
+	if g and st.pos.y < g + BOTTOM then
+		st.pos.y = g + BOTTOM
+		if st.vel.y < 0 then
+			st.vel.y = 0
+		end
+	end
+	if a.u.y < -0.5 then
+		a.inv_ms = a.inv_ms + dt * 1000
+	end
+	pose()
+end
+
+-- -------------------------------------------------------------------------------------------------------- per frame
+-- it cannot get back by itself (flat, fallen out of the level, stuck): it comes back into the backpack all the same,
+-- with the charge it has (user 2026-11-24: «Если дрон садится где-нибудь в недоступном месте, то его потом взять ведь
+-- нельзя никоим образом ... За текстуру вылетаешь, и все. Нет у тебя больше дрона»)
+local function rescue(why, text)
+	trace("rescued into the backpack (%s) from (%.1f, %.1f, %.1f), battery %.1f%%", why, st.pos.x, st.pos.y, st.pos.z,
+		st.bat * 100)
+	if st.manual then
+		manual(false)
+	end
+	to_pocket()
+	portal_mod.news(string.format("Дрон: %s - он вернулся в рюкзак (заряд %d%%, там заряжается).", text,
+		math.floor(st.bat * 100 + 0.5)))
+end
+
+-- under the level: fallen through a hole in it or off its edge, where nothing reaches (the physics stops a body 30 m
+-- under its lowest point: PHWorld's phBoundaries)
+local level_floor = nil
+local function out_of_level()
+	if not level_floor then
+		local ok, b = pcall(level.get_bounding_volume)
+		level_floor = ok and b and b.min.y or -1e9
+		trace("the level's lowest point %.1f", level_floor)
+	end
+	return st.pos.y < level_floor - OUT_BELOW
+end
+
+-- the charge its way home takes (the smart return home): cruising at VMAX on the thrust that holds it up, plus speeding
+-- up, slowing down and climbing over things, a third more for luck, and the reserve it lands on on top
+local function home_need()
+	local d = st.pos:distance_to(db.actor:position())
+	local hover = 0.12 + (1 / ACRO.twr) ^ 1.4 * 1.6
+	return BAT_CRIT + (d / VMAX + 6) * hover * 1.3 / BAT_CAP
+end
+
+-- the battery and the link decide for it: low it comes home while it can, nearly flat it lands where it is, flat its
+-- motors stop; flown by hand with no link for 2 s it comes back by itself (the failsafe's return home)
+local function limits(now)
+	local airborne = st.mode ~= "landed" and st.mode ~= "pocket"
+	if st.bat > BAT_CRIT then
+		st.crit_done = nil
+	end
+	if airborne and st.bat <= 0 then
+		if st.mode == "recall" then
+			rescue("flat on the way home", "батарея села по дороге")
+			return
+		end
+		motors_off("a flat battery")
+		portal_mod.news("Дрон: батарея села - моторы встали, он упал. U - вернуть его в рюкзак (там он заряжается).")
+		return
+	end
+	-- low: as a real drone's smart return home, it comes back while the charge still takes it there; flown by hand the
+	-- controls are taken as on a lost link (O again flies it on: nearly flat it then lands where it is, U still brings
+	-- it). It used to land where it was at 5 % - over a roof or past a fence, out of reach (user 2026-11-24)
+	if airborne and st.mode ~= "recall" and st.mode ~= "land" and not st.rth_done and st.bat <= home_need() then
+		st.rth_done = true
+		trace("low battery %.1f%%, %.0f m from the player: coming back while it can", st.bat * 100,
+			st.pos:distance_to(db.actor:position()))
+		if st.manual then
+			manual(false)
+		end
+		recall()
+		portal_mod.news("Дрон: заряда осталось на дорогу назад - возвращается сам (O - лететь дальше вручную).")
+		return
+	end
+	if airborne and st.bat <= BAT_CRIT and not st.crit_done and st.mode ~= "land" and st.mode ~= "recall" then
+		st.crit_done = true
+		land_below("the battery nearly flat")
+		portal_mod.news("Дрон: батарея на исходе - садится там, где есть. U - вернуть его в рюкзак.")
+		return
+	end
+	if st.manual and st.lq <= 2 then
+		st.lost_t = st.lost_t or now
+		if now - st.lost_t > 2000 then
+			st.lost_t = nil
+			trace("failsafe: no link for 2 s, coming back")
+			manual(false)
+			recall()
+			portal_mod.news("Дрон: связь потеряна - возвращается сам.")
+		end
+	else
+		st.lost_t = nil
+	end
+end
+
+-- an order it cannot take with the pack this low (the news says why); B/K from the backpack want a tenth of a charge
+local function too_flat(launch)
+	local need = launch and BAT_CRIT * 2 or BAT_CRIT
+	if st.bat > need then
+		return false
+	end
+	portal_mod.news(string.format("Дрон: батарея %d%% - %s. Он заряжается в рюкзаке (полностью за %d мин).",
+		math.floor(st.bat * 100 + 0.5), launch and "не взлетит" or "только садится",
+		math.floor(BAT_CHARGE_S / 60 + 0.5)))
+	beep()
+	return true
+end
+
+-- U with the backpack empty and nothing out this session: a drone left lying on this level (a save loaded with it out)
+-- is adopted and called back; one out of reach (on another level the player went on from) comes back into the backpack
+local function call_back_lost()
+	local o = find_world()
+	if o then
+		adopt(o)
+		if st.bat <= 0 then
+			rescue("flat, lying", "батарея пуста, сам не долетит")
+		else
+			recall()
+		end
+		return
+	end
+	for id, se in alife():objects() do
+		if se:section_name() == SECTION and se.parent_id == 65535 then
+			trace("a drone out of reach (id %d): back into the backpack", id)
+			alife():release(se, true)
+			portal_mod.give(SECTION)
+			beep()
+			portal_mod.news("Дрон: он лежал далеко отсюда - вернулся в рюкзак.")
+			return
+		end
+	end
+	portal_mod.news("Дрона нет: ни в рюкзаке, ни в Зоне.")
+end
+
+local function fly(now, dt)
+	local o = obj()
+	if st.id and o and o:parent() then
+		-- picked up (F) by the player or by someone else
+		local mine = o:parent():id() == db.actor:id()
+		trace("picked up by %s", mine and "the player" or o:parent():name())
+		st.id = nil
+		st.item_id, st.item_gone = nil, nil
+		if st.manual then
+			manual(false)
+		end
+		st.ac = nil
+		st.mode = "pocket"
+		sound_update(false)
+		hud_close()
+		return
+	end
+
+	if st.manual then
+		level.bot_move(0, 0, false, false, false) -- the player stands while the keys fly the drone
+		st.mode = "manual"
+		st.look = nil
+		if st.ac.mode == "normal" then
+			normal_step(now, dt)
+		else
+			acro_step(now, dt)
+		end
+		return
+	end
+
+	if st.ac and st.mode ~= "landed" then
+		-- just flown by hand: it levels out first (its heading kept), then flies as ordered
+		if level_out(dt, math.rad(300)) then
+			st.yaw = math.atan2(st.ac.f.x, st.ac.f.z)
+			st.tilt = v3(0, 0, 0)
+			st.ac = nil
+		end
+	end
+
+	if st.mode == "landed" then
+		-- the physics has it: read where it lies
+		if o then
+			st.pos = vector():set(o:position())
+			local k = o:direction()
+			st.yaw = math.atan2(k.x, k.z)
+		end
+		st.vel = v3(0, 0, 0)
+		st.acc = v3(0, 0, 0)
+		return
+	end
+
+	if st.mode == "recall" then
+		local hp = hand_point()
+		st.route = { hp }
+		st.look = along(pm_portals.eye_view(), DOWN, 0.15)
+		-- no closer to the player by half a metre in 6 s: something holds it (it flies through little on its way, but
+		-- never mind)
+		local d = st.pos:distance_to(db.actor:position())
+		if not st.rc_best or d < st.rc_best - 0.5 then
+			st.rc_best, st.rc_t = d, now
+		elseif now - st.rc_t > 6000 then
+			rescue("stuck on the way home", "застрял по дороге")
+			return
+		end
+	end
+
+	local goal = st.route[1]
+	if not goal then
+		goal = vector():set(st.pos)
+	end
+	local slow = st.mode == "land" and #st.route == 1
+	local dist = steer(dt, goal, slow and 1.2 or VMAX)
+	local vh = v3(st.vel.x, 0, st.vel.z)
+	if st.mode == "land" then
+		face(dt, v3(math.sin(st.land_yaw), 0, math.cos(st.land_yaw)))
+	elseif vh:magnitude() > 2 and st.mode ~= "hover" then
+		face(dt, vh)
+	elseif st.look then
+		face(dt, flat(vector():sub(st.look, st.pos)))
+	end
+	attitude(dt)
+	pose()
+
+	-- it cannot get any closer (something in the way of the last metres): where it stands counts as reached
+	if #st.route > 0 and st.mode ~= "recall" and dist > 0.12 and st.vel:magnitude() < 0.3 then
+		st.stuck_t = st.stuck_t or now
+		if now - st.stuck_t > 1500 then
+			trace("cannot get closer than %.1f m to the waypoint: taken as reached", dist)
+			dist = 0
+			st.stuck_t = nil
+		end
+	else
+		st.stuck_t = nil
+	end
+
+	if dist < (#st.route > 1 and 1.0 or 0.12) and #st.route > 0 then
+		table.remove(st.route, 1)
+		if #st.route == 0 then
+			if st.mode == "fly" or st.mode == "launch" then
+				st.mode = "hover"
+				trace("hovering at (%.1f, %.1f, %.1f)", st.pos.x, st.pos.y, st.pos.z)
+			elseif st.mode == "land" then
+				st.mode = "landed"
+				st.vel = v3(0, 0, 0)
+				st.tilt = v3(0, 0, 0)
+				local fwd, up = body_axes()
+				level.portal_pose_object(st.id, st.pos, fwd, up, true) -- collisions back on; the physics takes it
+				trace("landed at (%.2f, %.2f, %.2f)", st.pos.x, st.pos.y, st.pos.z)
+			end
+		elseif st.mode == "launch" then
+			st.mode = "fly"
+		end
+	end
+	if st.mode == "recall" and dist < 0.45 then
+		to_pocket()
+	end
+end
+
+-- the drone item left the backpack: used (destroyed) -> launched; dropped (G) -> it lies there, transmitting
+local function watch_backpack(now)
+	local item = db.actor:object(SECTION)
+	if item then
+		st.item_id = item:id()
+		st.item_gone = nil
+		return
+	end
+	if not st.item_id then
+		return
+	end
+	st.item_gone = st.item_gone or now
+	if now - st.item_gone < 300 then
+		return
+	end
+	local o = level.object_by_id(st.item_id)
+	st.item_id, st.item_gone = nil, nil
+	if o and not o:parent() then
+		adopt(o)
+	elseif not o then
+		if too_flat(true) then
+			portal_mod.give(SECTION) -- "Use" took it out of the backpack: back it goes
+		else
+			trace("used from the inventory: launch")
+			launch_from_hand(send_to_aim)
+		end
+	end
+end
+
+local issued_checked = false
+local function issue_once()
+	if issued_checked or not db.storage[db.actor:id()] then
+		return
+	end
+	issued_checked = true
+	if portal_mod.setting("autotest") or not enabled() or xr_logic.pstor_retrieve(db.actor, "pm_drone_issued", false) then
+		return
+	end
+	xr_logic.pstor_store(db.actor, "pm_drone_issued", true)
+	if not db.actor:object(SECTION) then
+		portal_mod.give(SECTION)
+	end
+	portal_mod.news("Дрон в рюкзаке. B - пустить туда, куда смотришь; K - посадить там; U - вернуть; O - управлять самому: мышь - поворот и камера, W/S/A/D - лететь куда смотришь, пробел / Ctrl - вверх / вниз; C - режим акро (флипы, вверх ногами); O ещё раз - назад.")
+	trace("issued")
+end
+
+function update()
+	local a = db.actor
+	if not a then
+		return
+	end
+	if not keys then
+		load_keys()
+	end
+	issue_once()
+	st = st or new_state()
+	local now = time_global()
+	local dt = math.min(0.1, math.max(0.001, (now - (st.prev or now)) / 1000))
+	st.prev = now
+	battery_update(now, dt) -- in the backpack it charges
+	if st.mode == "pocket" then
+		if enabled() then
+			watch_backpack(now)
+		end
+		return
+	end
+	link_update(now, dt)
+	if out_of_level() then
+		rescue("out of the level", "упал за пределы уровня")
+		return
+	end
+	limits(now)
+	if st.mode == "pocket" then
+		return
+	end
+	fly(now, dt)
+	if st.mode == "pocket" then
+		return
+	end
+	sound_update(st.mode ~= "landed")
+	view_update(now, dt)
+	hud_update(now)
+	if st.manual and st.ac and pm_drone_fpv.is_open() then
+		pm_drone_fpv.update(fpv_data(now), now)
+	else
+		osd_update(now)
+	end
+end
+
+function mode()
+	return st and st.mode or "pocket"
+end
+
+-- the FPV display's warning now (lost / empty / critbat / weak / lowbat / nil), for the lab
+function warning_now()
+	if not st then
+		return nil
+	end
+	return (warning())
+end
+
+function state()
+	return st
+end
+
+-- flown by hand: the normal mode <-> acro (C); the mode is kept for the next O
+function switch_mode()
+	local a = st.ac
+	if a.mode == "normal" then
+		a.mode = "acro"
+		a.pend_p, a.pend_r, a.pend_y = 0, 0, 0
+	else
+		a.mode = "normal"
+		-- the heading from where the acro camera looked (upside down it rights itself); the gimbal's tilt as it was
+		-- (take drone_mouse_01: taken from the acro camera, which looks 20 deg up off the body, it looked at the sky)
+		local d = st.cam_dir or a.f
+		local hz = math.sqrt(d.x * d.x + d.z * d.z)
+		a.yaw = hz > 0.15 and math.atan2(d.x, d.z) or math.atan2(a.f.x, a.f.z)
+	end
+	st.fly_mode = a.mode
+	beep()
+	trace("flight mode %s", a.mode)
+end
+
+function on_key_press(dik, bind)
+	if not db.actor or not enabled() then
+		return
+	end
+	if not keys then
+		load_keys()
+	end
+	st = st or new_state()
+	if st.manual then
+		st.held[bind] = true
+	end
+	if dik == keys.send then
+		if st.manual then
+			return
+		end
+		if st.mode == "pocket" then
+			if db.actor:object(SECTION) then
+				if not too_flat(true) then
+					launch_from_hand(send_to_aim)
+				end
+			else
+				local o = find_world()
+				if o then
+					adopt(o)
+					if not too_flat(true) then
+						send_to_aim()
+					end
+				else
+					portal_mod.news("Дрона нет: ни в рюкзаке, ни поблизости. U - вернуть его, где бы он ни был.")
+				end
+			end
+		elseif not too_flat(st.mode == "landed") then
+			send_to_aim()
+		end
+	elseif dik == keys.land then
+		if st.manual then
+			return
+		end
+		if st.mode == "pocket" then
+			if db.actor:object(SECTION) and not too_flat(true) then
+				launch_from_hand(land_at_aim)
+			end
+		elseif st.mode ~= "landed" or not too_flat(true) then
+			land_at_aim()
+		end
+	elseif dik == keys.recall then
+		if st.mode == "pocket" then
+			if not db.actor:object(SECTION) then
+				call_back_lost()
+			end
+		else
+			if st.manual then
+				manual(false)
+			end
+			if st.bat <= 0 then
+				rescue("flat", "батарея пуста, сам не долетит")
+			else
+				recall() -- on its last charge, if it must (flat on the way: rescued)
+			end
+		end
+	elseif dik == keys.mode then
+		if st.manual and st.ac then
+			switch_mode()
+		end
+	elseif dik == keys.manual then
+		if st.mode ~= "pocket" and (st.manual or not too_flat(st.mode == "landed")) then
+			manual(not st.manual)
+		end
+	end
+end
+
+function on_key_release(dik, bind)
+	if st and st.manual then
+		st.held[bind] = nil
+	end
+end
+
+-- a save loaded / a level entered: nothing of the old flight is kept (a world drone left out is adopted on B)
+function reset()
+	if st then
+		if st.manual then
+			manual(false)
+		end
+		sound_update(false)
+	end
+	hud_close()
+	osd_close()
+	pm_drone_fpv.close()
+	if level.drone_fpv_hud then
+		level.drone_fpv_hud(false)
+	end
+	st = nil
+	issued_checked = false
+	level_floor = nil
+end
+
+function destroy()
+	reset()
+end

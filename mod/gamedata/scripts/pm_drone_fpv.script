@@ -1,0 +1,370 @@
+-- The drone's FPV display while it is flown by hand (user, 2026-11-24: «красивый интерфейс, когда смотришь от лица
+-- дрона ... сделать супер круто в After Effects. Там зарядку, метраж и прочие штуки. А потом перенести это в игру и
+-- подцепить к реальным данным»). Its art is designed and rendered in After Effects by tools/drone_fpv_hud.py:
+--   pm_fpv_frame    the static frame over the whole screen (corners, panels, labels, the centre reticle, a vignette);
+--   pm_fpv_glyphs   white digits in two sizes, words, sprites - tinted here; pm_fpv_atlas.script says where each is;
+--   pm_fpv_compass / pm_fpv_speed / pm_fpv_alt   tapes, scrolled here by the heading, the speed, the height.
+-- Everything live comes from pm_drone each frame (update(d)): the mode, throttle, battery (charge and voltage), the
+-- link quality, the distance and bearing home, height over the ground, vertical speed, speed, heading, flight time,
+-- the coordinates, warnings, and the camera's axes - the horizon and the pitch ladder are the world's horizontal and
+-- 10/20/30/60 degree lines projected through the camera (they stay on the world as it rolls and flips).
+-- Layout in the design's 1920x1080 pixels (as drawn in AE), scaled to the HUD's 1024x768.
+-- pm_drone.script calls available(), open(), close(), update(d).
+
+local SX, SY = 1024 / 1920, 768 / 1080
+local TEX = "portal_mod\\pm_fpv_glyphs"
+local C_LINE = GetARGB(255, 205, 247, 255)
+local C_DIM = GetARGB(200, 205, 247, 255)
+local C_GREEN = GetARGB(255, 120, 255, 160)
+local C_AMBER = GetARGB(255, 255, 182, 48)
+local C_RED = GetARGB(255, 255, 72, 60)
+local HEADING_SIGN = -1  -- CUIStatic:SetHeading turns counter-clockwise: a bearing to the right is a negative heading (take acro_02: at heading 283 the player, to the left, had the arrow pointing right)
+local TAPE_CUT = { 553, 607 } -- the tapes stop above / start below their readout boxes (the frame's 556..604)
+local VIEW = { x0 = 390, x1 = 1530, y0 = 170, y1 = 890 } -- the horizon and the ladder stay inside, off the panels
+
+local A = nil
+local ui = nil
+
+-- the atlas (generated with the textures); without it pm_drone keeps its plain text display
+function available()
+	if A == nil then
+		local ok, m = pcall(function() return pm_fpv_atlas end)
+		A = (ok and type(m) == "table" and m.BIG) and m or false
+	end
+	return A ~= false
+end
+
+local function new_static(parent, tex, px, py, pw, ph, color)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(px * SX, py * SY, pw * SX, ph * SY)
+	if tex then
+		s:InitTexture(tex)
+		s:SetStretchTexture(true)
+	end
+	if color then
+		s:SetColor(color)
+	end
+	parent:AttachChild(s)
+	return s
+end
+
+local function place(s, px, py, pw, ph)
+	s:SetWndPos(px * SX, py * SY)
+	s:SetWndSize(pw * SX, ph * SY)
+end
+
+local function sprite(parent, id, color)
+	local r = A.SPRITE[id]
+	local s = new_static(parent, TEX, 0, 0, 10, 10, color)
+	s:SetOriginalRect(r[1], r[2], r[3], r[4])
+	s:Show(false)
+	return s
+end
+
+-- a line of glyphs: n statics of one set (BIG / SMALL) at a scale
+local function field(parent, set, n, scale, color)
+	local f = { set = A[set], scale = scale, items = {}, color = color, last = nil }
+	for i = 1, n do
+		local s = new_static(parent, TEX, 0, 0, 10, 10, color)
+		s:Show(false)
+		f.items[i] = s
+	end
+	return f
+end
+
+-- text: digits . - : % + N E, "m" a metre sign, "v" volts, "o" degrees; align l / c / r at px, top at py
+local function put(f, text, px, py, align, color)
+	local key = text .. "|" .. px .. "|" .. py .. "|" .. (color or 0)
+	if f.last == key then
+		return
+	end
+	f.last = key
+	local set, k, gap = f.set, f.scale, 1.5
+	local space = set["0"][3] * k * 0.8
+	local rects, xs, w = {}, {}, 0
+	for i = 1, #text do
+		local ch = text:sub(i, i)
+		local r = set[ch == "o" and "deg" or ch]
+		if ch == " " then
+			w = w + space
+		elseif r and #rects < #f.items then
+			w = w + (#rects > 0 and gap or 0)
+			table.insert(rects, r)
+			table.insert(xs, w)
+			w = w + r[3] * k
+		end
+	end
+	local x = align == "r" and px - w or (align == "c" and px - w / 2 or px)
+	for i, s in ipairs(f.items) do
+		local r = rects[i]
+		if r then
+			s:SetOriginalRect(r[1], r[2], r[3], r[4])
+			place(s, x + xs[i], py, r[3] * k, r[4] * k)
+			s:SetColor(color or f.color)
+			s:Show(true)
+		else
+			s:Show(false)
+		end
+	end
+end
+
+local function hide_field(f)
+	if f.last ~= false then
+		for _, s in ipairs(f.items) do
+			s:Show(false)
+		end
+		f.last = false
+	end
+end
+
+local function put_word(s, id, px, py, scale, align, color)
+	local r = id and A.WORD[id]
+	if not r then
+		s:Show(false)
+		return
+	end
+	local w = r[3] * scale
+	local x = align == "r" and px - w or (align == "c" and px - w / 2 or px)
+	s:SetOriginalRect(r[1], r[2], r[3], r[4])
+	place(s, x, py, w, r[4] * scale)
+	s:SetColor(color or C_LINE)
+	s:Show(true)
+end
+
+-- ----------------------------------------------------------------------------------------------------------- open
+function open()
+	if ui or not available() then
+		return
+	end
+	local w = CUIWindow()
+	w:Init(0, 0, 1024, 768)
+	ui = { wnd = w }
+	-- the signal's noise (under everything else), the frame
+	ui.noise = new_static(w, "portal_mod\\pm_drone_noise", 0, 0, 1920, 1080, GetARGB(0, 255, 255, 255))
+	ui.frame = new_static(w, "portal_mod\\pm_fpv_frame", 0, 0, 1920, 1080)
+	-- tapes
+	ui.compass = new_static(w, "portal_mod\\pm_fpv_compass", 720, 34, 480, 58, C_LINE)
+	-- the tapes in two halves, above and below their readout boxes (y 555..605): the box hides nothing then
+	ui.speed = { new_static(w, "portal_mod\\pm_fpv_speed", 250, 400, 100, TAPE_CUT[1] - 400, C_LINE),
+		new_static(w, "portal_mod\\pm_fpv_speed", 250, TAPE_CUT[2], 100, 760 - TAPE_CUT[2], C_LINE) }
+	ui.alt = { new_static(w, "portal_mod\\pm_fpv_alt", 1570, 400, 100, TAPE_CUT[1] - 400, C_LINE),
+		new_static(w, "portal_mod\\pm_fpv_alt", 1570, TAPE_CUT[2], 100, 760 - TAPE_CUT[2], C_LINE) }
+	-- the horizon and the pitch ladder
+	ui.hdots, ui.ldots, ui.llabels = {}, {}, {}
+	for i = 1, 40 do
+		ui.hdots[i] = sprite(w, "dot_big", C_LINE)
+	end
+	for i = 1, 72 do
+		ui.ldots[i] = sprite(w, "dot", C_DIM)
+	end
+	for i = 1, 8 do
+		ui.llabels[i] = field(w, "SMALL", 3, 0.5, C_DIM)
+	end
+	-- values
+	ui.f_head = field(w, "SMALL", 3, 0.82, C_LINE)
+	ui.f_speed = field(w, "BIG", 3, 0.52, C_LINE)
+	ui.f_alt = field(w, "BIG", 4, 0.52, C_LINE)
+	ui.f_vs = field(w, "SMALL", 5, 0.62, C_LINE)
+	ui.bat_fill = new_static(w, "portal_mod\\pm_white", 95, 953, 134, 40, C_GREEN)
+	ui.f_bat = field(w, "BIG", 4, 0.56, C_LINE)
+	ui.f_volt = field(w, "SMALL", 4, 0.72, C_LINE)
+	ui.bars = {}
+	for k = 0, 4 do
+		local hgt = 12 + k * 8 - 3
+		ui.bars[k + 1] = new_static(w, "portal_mod\\pm_white", 1425.5 + k * 22, 998.5 - hgt, 12, hgt, C_LINE)
+	end
+	ui.f_lq = field(w, "SMALL", 4, 0.62, C_LINE)
+	ui.arrow = sprite(w, "arrow", C_LINE)
+	pcall(function() ui.arrow:EnableHeading(true) end)
+	ui.f_home = field(w, "BIG", 6, 0.5, C_LINE)
+	ui.thr_fill = new_static(w, "portal_mod\\pm_white", 801, 997, 318, 12, C_LINE)
+	ui.f_thr = field(w, "SMALL", 4, 0.62, C_LINE)
+	ui.mode = new_static(w, TEX, 0, 0, 10, 10)
+	ui.rec = sprite(w, "rec", C_RED)
+	ui.f_time = field(w, "SMALL", 5, 0.62, C_LINE)
+	ui.f_gps = field(w, "SMALL", 18, 0.5, C_DIM)
+	ui.warn = new_static(w, TEX, 0, 0, 10, 10)
+	get_hud():AddDialogToRender(w)
+end
+
+function is_open()
+	return ui ~= nil
+end
+
+function close()
+	if not ui then
+		return
+	end
+	pcall(function() get_hud():RemoveDialogToRender(ui.wnd) end)
+	ui = nil
+end
+
+-- ------------------------------------------------------------------------------------------------------ the world
+-- a world direction w on the screen (design pixels), or nil behind the camera / far off it
+local function project(w, cam)
+	local z = w:dotproduct(cam.d)
+	if z < 0.1 then
+		return nil
+	end
+	local x = 960 + w:dotproduct(cam.r) / z * cam.k
+	local y = 540 - w:dotproduct(cam.n) / z * cam.k
+	if x < VIEW.x0 or x > VIEW.x1 or y < VIEW.y0 or y > VIEW.y1 then
+		return nil
+	end
+	return x, y
+end
+
+-- the direction at elevation el and bearing az off the camera's heading h (h_r: its right on the level)
+local function sky_dir(h, h_r, el, az)
+	local ce = math.cos(el)
+	local ca, sa = math.cos(az), math.sin(az)
+	return vector():set(h.x * ca * ce + h_r.x * sa * ce, math.sin(el), h.z * ca * ce + h_r.z * sa * ce)
+end
+
+local LADDER = { 10, -10, 20, -20, 30, -30, 60, -60 }
+
+local function horizon(cam)
+	local d, n = cam.d, cam.n
+	-- the camera's heading on the level: from its forward, or from its top when it looks straight up or down
+	local h = vector():set(d.x, 0, d.z)
+	if h:magnitude() < 0.25 then
+		h = vector():set(n.x, 0, n.z):mul(d.y < 0 and 1 or -1)
+	end
+	if h:magnitude() < 1e-3 then
+		h = vector():set(0, 0, 1)
+	end
+	h:normalize()
+	local h_r = vector():set(h.z, 0, -h.x)
+	local i = 0
+	for az = -50, 50, 2.5 do
+		if math.abs(az) > 3 then
+			i = i + 1
+			local s = ui.hdots[i]
+			if s then
+				local x, y = project(sky_dir(h, h_r, 0, math.rad(az)), cam)
+				if x then
+					place(s, x - 20, y - 20, 40, 40)
+					s:Show(true)
+				else
+					s:Show(false)
+				end
+			end
+		end
+	end
+	for k = i + 1, #ui.hdots do
+		ui.hdots[k]:Show(false)
+	end
+	local j = 0
+	for li, el in ipairs(LADDER) do
+		local step = el > 0 and 1.25 or 2.5 -- below the horizon dashed
+		for side = -1, 1, 2 do
+			for az = 3, 8, step do
+				j = j + 1
+				local s = ui.ldots[j]
+				if s then
+					local x, y = project(sky_dir(h, h_r, math.rad(el), math.rad(side * az)), cam)
+					if x and not (math.abs(x - 960) < 78 and math.abs(y - 540) < 30) then -- off the reticle
+						place(s, x - 16, y - 16, 32, 32)
+						s:Show(true)
+					else
+						s:Show(false)
+					end
+				end
+			end
+		end
+		-- the label past the rung's right end; upside down that end is on the screen's left: the label right-aligned
+		local x, y = project(sky_dir(h, h_r, math.rad(el), math.rad(9.5)), cam)
+		local x8 = project(sky_dir(h, h_r, math.rad(el), math.rad(8)), cam)
+		if x and not (math.abs(x - 960) < 110 and math.abs(y - 540) < 34) then
+			if x8 and x < x8 then
+				put(ui.llabels[li], tostring(el), x - 4, y - 12, "r")
+			else
+				put(ui.llabels[li], tostring(el), x + 4, y - 12, "l")
+			end
+		else
+			hide_field(ui.llabels[li])
+		end
+	end
+	for k = j + 1, #ui.ldots do
+		ui.ldots[k]:Show(false)
+	end
+end
+
+-- --------------------------------------------------------------------------------------------------------- update
+-- a tape's two halves showing its texture from y0 (360 px of it), the middle under the readout box left out
+local function tape(t, y0)
+	t[1]:SetOriginalRect(0, y0, 100, TAPE_CUT[1] - 400)
+	t[2]:SetOriginalRect(0, y0 + TAPE_CUT[2] - 400, 100, 760 - TAPE_CUT[2])
+end
+
+local function level_color(v, lo, hi)
+	return v < lo and C_RED or (v < hi and C_AMBER or C_GREEN)
+end
+
+function update(d, now)
+	if not ui then
+		return
+	end
+	local blink = math.floor(now / 400) % 2 == 0
+	-- the link's noise: none over 45 %, a full screen of it at 0
+	local noise = d.lq < 45 and math.floor(math.min(1, (45 - d.lq) / 45) ^ 1.3 * 235) or 0
+	ui.noise:SetColor(GetARGB(noise, 255, 255, 255))
+	if noise > 0 then
+		ui.noise:SetOriginalRect(math.random(0, 128), math.random(0, 184), 128, 72)
+	end
+
+	-- heading: the tape shows 80 degrees around it, 6 px a degree, from -60
+	local hd = d.heading % 360
+	ui.compass:SetOriginalRect((hd - 40 + 60) * 6, 0, 480, 58)
+	put(ui.f_head, string.format("%03d", math.floor(hd + 0.5) % 360), 960, 113, "c")
+	-- speed (km/h) and height (m): tapes 4 px a unit, the value at the pointer (the tapes' middle, y 580)
+	local sp = math.max(0, math.min(215, d.speed))
+	tape(ui.speed, (240 - sp) * 4 + 100 - 180)
+	put(ui.f_speed, tostring(math.floor(d.speed + 0.5)), 336, 558, "r")
+	local al = math.max(-20, math.min(395, d.alt))
+	tape(ui.alt, (420 - al) * 4 + 100 - 180)
+	put(ui.f_alt, d.alt < 100 and string.format("%.1f", d.alt) or tostring(math.floor(d.alt + 0.5)), 1585, 558, "l")
+	put(ui.f_vs, string.format("%+.1f", d.vs), 1620, 846, "c", math.abs(d.vs) > 8 and C_AMBER or C_LINE)
+
+	-- battery: the bar in the icon, the charge, the pack's voltage
+	local bc = level_color(d.bat * 100, 20, 50)
+	ui.bat_fill:SetWndSize(math.max(0, 134 * d.bat) * SX, 40 * SY)
+	ui.bat_fill:SetColor(d.bat < 0.2 and not blink and GetARGB(120, 255, 72, 60) or bc)
+	put(ui.f_bat, string.format("%d%%", math.floor(d.bat * 100 + 0.5)), 262, 950, "l", d.bat < 0.2 and C_RED or C_LINE)
+	put(ui.f_volt, string.format("%.1f", d.volt), 484, 962, "r")
+
+	-- the link: five bars, the quality; home: an arrow turned to the player, the distance
+	for k, s in ipairs(ui.bars) do
+		local on = d.lq > (k - 1) * 20 + 5
+		s:SetColor(on and level_color(d.lq, 25, 55) or GetARGB(40, 205, 247, 255))
+	end
+	put(ui.f_lq, string.format("%d%%", math.floor(d.lq + 0.5)), 1545, 962, "l", d.lq < 25 and C_RED or C_LINE)
+	place(ui.arrow, 1644, 948, 56, 56)
+	pcall(function() ui.arrow:SetHeading(HEADING_SIGN * d.home) end)
+	ui.arrow:Show(true)
+	put(ui.f_home, string.format("%dm", math.floor(d.dist + 0.5)), 1706, 952, "l")
+
+	-- throttle
+	ui.thr_fill:SetWndSize(math.max(0, 318 * d.thr) * SX, 12 * SY)
+	ui.thr_fill:SetColor(d.thr > 0.9 and C_AMBER or C_LINE)
+	put(ui.f_thr, string.format("%d%%", math.floor(d.thr * 100 + 0.5)), 1132, 984, "l")
+
+	-- top left: the mode, the recording, the flight time, the coordinates
+	put_word(ui.mode, d.mode, 90, 136, 0.86, "l", d.mode == "failsafe" and C_AMBER or C_LINE)
+	place(ui.rec, 84, 172, 40, 40)
+	ui.rec:Show(blink)
+	local t = math.floor(d.t)
+	put(ui.f_time, string.format("%02d:%02d", math.floor(t / 60) % 100, t % 60), 176, 184, "l")
+	put(ui.f_gps, string.format("%.4fN  %.4fE", d.lat, d.lon), 140, 230, "l")
+
+	-- a warning in the middle, low over the throttle
+	if d.warn then
+		put_word(ui.warn, d.warn, 960, 912, 1.0, "c", (d.warn_red and (blink and C_RED or GetARGB(255, 120, 30, 25))) or (blink and C_AMBER or GetARGB(200, 140, 100, 30)))
+	else
+		ui.warn:Show(false)
+	end
+
+	-- the horizon and the ladder on the world
+	horizon(d.cam)
+end

@@ -60,6 +60,7 @@ function on_actor_reinit(binder)
 	pm_doors.reset()
 	pm_dual.reset()
 	pm_armor.reset()
+	pm_drone.reset()
 	pm_heli.reset()
 	-- a new game or a loaded save starts with no portals; the engine must not keep the ones from before
 	if level.portal_clear then
@@ -74,6 +75,7 @@ function on_actor_destroy(actor)
 	actor:set_callback(callback.on_actor_land, nil)
 	actor:set_callback(callback.on_key_press, nil)
 	actor:set_callback(callback.on_key_release, nil)
+	pm_drone.destroy() -- its mini screen leaves the HUD with the level
 	pm_heli.destroy() -- the pilot's display too
 end
 
@@ -136,6 +138,7 @@ function on_update(delta)
 	pm_doors.update()
 	pm_dual.update()
 	pm_armor.update() -- the T-800: no weight limit
+	pm_drone.update() -- the drone and its mini screen (B/K/U/O)
 	pm_heli.update() -- the Mi-24: the call radio, the pilot's display, ammunition, parked ones
 	pm_minigun.update() -- the M134's barrels spin while it fires
 	issue_kit()
@@ -155,12 +158,14 @@ end
 
 function on_key_release(dik, bind)
 	pm_dual.on_key_release(dik, bind)
+	pm_drone.on_key_release(dik, bind)
 end
 
 function on_key_press(dik, bind)
 	pm_portals.on_key_press(dik, bind)
 	pm_doors.on_key_press(dik, bind)
 	pm_dual.on_key_press(dik, bind)
+	pm_drone.on_key_press(dik, bind) -- B send, K set down, U recall, O fly it by hand
 	if not setting("dev") then
 		return
 	end

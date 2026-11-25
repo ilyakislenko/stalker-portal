@@ -1,0 +1,62 @@
+; The drone (scripts\pm_drone.script). Included from portal_mod.ltx. UTF-8 in the repo, cp1251 in the game (deploy.py).
+; A backpack item: used from the inventory it takes off (as the B key), dropped it lies where it falls, transmitting.
+; In flight it is the same item in the world, carried by the script (engine E41); set down, the physics has it and it
+; can be picked up with F. The model is built from the game's own meshes by tools\drone_ogf.py (_gen, not committed).
+; The mini screen needs engine E45 (level.drone_view: the world rendered from its camera into $user$drone0).
+
+[pm_drone]:identity_immunities
+GroupControlSection     = spawn_group
+discovery_dependency    =
+$spawn                  = "devices\pm_drone"
+$prefetch               = 4
+class                   = II_MEDKI          ; usable from the inventory ("Use"): the script launches it
+cform                   = skeleton
+visual                  = portal_mod\pm_drone.ogf
+description             = Квадрокоптер-разведчик с камерой на подвесе. B - пустить туда, куда смотришь (зависнет и будет смотреть на эту точку); K - посадить там; U - вернуть в руку; O - взять управление: мышь поворачивает дрон и наклоняет его камеру, W/S/A/D - лететь куда смотришь, пробел / Ctrl - вверх / вниз, Shift - быстрее; C - режим акро, как у гоночного дрона (мышь - тангаж и крен: флипы, бочки, полёт вверх ногами; W - газ, S - сбросить газ, A/D - поворот, пробел - выровняться); O ещё раз - назад. Батарея садится в полёте и заряжается в рюкзаке. Пока он в воздухе или лежит, в углу экрана - картинка с его камеры.
+inv_name                = Дрон-разведчик
+inv_name_short          = Дрон
+inv_weight              = 1.2
+cost                    = 4000
+
+inv_grid_width          = 1                 ; the simple detector's icon (it is the same sensor box)
+inv_grid_height         = 1
+inv_grid_x              = 9
+inv_grid_y              = 14
+
+; eatable item (II_MEDKI): no effect, one use
+eat_health              = 0
+eat_satiety             = 0
+eat_power               = 0
+eat_radiation           = 0
+wounds_heal_perc        = 0
+eat_portions_num        = 1
+eat_max_power           = 0
+animation_slot          = 4
+hud                     = wpn_vodka_hud
+
+; keys (DIK_ names) - scripts\pm_drone.script
+key_send                = DIK_B
+key_land                = DIK_K
+key_recall              = DIK_U
+key_manual              = DIK_O
+key_mode                = DIK_C             ; flown by hand: the normal mode <-> acro
+
+; flown by hand (O): two modes, C switches (the last one is kept for the next O)
+manual_mode             = normal            ; the mode O starts in: normal | acro
+; the normal mode - scripts\pm_drone.script, normal_step: as a camera drone, the mouse turns it and tilts its camera
+; (level, on a gimbal), W/S/A/D fly it along the view, Space / Ctrl up / down, Shift faster, no key - it holds
+normal_mouse_gain       = 1                 ; it turns as much as the mouse would turn the player's view
+normal_speed            = 11                ; m/s on W/S/A/D
+normal_speed_fast       = 20                ; m/s with Shift
+normal_climb            = 4                 ; m/s on Space / Ctrl (x1.5 with Shift)
+normal_max_tilt         = 35                ; deg: its steepest lean
+; acro - scripts\pm_drone.script, acro_step: a racing quad
+acro_mouse_gain         = 2.2               ; it turns this many times what the mouse would turn the player's view
+acro_max_rate           = 800               ; deg/s: its fastest roll / pitch (a racing quad: 600-1000)
+acro_yaw_rate           = 240               ; deg/s on A/D
+acro_thrust_to_weight   = 4                 ; full throttle lifts 4 times its weight (no throttle key: 1, it hovers level)
+acro_camera_tilt        = 20                ; deg: the camera's uptilt on the body (an FPV camera looks up, the quad flies nose down)
+acro_fov                = 82
+acro_mouse_x            = roll              ; roll (a mode-2 radio's right stick), or yaw (then A/D roll)
+acro_invert_pitch       = 0                 ; 0: the mouse pushed forward tips the nose down, as a stick does; 1: up
+acro_crash_speed        = 13                ; m/s into a wall or the ground: the motors stop and it falls

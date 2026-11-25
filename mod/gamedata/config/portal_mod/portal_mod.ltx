@@ -6,6 +6,7 @@ dev             = true      ; F9: give long fall boots, F10: jump-test drop from
 autotest        = none      ; lab scenario after a save loads: none | boots | gallery | portals | gun | bar | npc | walk | mods (tools\deploy.py --autotest X)
 autotest_quit   = false     ; quit the game when the scenario is done
 
+#include "pm_drone.ltx"     ; the drone with its camera on the HUD (scripts\pm_drone.script, engine E45)
 #include "pm_heli.ltx"      ; the Mi-24 to fly and its call radio (scripts\pm_heli.script, engine E44/E47/E50)
 
 ; the mod's own strings: config\text\<language>\pm_strings.xml (OGSR loads each key here as a string table file)

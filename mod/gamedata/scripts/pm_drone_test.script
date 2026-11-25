@@ -1,0 +1,1150 @@
+-- Lab scenario "drone" (deploy.py --autotest drone): the drone's take, every order through the real keys
+-- (level.send_event_key_press -> the actor's key callback -> pm_drone), the player's view turned as a player would.
+--   launch  B looking at open ground ~30 m off: out of the hand, up, over there, hovering, its camera on that point;
+--   send2   B at another point: it flies over;
+--   land    K at a third point: it sets down there and keeps transmitting; the player looks away;
+--   manual  O: the main view is its camera; W, Space, a turn of the view, W again; O back;
+--   recall  U looking at it: it flies to the hand and into the backpack.
+-- PASS: each hover within 1.5 m of the hover point it planned for the point under the crosshair (and that point at most
+-- 3 m beside the crosshair's: over a floor 2.5 m short of it toward the player, before a wall 1.6 m out), set down on the ground within
+-- 0.6 m of the crosshair's point, flown by hand > 3 m, back in the backpack, > 100 pictures from its camera asked for.
+-- The player stands where stand_point() finds the most open ground and no stalkers around.
+-- Logs "DRONETEST" lines, "mark <name> t=<ms>" for the cut.
+
+local UP = vector():set(0, 1, 0)
+local DOWN = vector():set(0, -1, 0)
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("DRONETEST " .. string.format(fmt, ...))
+end
+
+local function mark(name)
+	trace("mark %s t=%d", name, time_global())
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function along(p, dir, k)
+	return vector():set(p):add(vector():set(dir):mul(k))
+end
+
+local function vs(p)
+	return string.format("(%.1f, %.1f, %.1f)", p.x, p.y, p.z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return cond()
+end
+
+local function press(dik)
+	level.send_event_key_press(dik)
+	coroutine.yield()
+	level.send_event_key_release(dik)
+	coroutine.yield()
+end
+
+local function hold(dik, ms)
+	level.send_event_key_press(dik)
+	wait(ms)
+	level.send_event_key_release(dik)
+	coroutine.yield()
+end
+
+-- the player's view turned to a point (or by yaw/pitch) over ms, eased
+local function turn(yaw1, pitch1, ms)
+	local c = actor_camera(0)
+	local y0, p0 = c.yaw, c.pitch
+	local dy = (yaw1 - y0 + math.pi) % (2 * math.pi) - math.pi
+	local t0 = time_global()
+	while true do
+		local k = math.min(1, (time_global() - t0) / ms)
+		local e = k * k * (3 - 2 * k)
+		c.yaw = y0 + dy * e
+		c.pitch = p0 + (pitch1 - p0) * e
+		if k >= 1 then
+			return
+		end
+		coroutine.yield()
+	end
+end
+
+local function turn_to(p, ms)
+	local d = vector():sub(p, device().cam_pos):normalize()
+	turn(-d:getH(), -d:getP(), ms)
+end
+
+-- the ground the physics stands on (not a bush's or a tree's crown: take drone_03 picked a crown as its landing spot)
+local function ground_at(p)
+	return pm_drone.solid_ground(v3(p.x, p.y + 25, p.z), 60)
+end
+
+local function clear(a, b)
+	local d = vector():sub(b, a)
+	local len = d:magnitude()
+	d:div(len)
+	local rq = level.ray_query(a, d, len, rq_target.rqtStatic, db.actor)
+	return not rq.result or rq.range > len - 0.3
+end
+
+-- open ground seen from the eye: for 24 headings the farthest of 34/27/20/14 m whose ground is in plain sight with
+-- 3 m of air over it
+local function spots(eye)
+	eye = eye or device().cam_pos
+	local out = {}
+	for k = 0, 23 do
+		local a = k * math.pi / 12
+		local d = v3(math.sin(a), 0, math.cos(a))
+		for _, r in ipairs({ 34, 27, 20, 14 }) do
+			local q = along(eye, d, r)
+			local g = ground_at(q)
+			if g and math.abs(g - (eye.y - 1.6)) < 6 then
+				local gp = v3(q.x, g, q.z)
+				if clear(eye, along(gp, UP, 0.3)) and clear(along(gp, UP, 0.3), along(gp, UP, 3)) then
+					table.insert(out, { a = a, r = r, p = gp })
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function pick(list, used, min_sep)
+	local best = nil
+	for _, s in ipairs(list) do
+		local ok = true
+		for _, u in ipairs(used) do
+			local da = math.abs((s.a - u.a + math.pi) % (2 * math.pi) - math.pi)
+			if da < min_sep then
+				ok = false
+			end
+		end
+		if ok and (not best or s.r > best.r) then
+			best = s
+		end
+	end
+	return best
+end
+
+local function drone()
+	return pm_drone.state()
+end
+
+local function stalkers_near(p, r)
+	local n = 0
+	for id, se in alife():objects() do
+		if se.online and id ~= db.actor:id() and IsStalker(nil, se:clsid()) and se.position:distance_to(p) < r then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+-- where the player stands for the take: around the start, on the AI's ground (not a roof), the most open ground in view,
+-- no stalkers within 30 m (take drone_02 by the village: a concrete slab across the view, a stalker walking up to him)
+local function stand_point(start)
+	local best, best_score = nil, -1e9
+	for _, r in ipairs({ 0, 25, 45, 65 }) do
+		for k = 0, (r == 0 and 0 or 11) do
+			local a = k * math.pi / 6
+			local q = v3(start.x + math.sin(a) * r, start.y, start.z + math.cos(a) * r)
+			local g = ground_at(q)
+			local vid = g and level.vertex_id(v3(q.x, g, q.z))
+			local vp = vid and vid < 4294967295 and level.vertex_position(vid)
+			if vp and math.abs(vp.x - q.x) + math.abs(vp.z - q.z) < 1.2 and math.abs(vp.y - g) < 0.8 then
+				local list = spots(v3(q.x, g + 1.7, q.z))
+				local npc = stalkers_near(q, 30)
+				local score = #list - 8 * npc
+				if score > best_score then
+					best, best_score = { p = v3(q.x, g, q.z), spots = #list, npc = npc }, score
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- the hover point the drone set out for (the route's last point, copied as the order was given)
+local function goal_now()
+	local d = drone()
+	local r = d and d.route
+	return r and #r > 0 and vector():set(r[#r]) or nil
+end
+
+local function hdist(a, b)
+	return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+end
+
+local function take()
+	pm_cinema.set_hour(13)
+	pm_bar_test.clear_monsters()
+	if not db.actor:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION)
+	end
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 3000)
+	if level.name() == "l01_escape" then
+		-- save "all" starts in Sidorovich's bunker: out to open ground around the village's field (pm_cinema's SPOT)
+		local sp = stand_point(v3(-200.0, -20.0, -142.0))
+		if not sp then
+			return "FAIL no stand point on open ground"
+		end
+		db.actor:set_actor_position(v3(sp.p.x, sp.p.y + 0.05, sp.p.z), false)
+		trace("put on open ground at %s (%d open spots, %d stalkers within 30 m)", vs(db.actor:position()), sp.spots, sp.npc)
+	end
+	wait(2000)
+
+	local list = spots()
+	trace("%d open spots", #list)
+	local s1 = pick(list, {}, 0)
+	local s2 = s1 and pick(list, { s1 }, math.rad(55))
+	local s3 = s2 and pick(list, { s1, s2 }, math.rad(40))
+	if not (s1 and s2 and s3) then
+		return "FAIL no open ground around (" .. #list .. " spots)"
+	end
+	trace("spots: send %s (%d m), send2 %s (%d m), land %s (%d m)", vs(s1.p), s1.r, vs(s2.p), s2.r, vs(s3.p), s3.r)
+	local res = {}
+
+	-- a hover order: the point under the crosshair as B is pressed, the hover point it plans for it, where it ends up.
+	-- Measured: its distance from the planned point and the planned point's horizontal distance from the crosshair's
+	-- (the larger counts; over a floor the plan is 2.5 m short of it, before a wall 1.6 m out: up to 3 m is right)
+	local function send(s, name)
+		turn_to(along(s.p, UP, 0.3), 1500)
+		wait(600)
+		local ap = pm_drone.aim()
+		mark(name)
+		press(DIK_keys.DIK_B)
+		local plan = goal_now()
+		local ok = wait_for(function() return pm_drone.mode() == "hover" end, 20000)
+		local d = drone()
+		if not (ok and plan) then
+			trace("%s: no hover (mode %s) at %s", name, pm_drone.mode(), vs(d.pos))
+			return 99
+		end
+		local off, side = d.pos:distance_to(plan), hdist(plan, ap)
+		trace("%s: crosshair %s (%.1f m from the spot), plan %s, hovering at %s: %.2f m off the plan, plan %.2f m beside the crosshair, %d pictures",
+			name, vs(ap), hdist(ap, s.p), vs(plan), vs(d.pos), off, side, d.views)
+		return math.max(off, side - 1.5)
+	end
+
+	-- launch
+	res.hover1 = send(s1, "launch")
+	wait(3500)
+
+	-- send to another point
+	res.hover2 = send(s2, "send2")
+	wait(3000)
+
+	-- set down: on the ground right under the crosshair
+	turn_to(along(s3.p, UP, 0.3), 1500)
+	wait(600)
+	local lp = pm_drone.aim()
+	mark("land")
+	press(DIK_keys.DIK_K)
+	local ok = wait_for(function() return pm_drone.mode() == "landed" end, 25000)
+	wait(1200)
+	local d = drone()
+	local g = pm_drone.solid_ground(along(d.pos, UP, 0.1), 5)
+	local lift = g and (d.pos.y - 0.092 - g) or 99
+	res.landed = ok and math.max(hdist(d.pos, lp), math.abs(lift)) or 99
+	trace("landed %s at %s, %.2f m beside the crosshair %s, skids %.2f m over the ground", tostring(ok), vs(d.pos),
+		hdist(d.pos, lp), vs(lp), lift)
+	wait(2000)
+	local c = actor_camera(0)
+	mark("look_away")
+	turn(c.yaw + math.rad(100), c.pitch, 2200)
+	wait(2500)
+
+	-- by hand
+	mark("manual")
+	press(DIK_keys.DIK_O)
+	wait(800)
+	local p0 = vector():set(drone().pos)
+	hold(DIK_keys.DIK_SPACE, 900)
+	hold(DIK_keys.DIK_W, 1600)
+	c = actor_camera(0)
+	turn(c.yaw - math.rad(70), c.pitch - math.rad(10), 1500)
+	hold(DIK_keys.DIK_W, 1300)
+	wait(600)
+	res.manual = drone().pos:distance_to(p0)
+	trace("manual flight %.1f m (cine_cam %s)", res.manual, tostring(level.cine_cam_on()))
+	mark("manual_off")
+	press(DIK_keys.DIK_O)
+	wait(1200)
+
+	-- recall
+	turn_to(drone().pos, 1200)
+	wait(400)
+	mark("recall")
+	press(DIK_keys.DIK_U)
+	ok = wait_for(function() return pm_drone.mode() == "pocket" end, 25000)
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 2000)
+	res.pocket = ok and db.actor:object(pm_drone.SECTION) ~= nil
+	res.views = drone() and drone().views or st.views_seen or 0
+	trace("recall %s, in the backpack %s", tostring(ok), tostring(res.pocket))
+	mark("done")
+	wait(2500)
+
+	local pass = res.hover1 < 1.5 and res.hover2 < 1.5 and res.landed < 0.6 and res.manual > 3 and res.pocket and res.views > 100
+	return string.format("%s hover1 %.2f hover2 %.2f landed %.2f manual %.1f pocket %s pictures %d", pass and "PASS" or "FAIL",
+		res.hover1, res.hover2, res.landed, res.manual, tostring(res.pocket), res.views)
+end
+
+-- ------------------------------------------------------------------------------------------- "drone:acro": by hand
+-- Part "acro" (deploy.py --autotest drone:acro; user 2026-11-24: «чтобы он мог летать на все 360 градусов, там, вверх
+-- ногами ... прям как настоящий дрон 1 в 1»): launched with B at open ground, then O and flown as a pilot would - the
+-- mouse moved as a hand moves it (the player's view turned by so much each frame: pm_drone reads that as the stick),
+-- the keys held through the real key events:
+--   climb (W), forward (nose down, W), a front flip (throttle cut, 360 deg nose down), a barrel roll (360 deg right,
+--   W), upside down (half a roll, held, half a roll), a yaw turn on the spot (D), a power loop (360 deg nose up, W),
+--   angle mode (Space: it levels out and holds its height); O back (it levels out, hovers), U into the backpack.
+-- PASS: flip >= 350 deg, roll >= 350 deg, upside down >= 0.5 s with the main view upside down too (the camera's top
+-- pointing down: engine E48), yaw >= 330 deg, loop >= 350 deg, level within 12 deg after Space, no crash, back in the
+-- backpack.
+
+local function key_down(dik)
+	level.send_event_key_press(dik)
+	coroutine.yield()
+end
+
+local function key_up(dik)
+	level.send_event_key_release(dik)
+	coroutine.yield()
+end
+
+local function alt_now()
+	local d = drone()
+	local g = pm_drone.solid_ground(along(d.pos, UP, 0.1), 300)
+	return g and d.pos.y - g or 99
+end
+
+local function take_acro()
+	pm_cinema.set_hour(13)
+	pm_bar_test.clear_monsters()
+	if not db.actor:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION)
+	end
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 3000)
+	if level.name() == "l01_escape" then
+		local sp = stand_point(v3(-200.0, -20.0, -142.0))
+		if not sp then
+			return "FAIL no stand point on open ground"
+		end
+		db.actor:set_actor_position(v3(sp.p.x, sp.p.y + 0.05, sp.p.z), false)
+		trace("put on open ground at %s (%d open spots, %d stalkers within 30 m)", vs(db.actor:position()), sp.spots, sp.npc)
+	end
+	wait(2000)
+	local list = spots()
+	local s1 = pick(list, {}, 0)
+	if not s1 then
+		return "FAIL no open ground around"
+	end
+	local gain = 2.2
+	local res = { crash = false }
+
+	-- launch toward the most open ground
+	turn_to(along(s1.p, UP, 0.3), 1500)
+	wait(500)
+	mark("launch")
+	press(DIK_keys.DIK_B)
+	if not wait_for(function() return pm_drone.mode() == "hover" end, 20000) then
+		return "FAIL no hover after the launch (mode " .. pm_drone.mode() .. ")"
+	end
+	wait(1500)
+
+	mark("acro")
+	press(DIK_keys.DIK_O)
+	wait(600)
+	if drone().ac and drone().ac.mode ~= "acro" then
+		press(DIK_keys.DIK_C) -- O starts in the normal mode (the mouse turns it): C to acro
+		wait(300)
+	end
+	local a = drone().ac
+	if not (drone().manual and a and a.mode == "acro") then
+		return "FAIL no acro flight on O + C"
+	end
+	res.fpv = pm_drone_fpv.is_open() or not pm_drone_fpv.available()
+	res.bat0 = drone().bat
+	trace("acro on: cine_cam_up %s, drone_fpv_hud %s, fpv display %s, throttle %.2f, battery %.0f%%, link %.0f",
+		tostring(level.cine_cam_up ~= nil), tostring(level.drone_fpv_hud ~= nil), tostring(pm_drone_fpv.is_open()), a.thr,
+		drone().bat * 100, drone().lq)
+	local min_alt = 99
+	local function watch()
+		local d = drone()
+		if not d.manual then
+			res.crash = true
+		end
+		min_alt = math.min(min_alt, alt_now())
+	end
+	local function step(ms)
+		local t = time_global() + ms
+		while time_global() < t do
+			watch()
+			coroutine.yield()
+		end
+	end
+	-- the mouse moved over ms, eased: dx right, dy toward the player (radians of the player's view, as the engine turns
+	-- it); pm_drone reads each frame's turn as the stick and puts the view back
+	local function mouse_w(dx, dy, ms)
+		local t0 = time_global()
+		local gx, gy = 0, 0
+		while true do
+			local k = math.min(1, (time_global() - t0) / ms)
+			local e = k * k * (3 - 2 * k)
+			local c = actor_camera(0)
+			c.yaw = c.yaw + (dx * e - gx)
+			c.pitch = c.pitch + (dy * e - gy)
+			gx, gy = dx * e, dy * e
+			watch()
+			if k >= 1 then
+				return
+			end
+			coroutine.yield()
+		end
+	end
+	-- angle mode with W until it is so high over the ground
+	local function climb_to(h, ms)
+		key_down(DIK_keys.DIK_SPACE)
+		key_down(DIK_keys.DIK_W)
+		local t = time_global() + (ms or 5000)
+		while alt_now() < h and time_global() < t do
+			watch()
+			coroutine.yield()
+		end
+		key_up(DIK_keys.DIK_W)
+		step(500)
+		key_up(DIK_keys.DIK_SPACE)
+		trace("climbed to %.1f m over the ground at %s", alt_now(), vs(drone().pos))
+	end
+	local function report(name, s0)
+		trace("%s: pitch %+.0f roll %+.0f yaw %+.0f deg, up %.2f, camera top %.2f, %.1f m up, %.1f m/s, throttle %.2f, battery %.1f%%, link %.0f",
+			name, math.deg(a.sum_p - s0.p), math.deg(a.sum_r - s0.r), math.deg(a.sum_y - s0.y), a.u.y, device().cam_top.y,
+			alt_now(), drone().vel:magnitude(), a.thr, drone().bat * 100, drone().lq)
+	end
+	local function snap()
+		return { p = a.sum_p, r = a.sum_r, y = a.sum_y }
+	end
+
+	-- climb out
+	mark("climb")
+	hold(DIK_keys.DIK_W, 900)
+	step(900)
+	climb_to(16)
+	if res.crash then return "FAIL crashed while climbing" end
+
+	-- forward: the nose down 35 deg, throttle up
+	mark("forward")
+	local s0 = snap()
+	mouse_w(0, -math.rad(35) / gain, 300)
+	key_down(DIK_keys.DIK_W)
+	step(1300)
+	key_up(DIK_keys.DIK_W)
+	step(700)
+	report("forward", s0)
+
+	-- a front flip: throttle cut, 360 deg nose down in half a second, throttle back
+	mark("flip")
+	s0 = snap()
+	key_down(DIK_keys.DIK_S)
+	mouse_w(0, -math.rad(360) / gain, 520)
+	step(250)
+	key_up(DIK_keys.DIK_S)
+	hold(DIK_keys.DIK_W, 500)
+	report("flip", s0)
+	res.flip = math.deg(a.sum_p - s0.p)
+	climb_to(16)
+	if res.crash then return "FAIL crashed after the flip" end
+
+	-- a barrel roll to the right, throttle up
+	mark("roll")
+	s0 = snap()
+	key_down(DIK_keys.DIK_W)
+	mouse_w(math.rad(360) / gain, 0, 600)
+	step(250)
+	key_up(DIK_keys.DIK_W)
+	report("roll", s0)
+	res.roll = math.deg(a.sum_r - s0.r)
+	step(300)
+	climb_to(18)
+	if res.crash then return "FAIL crashed after the roll" end
+
+	-- upside down: half a roll, held a second with the throttle cut, half a roll back, throttle up
+	mark("inverted")
+	s0 = snap()
+	local inv0 = a.inv_ms
+	mouse_w(math.rad(180) / gain, 0, 350)
+	key_down(DIK_keys.DIK_S)
+	step(400)
+	res.cam_top = device().cam_top.y
+	report("upside down", s0)
+	step(600)
+	key_up(DIK_keys.DIK_S)
+	mouse_w(math.rad(180) / gain, 0, 350)
+	hold(DIK_keys.DIK_W, 700)
+	res.inv = a.inv_ms - inv0
+	report("upside down, back", s0)
+	climb_to(16)
+	if res.crash then return "FAIL crashed after flying upside down" end
+
+	-- a yaw turn on the spot
+	mark("yaw")
+	s0 = snap()
+	key_down(DIK_keys.DIK_D)
+	step(1550)
+	key_up(DIK_keys.DIK_D)
+	report("yaw", s0)
+	res.yaw = math.deg(a.sum_y - s0.y)
+	step(300)
+
+	-- a power loop: throttle up, 360 deg nose up in a second
+	mark("loop")
+	s0 = snap()
+	key_down(DIK_keys.DIK_W)
+	mouse_w(0, math.rad(360) / gain, 1000)
+	step(200)
+	key_up(DIK_keys.DIK_W)
+	report("loop", s0)
+	res.loop = -math.deg(a.sum_p - s0.p)
+	step(400)
+	if res.crash then return "FAIL crashed in the loop" end
+
+	-- angle mode: a twist first, then Space: it levels out and holds its height
+	mouse_w(math.rad(50) / gain, -math.rad(40) / gain, 300)
+	step(300)
+	mark("angle")
+	key_down(DIK_keys.DIK_SPACE)
+	step(1600)
+	res.level = math.deg(math.acos(math.min(1, a.u.y)))
+	report("angle mode", snap())
+	key_up(DIK_keys.DIK_SPACE)
+	step(800)
+
+	mark("acro_off")
+	press(DIK_keys.DIK_O)
+	wait(1800)
+	trace("min height over the ground by hand %.1f m, %d bumps (hardest %.1f m/s)", min_alt, a.hits, a.max_hit or 0)
+
+	-- into the backpack
+	turn_to(drone().pos, 1200)
+	wait(400)
+	mark("recall")
+	press(DIK_keys.DIK_U)
+	local ok = wait_for(function() return pm_drone.mode() == "pocket" end, 30000)
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 2000)
+	res.pocket = ok and db.actor:object(pm_drone.SECTION) ~= nil
+	mark("done")
+	wait(2000)
+
+	local pass = not res.crash and res.flip >= 350 and res.roll >= 350 and res.inv >= 500 and res.cam_top < -0.5
+		and res.yaw >= 330 and res.loop >= 350 and res.level <= 12 and res.pocket and res.fpv
+	return string.format("%s flip %.0f roll %.0f upside_down %.0f ms (camera top %.2f) yaw %.0f loop %.0f level %.1f deg crash %s pocket %s fpv %s battery %.0f%% -> %.0f%%",
+		pass and "PASS" or "FAIL", res.flip, res.roll, res.inv, res.cam_top, res.yaw, res.loop, res.level, tostring(res.crash),
+		tostring(res.pocket), tostring(res.fpv), (res.bat0 or 0) * 100, drone().bat * 100)
+end
+
+-- Part "power" (deploy.py --autotest drone:power; user 2026-11-24: "test them" - the battery's and the link's limits).
+-- The charge is set by the test (draining it for real takes minutes); the link's loss is pm_drone's lab stand-in
+-- (st.link_test = 0: what flying out of range or behind a hill does to it):
+--   low      flown by hand at 15 %: the display warns (lowbat);
+--   crit     4.5 %, its return home already given (the player took the sticks back with O): it gives the sticks up
+--            and lands where it is (the return home itself: part "rescue");
+--   refuse   B at 4.5 % lying there: it does not take off;
+--   flat     charged to 50 %, up again with B, flown by hand, flat: the motors stop mid-air, it falls to the ground;
+--   lost     charged, up again, flown by hand, the link gone: the failsafe levels it out and holds it whatever the
+--            mouse does, after 2 s it comes back by itself (the link back on the way) into the backpack;
+--   charge   in the backpack at 50 %: it charges at 1/180 a second.
+-- PASS: each of those.
+local function take_power()
+	pm_cinema.set_hour(13)
+	pm_bar_test.clear_monsters()
+	if not db.actor:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION)
+	end
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 3000)
+	if level.name() == "l01_escape" then
+		local sp = stand_point(v3(-200.0, -20.0, -142.0))
+		if not sp then
+			return "FAIL no stand point on open ground"
+		end
+		db.actor:set_actor_position(v3(sp.p.x, sp.p.y + 0.05, sp.p.z), false)
+		trace("put on open ground at %s", vs(db.actor:position()))
+	end
+	wait(2000)
+	local s1 = pick(spots(), {}, 0)
+	if not s1 then
+		return "FAIL no open ground around"
+	end
+	local gain = 2.2
+	local r = {}
+	local function status(name)
+		local d = drone()
+		trace("%s: mode %s, manual %s, battery %.1f%%, link %.0f, warning %s, %.1f m up at %s", name, d.mode,
+			tostring(d.manual), d.bat * 100, d.lq, tostring(pm_drone.warning_now()), alt_now(), vs(d.pos))
+	end
+	local function up_and_manual(what)
+		turn_to(along(s1.p, UP, 0.3), 1200)
+		wait(300)
+		press(DIK_keys.DIK_B)
+		if not wait_for(function() return pm_drone.mode() == "hover" end, 25000) then
+			return false
+		end
+		wait(800)
+		press(DIK_keys.DIK_O)
+		wait(500)
+		if not drone().manual then
+			return false
+		end
+		-- up to ~10 m in angle mode
+		key_down(DIK_keys.DIK_SPACE)
+		key_down(DIK_keys.DIK_W)
+		local t = time_global() + 4000
+		while alt_now() < 10 and time_global() < t do
+			coroutine.yield()
+		end
+		key_up(DIK_keys.DIK_W)
+		wait(700)
+		key_up(DIK_keys.DIK_SPACE)
+		status(what .. ": up by hand")
+		return true
+	end
+
+	-- low and crit
+	mark("launch")
+	if not up_and_manual("low") then
+		return "FAIL no flight by hand after the launch (mode " .. pm_drone.mode() .. ")"
+	end
+	mark("low")
+	drone().bat = 0.15
+	wait(2500)
+	r.low = pm_drone.warning_now() == "lowbat" and drone().manual
+	status("low")
+	mark("crit")
+	local at = vector():set(drone().pos)
+	drone().rth_done = true -- the return home given and overridden (else at 4.5 % it would come home: part "rescue")
+	drone().bat = 0.045
+	wait_for(function() return not drone().manual end, 1500)
+	r.crit_gave_up = not drone().manual and pm_drone.mode() == "land"
+	status("crit")
+	r.crit_landed = wait_for(function() return pm_drone.mode() == "landed" end, 30000)
+	wait(1500)
+	r.crit_off = hdist(drone().pos, at)
+	r.crit_alt = alt_now()
+	status(string.format("crit: landed %.1f m from where it was", r.crit_off))
+
+	-- refused
+	mark("refuse")
+	turn_to(along(s1.p, UP, 0.3), 800)
+	press(DIK_keys.DIK_B)
+	wait(2500)
+	r.refused = pm_drone.mode() == "landed"
+	status("refuse")
+
+	-- flat
+	mark("flat_up")
+	drone().bat = 0.5
+	if not up_and_manual("flat") then
+		return "FAIL no flight by hand at 50 % (mode " .. pm_drone.mode() .. ")"
+	end
+	wait(800)
+	mark("flat")
+	-- flat in the air (as after a crash: the same motors_off): it must fall from where its motors stopped to the ground
+	drone().bat = 0
+	r.flat_off = wait_for(function() return pm_drone.mode() == "landed" and not drone().manual end, 2000)
+	local y_off, alt_off = drone().pos.y, alt_now()
+	status("flat: motors off")
+	wait(4000)
+	r.flat_fell = y_off - drone().pos.y
+	r.flat_alt = alt_now()
+	status(string.format("flat: fell %.1f m of the %.1f it was up", r.flat_fell, alt_off))
+
+	-- lost
+	mark("lost_up")
+	drone().bat = 1
+	if not up_and_manual("lost") then
+		return "FAIL no flight by hand after charging (mode " .. pm_drone.mode() .. ")"
+	end
+	mark("lost")
+	drone().link_test = 0
+	r.lost_lq = wait_for(function() return drone().lq <= 2 end, 3000)
+	status("lost: no link")
+	-- the mouse yanked: a 90 deg roll and a 60 deg nose down over half a second
+	local t0 = time_global()
+	local gx, gy = 0, 0
+	while time_global() - t0 < 500 do
+		local k = (time_global() - t0) / 500
+		local c = actor_camera(0)
+		c.yaw = c.yaw + (math.rad(90) / gain * k - gx)
+		c.pitch = c.pitch + (-math.rad(60) / gain * k - gy)
+		gx, gy = math.rad(90) / gain * k, -math.rad(60) / gain * k
+		coroutine.yield()
+	end
+	wait(300)
+	local a = drone().ac
+	r.lost_level = a and a.u.y or 0
+	status(string.format("lost: after the mouse, its up %.2f", r.lost_level))
+	r.lost_home = wait_for(function() return pm_drone.mode() == "recall" and not drone().manual end, 4000)
+	status("lost: failsafe return")
+	mark("lost_home")
+	wait(1500)
+	drone().link_test = nil -- in range again on the way back
+	r.pocket = wait_for(function() return pm_drone.mode() == "pocket" end, 40000)
+	status("back")
+
+	-- charge
+	mark("charge")
+	wait(500)
+	drone().bat = 0.5
+	wait(3000)
+	r.rate = (drone().bat - 0.5) / 3 * 180
+	trace("charge: %.3f of a charge in 3 s, %.2f x the planned rate", drone().bat - 0.5, r.rate)
+	drone().bat = 1
+	mark("done")
+	wait(1500)
+
+	local pass = r.low and r.crit_gave_up and r.crit_landed and r.crit_off < 2.5 and r.crit_alt < 0.4 and r.refused
+		and r.flat_off and r.flat_fell > 2 and r.flat_alt < 0.6 and r.lost_lq and r.lost_level > 0.95 and r.lost_home and r.pocket
+		and r.rate > 0.8 and r.rate < 1.25
+	return string.format("%s low %s crit gave_up %s landed %s off %.1f m alt %.2f refused %s flat off %s fell %.1f m (%.2f m up after) lost link %s level %.2f home %s pocket %s charge %.2f",
+		pass and "PASS" or "FAIL", tostring(r.low), tostring(r.crit_gave_up), tostring(r.crit_landed), r.crit_off, r.crit_alt,
+		tostring(r.refused), tostring(r.flat_off), r.flat_fell, r.flat_alt, tostring(r.lost_lq), r.lost_level, tostring(r.lost_home),
+		tostring(r.pocket), r.rate)
+end
+
+-- Part "mouse" (deploy.py --autotest drone:mouse; user 2026-11-24: «на мышку шевелить дроном, его камерой ... супер
+-- удобно»): O starts in the normal mode - the mouse turns it and tilts its camera (level), W/S/A/D fly it along the
+-- view, Space / Ctrl up / down:
+--   climb (Space), a turn of the mouse 90 deg right, the camera tilted down 40 deg and back up, forward on W (and let go:
+--   it brakes and holds), sideways on D, down on Ctrl, C to acro and C back, O off, U into the backpack.
+-- PASS: up on Space > 3 m; its heading 90 +- 4 deg after the turn; the camera 40 +- 3 deg down after the tilt and never
+-- rolled (its right level within 1 deg); W: away along the view's heading within 12 deg at >= 9 m/s, its height within
+-- 1.5 m, leaning into it 8-36 deg; let go: under 1 m/s within 3 s; D: > 4 m to the right, < 1.5 m along the heading;
+-- Ctrl: down > 2.5 m; C: acro, C: normal again; back in the backpack.
+local function take_mouse()
+	pm_cinema.set_hour(13)
+	pm_bar_test.clear_monsters()
+	if not db.actor:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION)
+	end
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 3000)
+	if level.name() == "l01_escape" then
+		local sp = stand_point(v3(-200.0, -20.0, -142.0))
+		if not sp then
+			return "FAIL no stand point on open ground"
+		end
+		db.actor:set_actor_position(v3(sp.p.x, sp.p.y + 0.05, sp.p.z), false)
+		trace("put on open ground at %s", vs(db.actor:position()))
+	end
+	wait(2000)
+	local s1 = pick(spots(), {}, 0)
+	if not s1 then
+		return "FAIL no open ground around"
+	end
+	local r = {}
+	turn_to(along(s1.p, UP, 0.3), 1200)
+	wait(300)
+	mark("launch")
+	press(DIK_keys.DIK_B)
+	if not wait_for(function() return pm_drone.mode() == "hover" end, 25000) then
+		return "FAIL no hover after the launch (mode " .. pm_drone.mode() .. ")"
+	end
+	wait(800)
+	mark("normal")
+	press(DIK_keys.DIK_O)
+	wait(500)
+	local a = drone().ac
+	if not (drone().manual and a and a.mode == "normal") then
+		return "FAIL O did not start the normal mode (" .. tostring(a and a.mode) .. ")"
+	end
+	local function hspeed()
+		local v = drone().vel
+		return math.sqrt(v.x * v.x + v.z * v.z)
+	end
+	local function report(name)
+		local d = drone()
+		local cd, cn = d.cam_dir, d.cam_n
+		local cr = vector():crossproduct(cn, cd)
+		trace("%s: heading %.1f deg, camera %.1f deg down (its right's y %.3f), lean %.1f deg, %.1f m up, %.1f m/s (%.1f across), throttle %.2f at %s",
+			name, math.deg(a.yaw), math.deg(-math.asin(cd.y)), cr.y, math.deg(math.acos(math.min(1, a.u.y))), alt_now(),
+			d.vel:magnitude(), hspeed(), a.thr, vs(d.pos))
+	end
+	local roll_max = 0
+	local function step(ms)
+		local t = time_global() + ms
+		while time_global() < t do
+			local d = drone()
+			if d.manual and d.cam_dir and d.cam_n and d.ac and d.ac.mode == "normal" then
+				roll_max = math.max(roll_max, math.abs(vector():crossproduct(d.cam_n, d.cam_dir).y))
+			end
+			coroutine.yield()
+		end
+	end
+	local function mouse(dx, dy, ms)
+		local t0 = time_global()
+		local gx, gy = 0, 0
+		while true do
+			local k = math.min(1, (time_global() - t0) / ms)
+			local e = k * k * (3 - 2 * k)
+			local c = actor_camera(0)
+			c.yaw = c.yaw + (dx * e - gx)
+			c.pitch = c.pitch + (dy * e - gy)
+			gx, gy = dx * e, dy * e
+			if k >= 1 then
+				return
+			end
+			coroutine.yield()
+		end
+	end
+	report("normal on")
+
+	-- up
+	mark("climb")
+	local h0 = alt_now()
+	key_down(DIK_keys.DIK_SPACE)
+	step(2200)
+	key_up(DIK_keys.DIK_SPACE)
+	step(800)
+	r.climb = alt_now() - h0
+	report(string.format("climb %.1f m", r.climb))
+
+	-- the turn and the camera's tilt
+	mark("turn")
+	local y0 = a.yaw
+	mouse(math.rad(90), 0, 700)
+	step(400)
+	r.turn = math.deg(a.yaw - y0)
+	report(string.format("turned %.1f deg", r.turn))
+	mark("tilt")
+	local g0 = a.gp
+	mouse(0, math.rad(40), 500)
+	step(500)
+	r.tilt = math.deg(a.gp - g0)
+	r.tilt_cam = math.deg(-math.asin(drone().cam_dir.y))
+	report(string.format("camera tilted %.1f deg", r.tilt))
+	mouse(0, -math.rad(40), 500)
+	step(400)
+
+	-- forward along the view, then let go
+	mark("forward")
+	local p0 = vector():set(drone().pos)
+	local fh = v3(math.sin(a.yaw), 0, math.cos(a.yaw))
+	key_down(DIK_keys.DIK_W)
+	step(1200)
+	r.lean = math.deg(math.acos(math.min(1, a.u.y)))
+	report("forward, accelerating")
+	step(1300)
+	r.vmax = hspeed()
+	key_up(DIK_keys.DIK_W)
+	local dp = vector():sub(drone().pos, p0)
+	dp.y = 0
+	r.dir = math.deg(math.acos(math.max(-1, math.min(1, dp:dotproduct(fh) / math.max(0.01, dp:magnitude())))))
+	r.hold = math.abs(drone().pos.y - p0.y) -- its own height, not over the ground (take 01 flew over a slope)
+	report(string.format("forward %.1f m, %.1f deg off the heading, %.1f m/s", dp:magnitude(), r.dir, r.vmax))
+	mark("brake")
+	local tb = time_global()
+	r.brake = wait_for(function() return drone().vel:magnitude() < 1 end, 3000)
+	r.brake_ms = time_global() - tb
+	report(string.format("braked in %d ms", r.brake_ms))
+	step(500)
+
+	-- sideways
+	mark("side")
+	p0 = vector():set(drone().pos)
+	fh = v3(math.sin(a.yaw), 0, math.cos(a.yaw))
+	local rh = v3(fh.z, 0, -fh.x)
+	key_down(DIK_keys.DIK_D)
+	step(1500)
+	key_up(DIK_keys.DIK_D)
+	step(1200)
+	dp = vector():sub(drone().pos, p0)
+	r.side, r.side_fwd = dp:dotproduct(rh), math.abs(dp:dotproduct(fh))
+	report(string.format("sideways %.1f m right, %.1f m along", r.side, r.side_fwd))
+
+	-- down
+	mark("down")
+	h0 = alt_now()
+	key_down(DIK_keys.DIK_LCONTROL)
+	step(1500)
+	key_up(DIK_keys.DIK_LCONTROL)
+	step(600)
+	r.down = h0 - alt_now()
+	report(string.format("down %.1f m", r.down))
+
+	-- C: acro and back
+	mark("modes")
+	local gp_before = a.gp
+	press(DIK_keys.DIK_C)
+	step(700)
+	r.to_acro = a.mode == "acro"
+	press(DIK_keys.DIK_C)
+	step(1500)
+	r.to_normal = a.mode == "normal" and math.abs(a.gp - gp_before) < 0.01 -- the gimbal's tilt kept
+	report("acro and back: " .. tostring(r.to_acro) .. " " .. tostring(r.to_normal))
+	r.roll = roll_max
+
+	mark("off")
+	press(DIK_keys.DIK_O)
+	wait(1500)
+	turn_to(drone().pos, 1200)
+	wait(300)
+	mark("recall")
+	press(DIK_keys.DIK_U)
+	r.pocket = wait_for(function() return pm_drone.mode() == "pocket" end, 30000)
+	mark("done")
+	wait(1500)
+
+	local pass = r.climb > 3 and math.abs(r.turn - 90) <= 4 and math.abs(r.tilt - 40) <= 3 and r.roll < 0.0175
+		and r.dir <= 12 and r.vmax >= 9 and r.hold < 1.5 and r.lean >= 8 and r.lean <= 36 and r.brake
+		and r.side > 4 and r.side_fwd < 1.5 and r.down > 2.5 and r.to_acro and r.to_normal and r.pocket
+	return string.format("%s climb %.1f m turn %.1f deg tilt %.1f deg (camera %.1f down) roll %.4f forward %.1f deg off at %.1f m/s height held %.2f m lean %.1f deg brake %s (%d ms) side %.1f m (%.1f along) down %.1f m acro %s normal %s pocket %s",
+		pass and "PASS" or "FAIL", r.climb, r.turn, r.tilt, r.tilt_cam, r.roll, r.dir, r.vmax, r.hold, r.lean,
+		tostring(r.brake), r.brake_ms, r.side, r.side_fwd, r.down, tostring(r.to_acro), tostring(r.to_normal), tostring(r.pocket))
+end
+
+-- Part "rescue" (deploy.py --autotest drone:rescue; user 2026-11-24: «Если дрон садится где-нибудь в недоступном месте,
+-- то его потом взять ведь нельзя никоим образом ... За текстуру вылетаешь, и все. Нет у тебя больше дрона»):
+--   far      sent 230 m off (past the ALife's switch distance): its world model is still online and where it is;
+--   home     flown by hand out there, the charge down to what the way home takes: it gives the sticks up and comes
+--            back by itself (the smart return home), never landing on the way, into the backpack with charge left;
+--   flat     set down nearby, flat: U puts it into the backpack at once;
+--   died     sent 120 m off, U on its last charge: flat on the way, it comes into the backpack all the same;
+--   below    hovering, put under the level's lowest point (fallen through a hole): into the backpack by itself;
+--   left     set down, the script's state dropped (as a save loaded): U with nothing out adopts it and flies it back;
+--   offline  a drone lying 400 m off, offline (as one left on another level): U brings it into the backpack.
+-- PASS: each of those.
+local function take_rescue()
+	pm_cinema.set_hour(13)
+	pm_bar_test.clear_monsters()
+	if not db.actor:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION)
+	end
+	wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 3000)
+	if level.name() == "l01_escape" then
+		local sp = stand_point(v3(-200.0, -20.0, -142.0))
+		if not sp then
+			return "FAIL no stand point on open ground"
+		end
+		db.actor:set_actor_position(v3(sp.p.x, sp.p.y + 0.05, sp.p.z), false)
+		trace("put on open ground at %s", vs(db.actor:position()))
+	end
+	wait(2000)
+	local s1 = pick(spots(), {}, 0)
+	if not s1 then
+		return "FAIL no open ground around"
+	end
+	local ok_sw, sw = pcall(function() return alife():switch_distance() end)
+	local box = level.get_bounding_volume()
+	trace("switch distance %s, the level's lowest point %.1f", tostring(ok_sw and sw), box.min.y)
+	local r = {}
+	local function status(name)
+		local d = drone()
+		trace("%s: mode %s, manual %s, battery %.1f%%, %.0f m off at %s, world object %s", name, d.mode, tostring(d.manual),
+			d.bat * 100, d.pos:distance_to(db.actor:position()), vs(d.pos),
+			d.id and (level.object_by_id(d.id) and "online" or "OFFLINE") or "-")
+	end
+	local function in_pack()
+		return pm_drone.mode() == "pocket" and db.actor:object(pm_drone.SECTION) ~= nil
+	end
+	local function launch()
+		drone().bat = 1
+		turn_to(along(s1.p, UP, 0.3), 1000)
+		wait(300)
+		press(DIK_keys.DIK_B)
+		return wait_for(function() return pm_drone.mode() == "hover" end, 25000)
+	end
+	-- out there: dir from the player, dist m off, 25 m over the ground there (or over the player)
+	local function send_far(dist)
+		local a = db.actor:position()
+		local f = v3(s1.p.x - a.x, 0, s1.p.z - a.z):normalize()
+		local q = along(a, f, dist)
+		local g = ground_at(q)
+		q.y = math.max(g or a.y, a.y) + 25
+		local d = drone()
+		d.route, d.mode, d.look, d.stuck_t = { q }, "fly", nil, nil
+		trace("sent %d m off to %s", dist, vs(q))
+		return wait_for(function() return pm_drone.mode() == "hover" end, 45000)
+	end
+
+	-- far: still online
+	mark("far")
+	if not launch() then
+		return "FAIL no hover after the launch (mode " .. pm_drone.mode() .. ")"
+	end
+	r.far_hover = send_far(230)
+	wait(1500)
+	local d = drone()
+	local o = d.id and level.object_by_id(d.id)
+	r.far_dist = d.pos:distance_to(db.actor:position())
+	r.far_online = o ~= nil and o:position():distance_to(d.pos) < 3
+	status("far")
+
+	-- home: by hand out there, low
+	mark("home")
+	press(DIK_keys.DIK_O)
+	wait(800)
+	local was_manual = drone().manual
+	drone().bat = 0.14
+	local t0 = time_global()
+	r.home_start = wait_for(function() return pm_drone.mode() == "recall" and not drone().manual end, 8000)
+	r.home_after = (time_global() - t0) / 1000
+	r.home_manual = was_manual
+	status(string.format("home: coming back %.1f s after the charge was set", r.home_after))
+	local landed_on_way = false
+	r.home_pack = wait_for(function()
+		local m = pm_drone.mode()
+		if m == "land" or m == "landed" then
+			landed_on_way = true
+		end
+		return m == "pocket"
+	end, 50000)
+	r.home_bat = drone().bat
+	r.home_landed = landed_on_way
+	status("home: back")
+
+	-- flat: lying nearby, flat, U
+	mark("flat")
+	wait(800)
+	if not launch() then
+		return "FAIL no hover after the second launch (mode " .. pm_drone.mode() .. ")"
+	end
+	turn_to(along(s1.p, UP, 0.1), 600)
+	press(DIK_keys.DIK_K)
+	r.flat_landed = wait_for(function() return pm_drone.mode() == "landed" end, 25000)
+	wait(1000)
+	drone().bat = 0
+	status("flat: lying")
+	press(DIK_keys.DIK_U)
+	r.flat_pack = wait_for(in_pack, 1500)
+	status("flat: U")
+
+	-- died: 120 m off, U on its last charge
+	mark("died")
+	wait(800)
+	if not launch() then
+		return "FAIL no hover after the third launch (mode " .. pm_drone.mode() .. ")"
+	end
+	send_far(120)
+	wait(800)
+	drone().rth_done = true -- (else at this charge it would already be coming home by itself)
+	drone().bat = 0.004
+	press(DIK_keys.DIK_U)
+	local last = 0
+	r.died_pack = wait_for(function()
+		if pm_drone.mode() ~= "pocket" then
+			last = drone().pos:distance_to(db.actor:position())
+		end
+		return pm_drone.mode() == "pocket"
+	end, 10000)
+	r.died_off = last
+	status(string.format("died: in the backpack, it went flat %.0f m off", last))
+
+	-- below: under the level
+	mark("below")
+	wait(800)
+	if not launch() then
+		return "FAIL no hover after the fourth launch (mode " .. pm_drone.mode() .. ")"
+	end
+	wait(800)
+	d = drone()
+	d.pos = v3(d.pos.x, box.min.y - 25, d.pos.z)
+	r.below_pack = wait_for(in_pack, 1500)
+	status("below")
+
+	-- left: set down, the state dropped (a save loaded), U
+	mark("left")
+	wait(800)
+	if not launch() then
+		return "FAIL no hover after the fifth launch (mode " .. pm_drone.mode() .. ")"
+	end
+	turn_to(along(s1.p, UP, 0.1), 600)
+	press(DIK_keys.DIK_K)
+	r.left_landed = wait_for(function() return pm_drone.mode() == "landed" end, 25000)
+	wait(800)
+	pm_drone.reset()
+	wait(500)
+	status("left: the state dropped")
+	turn_to(along(s1.p, UP, 0.3), 600)
+	press(DIK_keys.DIK_U)
+	r.left_pack = wait_for(in_pack, 25000)
+	status("left: U")
+
+	-- offline: one lying 400 m off
+	mark("offline")
+	wait(800)
+	-- the backpack's drone gone with the script's state (take drone_rescue_01: released alone, pm_drone took it for "Use"
+	-- from the inventory and launched it from the hand)
+	local item = db.actor:object(pm_drone.SECTION)
+	if item then
+		alife():release(alife():object(item:id()), true)
+	end
+	pm_drone.reset()
+	wait_for(function() return db.actor:object(pm_drone.SECTION) == nil end, 2000)
+	pm_drone.reset()
+	local a = db.actor:position()
+	local f = v3(s1.p.x - a.x, 0, s1.p.z - a.z):normalize()
+	local q = along(a, f, -400)
+	q.y = (ground_at(q) or a.y) + 0.2
+	local se = alife():create(pm_drone.SECTION, q, db.actor:level_vertex_id(), db.actor:game_vertex_id())
+	local far_id = se and se.id
+	wait(1500)
+	r.off_offline = far_id and level.object_by_id(far_id) == nil
+	trace("offline: drone %s 400 m off at %s, %s", tostring(far_id), vs(q), r.off_offline and "offline" or "ONLINE")
+	press(DIK_keys.DIK_U)
+	r.off_pack = wait_for(function() return db.actor:object(pm_drone.SECTION) ~= nil end, 3000)
+	r.off_gone = far_id and alife():object(far_id) == nil
+	status("offline: U")
+	mark("done")
+	wait(1500)
+
+	local pass = r.far_hover and r.far_dist > 200 and r.far_online and r.home_manual and r.home_start and r.home_after < 6
+		and r.home_pack and not r.home_landed and r.home_bat > 0.02 and r.flat_landed and r.flat_pack and r.died_pack
+		and r.died_off > 20 and r.below_pack and r.left_landed and r.left_pack and r.off_offline and r.off_pack and r.off_gone
+	return string.format("%s far %s %.0f m online %s home by_hand %s back %s (%.1f s) pack %s landed_on_way %s battery %.1f%% flat landed %s pack %s died pack %s at %.0f m below %s left landed %s pack %s offline %s pack %s gone %s",
+		pass and "PASS" or "FAIL", tostring(r.far_hover), r.far_dist, tostring(r.far_online), tostring(r.home_manual),
+		tostring(r.home_start), r.home_after, tostring(r.home_pack), tostring(r.home_landed), r.home_bat * 100,
+		tostring(r.flat_landed), tostring(r.flat_pack), tostring(r.died_pack), r.died_off, tostring(r.below_pack),
+		tostring(r.left_landed), tostring(r.left_pack), tostring(r.off_offline), tostring(r.off_pack), tostring(r.off_gone))
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local now = time_global()
+	local part = (portal_mod.setting("autotest") or ""):match(":(.+)$")
+	if not st then
+		st = { t = now + 4000 }
+		portal_mod.trace("AUTOTEST armed (drone" .. (part and ":" .. part or "") .. ") level " .. level.name() .. " drone_view=" .. tostring(level.drone_view ~= nil) .. " t=" .. now)
+		return
+	end
+	if st.done or now < st.t then
+		return
+	end
+	local d = pm_drone.state()
+	if d and d.views then
+		st.views_seen = d.views
+	end
+	local takes = { acro = take_acro, power = take_power, mouse = take_mouse, rescue = take_rescue }
+	st.co = st.co or coroutine.create(takes[part] or take)
+	local ok, res = coroutine.resume(st.co)
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		portal_mod.trace("AUTOTEST RESULT " .. (ok and tostring(res) or ("ERROR " .. tostring(res))))
+		portal_mod.finish_autotest()
+	end
+end
