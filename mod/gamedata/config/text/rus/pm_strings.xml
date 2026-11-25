@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="windows-1251" ?>
+<!-- Portal 2 x S.T.A.L.K.E.R.: the mod's own strings. Loaded through [string_table_files] in config\portal_mod\portal_mod.ltx
+     (OGSR reads every key there as a file in config\text\<language>\). UTF-8 in the repo, cp1251 in the game (deploy.py). -->
+<string_table>
+	<string id="pm_heli_character_use">
+		<text>Сесть в вертолёт ($$ACTION_USE$$)</text>
+	</string>
+	<string id="pm_bike_character_use">
+		<text>Сесть на мотоцикл ($$ACTION_USE$$)</text>
+	</string>
+	<string id="pm_heli_no_save">
+		<text>Нельзя сохраняться за штурвалом вертолёта</text>
+	</string>
+</string_table>

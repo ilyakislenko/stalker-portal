@@ -1,0 +1,700 @@
+-- Lab scenario "heli" (engine E44): the player flies the Mi-24 with the player's own controls. Save t800_rosd (Wild
+-- Territory, 10:00; rostok_helicopter always online at (-59.69, -9.31, 378); the four rooftop snipers rostok_stalker_000N
+-- at x ~ -88). The helicopter is taken out of its logic (invulnerable, its own guns off); if it hangs in the air the AI
+-- puts it down first. The player is put beside the cockpit looking at it and walks up if the hull is out of reach; then
+-- everything is the player's input: F (Use) gets in, the jump key lifts off, the mouse (level.send_event_mouse_move)
+-- turns the view - the heading follows - W flies, D/A roll, fire = the nose gun, zoom = rockets at the snipers, back to
+-- the take-off spot, crouch down onto the wheels, F out. Logs "HELI" lines; the engine logs "* E44 heli ..." each
+-- second while it is flown. PASS: in, up 15+ m, 150+ m flown, rounds and rockets fired, down on its wheels, out.
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("HELI " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+local DOWN = v3(0, -1, 0)
+
+local function ground_y(p, up)
+	local top = v3(p.x, p.y + (up or 1), p.z)
+	local rq = level.ray_query(top, DOWN, 300, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+local function flat_dist(a, b)
+	local dx, dz = a.x - b.x, a.z - b.z
+	return math.sqrt(dx * dx + dz * dz)
+end
+
+-- keys held as the player holds them: a press, a hold event every frame, a release
+local held = {}
+local function press(action)
+	local k = bind_to_dik(action)
+	level.send_event_key_press(k)
+	held[k] = true
+end
+local function release(action)
+	local k = bind_to_dik(action)
+	if held[k] then
+		level.send_event_key_release(k)
+		held[k] = nil
+	end
+end
+local function tap(action)
+	local k = bind_to_dik(action)
+	level.send_event_key_press(k)
+	level.send_event_key_release(k)
+end
+
+-- the view turned with the mouse toward a point (or a function giving one): a share of the error each frame
+local aim = nil
+local function view_error(p)
+	local d = vector():sub(p, device().cam_pos)
+	local cd = device().cam_dir
+	local dh = d:getH() - cd:getH()
+	while dh > math.pi do dh = dh - 2 * math.pi end
+	while dh < -math.pi do dh = dh + 2 * math.pi end
+	return dh, d:getP() - cd:getP()
+end
+-- (whole counts only: the fractions carried to the next frame - rounded each frame, the view stopped up to a count's
+-- worth off, take 03: 2.5 m beside the sniper at 75 m)
+local carry_x, carry_y = 0, 0
+local function whole(v)
+	return v >= 0 and math.floor(v) or -math.floor(-v)
+end
+local function steer()
+	local p = type(aim) == "function" and aim() or aim
+	if not p then
+		carry_x, carry_y = 0, 0
+		return
+	end
+	local dh, dp = view_error(p)
+	local k = 0.12 / (st.sens / 50) -- 12% of the error a frame
+	local fx = math.max(-35, math.min(35, -dh * k)) + carry_x
+	local fy = math.max(-35, math.min(35, -dp * k)) + carry_y
+	local dx, dy = whole(fx), whole(fy)
+	carry_x, carry_y = fx - dx, fy - dy
+	if dx ~= 0 or dy ~= 0 then
+		level.send_event_mouse_move(dx, dy)
+	end
+end
+local function on_target(p, deg)
+	local dh, dp = view_error(p)
+	return math.abs(dh) < math.rad(deg or 1.2) and math.abs(dp) < math.rad(deg or 1.2)
+end
+
+local function agl()
+	local p = st.heli:position()
+	local g = ground_y(p, 1)
+	return g and (p.y - st.gear - g) or 999
+end
+
+local function tick()
+	db.actor.health = 1
+	pcall(pm_cinema.clear_air, 700) -- (Wild Territory's fog ends the view at ~250 m)
+	if st.h then
+		st.h:SetfHealth(1)
+	end
+	if st.start and st.heli then
+		st.far = math.max(st.far or 0, flat_dist(st.heli:position(), st.start))
+		if st.seated then
+			st.max_up = math.max(st.max_up or 0, agl())
+		end
+	end
+	for k in pairs(held) do
+		level.send_event_key_hold(k)
+	end
+	steer()
+	if st.heli and time_global() >= (st.log_t or 0) then
+		st.log_t = time_global() + 1000
+		local p = st.heli:position()
+		trace("t=%d heli %s %.1f m/s, wheels %.1f m up, piloted %s, actor %s", time_global(), vs(p),
+			st.h:GetCurrVelocity(), agl(), tostring(st.h:piloted()), vs(db.actor:position()))
+	end
+end
+
+local function wait(ms, cond)
+	local t = time_global() + ms
+	while time_global() < t do
+		tick()
+		if cond and cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function look_at(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+local function find_named(name, section)
+	for id = 1, 65534 do
+		local o = level.object_by_id(id)
+		if o and o:name() == name and (not section or o:section() == section) then
+			return o
+		end
+	end
+end
+
+-- a sniper to shoot: online and alive (its chest), or nil
+local function sniper_point(n)
+	local se = alife():object(string.format("rostok_stalker_%04d", n))
+	if not se then
+		return nil
+	end
+	local o = level.object_by_id(se.id)
+	if o and o:alive() then
+		return o, function() return o:bone_position("bip01_spine1") end
+	end
+	return nil, nil, se.position
+end
+
+-- the helicopter's flat heading error toward p (radians)
+local function heading_err(p)
+	local hp = st.heli:position()
+	local f = st.heli:direction()
+	local d = v3(p.x - hp.x, 0, p.z - hp.z)
+	if d:magnitude() < 0.01 then
+		return 0
+	end
+	local e = d:getH() - v3(f.x, 0, f.z):getH()
+	while e > math.pi do e = e - 2 * math.pi end
+	while e < -math.pi do e = e + 2 * math.pi end
+	return e
+end
+
+-- up (jump) or down (crouch) held until the helicopter's origin is at y (or the wheels are down)
+local function climb_to(y, ms)
+	local up = st.heli:position().y < y
+	press(up and key_bindings.kJUMP or key_bindings.kCROUCH)
+	-- (released early by the stopping distance: the climb rate eases off at 8 m/s2 - take 04 went 7 m under)
+	wait(ms or 12000, function()
+		local py = st.heli:position().y
+		local v = st.h:GetCurrVelocity()
+		local lead = v * v / 16 + 0.3
+		return up and py >= y - lead or not up and (py <= y + lead or agl() < 1 + lead)
+	end)
+	release(up and key_bindings.kJUMP or key_bindings.kCROUCH)
+	wait(900)
+end
+
+-- nothing static on the straight line to p at the helicopter's height (its belly and 4 m under it)
+local function leg_clear(p)
+	local hp = st.heli:position()
+	local d = v3(p.x - hp.x, 0, p.z - hp.z)
+	local len = d:magnitude()
+	if len < 1 then
+		return true
+	end
+	d:mul(1 / len)
+	for _, dy in ipairs({ 0, -4 }) do
+		local rq = level.ray_query(v3(hp.x, hp.y + dy, hp.z), d, len, rq_target.rqtStatic, db.actor)
+		if rq.result then
+			return false
+		end
+	end
+	return true
+end
+
+-- the view along the way (a little down); W held while the helicopter faces the spot within 12 degrees and its speed
+-- is under what still lets it coast to a stop stop_at metres off (flat; the hover model coasts down at 7 m/s2), at
+-- most vcap; first it climbs (5 m at a time, 95 m over the start at most) while the line there is not clear
+local function fly_to(p, stop_at, vcap, tol)
+	local n = 0
+	while not leg_clear(p) and n < 12 and st.heli:position().y < st.start.y + 95 do
+		climb_to(st.heli:position().y + 5)
+		n = n + 1
+	end
+	if n > 0 then
+		trace("climbed %d x 5 m for a clear line to %s: %s", n, vs(p), tostring(leg_clear(p)))
+	end
+	local dir = nil -- (kept when it is over the spot: the heading does not spin)
+	aim = function()
+		local hp = st.heli:position()
+		local d = v3(p.x - hp.x, 0, p.z - hp.z)
+		local dist = d:magnitude()
+		if (dist > 6 or not dir) and dist > 0.01 then
+			dir = vector():set(d):mul(1 / dist)
+		end
+		local L = math.max(dist, 40)
+		return v3(hp.x + dir.x * L, hp.y - 0.12 * L, hp.z + dir.z * L)
+	end
+	wait(3000, function() return on_target(aim(), 6) end)
+	local fwd, t_end, ok = false, time_global() + 45000, false
+	while time_global() < t_end do
+		local d = flat_dist(st.heli:position(), p) - stop_at
+		local v = st.h:GetCurrVelocity()
+		if d < (tol or 1) and v < 1.5 then
+			ok = true
+			break
+		end
+		local faced = math.abs(heading_err(aim())) < math.rad(12)
+		local want = d > 0.5 and faced and v < math.min(vcap or 32, math.sqrt(math.max(0, 2 * 5.5 * d))) - 0.5
+		if want and not fwd then
+			press(key_bindings.kFWD)
+		elseif fwd and not want then
+			release(key_bindings.kFWD)
+		end
+		fwd = want
+		tick()
+		coroutine.yield()
+	end
+	if fwd then
+		release(key_bindings.kFWD)
+	end
+	wait(5000, function() return st.h:GetCurrVelocity() < 1 end)
+	trace("fly_to %s: %s, %.1f m off, %.1f m/s, %.1f m up", vs(p), tostring(ok), flat_dist(st.heli:position(), p),
+		st.h:GetCurrVelocity(), agl())
+end
+
+-- over p within tol by the player's strafe keys (W/S along the heading, A/D across), the heading held: the speed
+-- wanted toward p is 0.7/s of the distance (5 m/s at most), a key held while the speed is 0.6 m/s off it
+-- (take 03: by heading and W alone it circled the spot at 7 m/s for 45 s)
+local function hover_to(p, tol, ms)
+	local f0 = st.heli:direction()
+	f0 = v3(f0.x, 0, f0.z):normalize()
+	aim = function()
+		local hp = st.heli:position()
+		return v3(hp.x + f0.x * 60, hp.y - 12, hp.z + f0.z * 60)
+	end
+	wait(1500, function() return on_target(aim(), 2) end)
+	local on = {}
+	local function set(k, want)
+		if want and not on[k] then
+			press(k)
+		elseif not want and on[k] then
+			release(k)
+		end
+		on[k] = want or nil
+	end
+	local prev, pt = vector():set(st.heli:position()), time_global()
+	local vf, vr = 0, 0
+	local t_end, ok = time_global() + (ms or 30000), false
+	while time_global() < t_end do
+		local hp = st.heli:position()
+		local fw = st.heli:direction()
+		fw = v3(fw.x, 0, fw.z):normalize()
+		local rt = v3(fw.z, 0, -fw.x)
+		local now = time_global()
+		if now - pt >= 100 then
+			local v = vector():sub(hp, prev):mul(1000 / (now - pt))
+			vf, vr = v:dotproduct(fw), v:dotproduct(rt)
+			prev, pt = vector():set(hp), now
+		end
+		local e = v3(p.x - hp.x, 0, p.z - hp.z)
+		local ef, er = e:dotproduct(fw), e:dotproduct(rt)
+		if e:magnitude() < tol and math.abs(vf) < 0.4 and math.abs(vr) < 0.4 then
+			ok = true
+			break
+		end
+		local wf = math.max(-5, math.min(5, 0.7 * ef))
+		local wr = math.max(-5, math.min(5, 0.7 * er))
+		set(key_bindings.kFWD, vf < wf - 0.6)
+		set(key_bindings.kBACK, vf > wf + 0.6)
+		set(key_bindings.kR_STRAFE, vr < wr - 0.6)
+		set(key_bindings.kL_STRAFE, vr > wr + 0.6)
+		tick()
+		coroutine.yield()
+	end
+	for k in pairs(on) do
+		release(k)
+	end
+	wait(2500, function() return st.h:GetCurrVelocity() < 0.3 end)
+	trace("hover_to %s: %s, %.2f m off, %.1f m/s", vs(p), tostring(ok), flat_dist(st.heli:position(), p),
+		st.h:GetCurrVelocity())
+	return ok
+end
+
+-- a pad for the helicopter near c: every ray straight down from 40 m over a 15 m disc (its middle, rings at 4, 8, 12
+-- and 15 m, 16 each; static and dynamic) ends on the ground within 0.8 m of the middle - so nothing stands over it or
+-- next to it (take 02: a 6 m check put the nose into a house; take 03: under a dead tree, the rise stopped by it);
+-- the nearest ring first, a frame per spot
+local function ground_both(q, up)
+	local top = v3(q.x, q.y + up, q.z)
+	local rq = level.ray_query(top, DOWN, up + 15, rq_target.rqtBoth, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+local function pad_ground(q)
+	local g = ground_both(q, 40)
+	if not g then
+		return nil
+	end
+	for _, rr in ipairs({ 4, 8, 12, 15 }) do
+		for j = 0, 15 do
+			local b = j * math.pi / 8
+			local gj = ground_both(v3(q.x + math.cos(b) * rr, g, q.z + math.sin(b) * rr), 40)
+			if not gj or math.abs(gj - g) > 0.8 then
+				return nil
+			end
+		end
+	end
+	return g
+end
+local function find_pad(c)
+	for _, r in ipairs({ 16, 22, 30, 40, 50, 65, 80, 100, 120, 140 }) do
+		local n = r < 50 and 16 or 32
+		for k = 0, n - 1 do
+			local ang = k * 2 * math.pi / n
+			local q = v3(c.x + math.cos(ang) * r, c.y, c.z + math.sin(ang) * r)
+			local g = pad_ground(q)
+			if g then
+				q.y = g
+				return q, r
+			end
+			coroutine.yield()
+		end
+	end
+end
+
+-- walks (W, the view steered along) to p; true once within tol
+local function walk_to(p, tol, ms)
+	local a = db.actor
+	local dir = nil
+	aim = function()
+		local ap = a:position()
+		local d = v3(p.x - ap.x, 0, p.z - ap.z)
+		local dist = d:magnitude()
+		if dist > 1 or not dir then
+			dir = vector():set(d):mul(1 / math.max(dist, 0.01))
+		end
+		return v3(ap.x + dir.x * 25, ap.y + 1.2, ap.z + dir.z * 25)
+	end
+	wait(2000, function() return on_target(aim(), 8) end)
+	press(key_bindings.kFWD)
+	local ok = wait(ms or 15000, function() return flat_dist(a:position(), p) < (tol or 0.6) end)
+	release(key_bindings.kFWD)
+	wait(300)
+	return ok
+end
+
+-- a spot to shoot at t from: round t from the side the helicopter comes from (0, +-25, +-50, +-80, 180 deg), 50/40/60 m
+-- out, 15/21/27 m over it; the line from there to t clear (static), 8 m clear under the wheels and 10 m round the
+-- rotor (take 04: it came down where a shed's roof cut the line, stepped sideways onto the roof's edge)
+local function clear_ray(o, d, len, tgt)
+	local rq = level.ray_query(o, d, len, tgt or rq_target.rqtStatic, db.actor)
+	return not rq.result
+end
+local function attack_spot(t, from)
+	local az0 = v3(from.x - t.x, 0, from.z - t.z):getH()
+	for _, dz in ipairs({ 0, 25, -25, 50, -50, 80, -80, 180 }) do
+		for _, r in ipairs({ 50, 40, 60 }) do
+			for _, up in ipairs({ 15, 21, 27 }) do
+				local a = az0 + math.rad(dz)
+				local q = v3(t.x - math.sin(a) * r, t.y + up, t.z + math.cos(a) * r)
+				local d = vector():sub(t, q)
+				local len = d:magnitude()
+				d:mul(1 / len)
+				local ok = clear_ray(q, d, len - 1.5) and clear_ray(v3(q.x, q.y + 1, q.z), DOWN, 9 + st.gear, rq_target.rqtBoth)
+				for j = 0, 3 do
+					local b = j * math.pi / 2
+					ok = ok and clear_ray(v3(q.x, q.y + 4, q.z), v3(math.cos(b), 0, math.sin(b)), 10)
+				end
+				if ok then
+					return q
+				end
+			end
+		end
+	end
+end
+
+-- a clear line from the nose to p?
+local function fire_line(p)
+	local hp = st.heli:position()
+	local f = st.heli:direction()
+	local o = v3(hp.x + f.x * 7, hp.y + 1, hp.z + f.z * 7)
+	local d = vector():sub(p, o)
+	local len = d:magnitude()
+	d:mul(1 / len)
+	local rq = level.ray_query(o, d, len - 1.5, rq_target.rqtStatic, db.actor)
+	return not rq.result
+end
+
+local function run()
+	wait(2500)
+	local a = db.actor
+	local heli = find_named("rostok_helicopter", "helicopter")
+	if not heli then
+		st.verdict = "FAIL"
+		return trace("no rostok_helicopter")
+	end
+	local h = heli:get_helicopter()
+	st.heli, st.h = heli, h
+	local s = db.storage[heli:id()]
+	if s then
+		s.active_section = nil
+		s.invulnerable = true
+		s.immortal = true
+	end
+	h:ClearEnemy()
+	h.m_use_rocket_on_attack = false
+	h.m_use_mgun_on_attack = false
+	h:TurnEngineSound(true)
+	h:SetfHealth(1)
+	st.gear = h:pilot_gear()
+	local hp = heli:position()
+	trace("heli %d at %s, gear %.2f m, wheels %.2f m up; actor %s; mouse_sens %.2f", heli:id(), vs(hp), st.gear, agl(),
+		vs(a:position()), st.sens)
+
+	-- 0. the AI brings it down onto a pad near the player (in this save it waits under the ground for its scene)
+	local pad, pr = find_pad(a:position())
+	if not pad then
+		st.verdict = "FAIL"
+		return trace("no pad near %s", vs(a:position()))
+	end
+	local dest = v3(pad.x, pad.y + st.gear + 0.03, pad.z)
+	trace("pad %s, %d m from the player; the heli %.0f m off", vs(pad), pr, hp:distance_to(dest))
+	if pr > 30 then
+		-- (a cut: the take's first seconds are trimmed) the player put 18 m off the pad on its own side
+		local d = vector():sub(a:position(), pad)
+		d.y = 0
+		d:normalize()
+		local sp = vector():set(pad):add(d:mul(18))
+		sp.y = ground_both(sp, 40) or pad.y
+		a:set_actor_position(sp)
+		wait(300)
+		look_at(vector():set(pad):add(v3(0, 6, 0)))
+		trace("player put at %s, 18 m off the pad", vs(a:position()))
+	end
+	aim = function() return heli:position() end
+	h:SetMaxVelocity(25)
+	h:SetDestPosition(v3(dest.x, dest.y + 12, dest.z))
+	h:SetSpeedInDestPoint(0)
+	local ok = wait(50000, function() return heli:position():distance_to(dest) < 13 and h:GetCurrVelocity() < 1.5 end)
+	h:SetMaxVelocity(5)
+	h:SetDestPosition(dest)
+	ok = wait(25000, function() return heli:position():distance_to(dest) < 0.3 end) and ok
+	wait(1500)
+	trace("put down by the AI: %s, %s, wheels %.2f m up, %.2f m off the pad", tostring(ok), vs(heli:position()), agl(),
+		heli:position():distance_to(dest))
+	local start = vector():set(heli:position())
+	st.start = start
+
+	-- 1. the player walks up to the cockpit's left side (round the nose if it is on the right, past the stub wing's
+	--    tip from the side), looks at it, steps up while the hull is out of reach
+	local f = heli:direction()
+	f = v3(f.x, 0, f.z):normalize()
+	local left = v3(-f.z, 0, f.x)
+	local seat = heli:bone_position("pilot2")
+	local function at(fw, lf)
+		local q = vector():set(seat):add(vector():set(f):mul(fw)):add(vector():set(left):mul(lf))
+		q.y = ground_y(q, 1.5) or pad.y
+		return q
+	end
+	local stand = at(0, 2.6)
+	local rel = vector():sub(a:position(), seat)
+	local route = {}
+	if rel:dotproduct(left) < 0 then
+		route[#route + 1] = at(9, 0)
+	end
+	route[#route + 1] = at(1.5, 7)
+	route[#route + 1] = stand
+	local walked = true
+	for i, q in ipairs(route) do
+		walked = walk_to(q, i == #route and 0.5 or 1.2, 20000) and walked
+	end
+	if not walked or flat_dist(a:position(), stand) > 1 then
+		trace("walk to the cockpit stopped at %s (%.1f m off) - put there", vs(a:position()), flat_dist(a:position(), stand))
+		a:set_actor_position(stand)
+		wait(300)
+	end
+	aim = vector():set(seat):add(v3(0, -0.3, 0))
+	wait(2500, function() return on_target(aim, 2) end)
+	trace("player at %s, the seat %s", vs(a:position()), vs(seat))
+	portal_mod.news("E44: Mi-24 - F to get in")
+	local function at_hull()
+		local o = level.get_target_obj()
+		return o and o:id() == heli:id() and level.get_target_dist() < 1.9
+	end
+	if not wait(1500, at_hull) then
+		press(key_bindings.kFWD)
+		wait(4000, at_hull)
+		release(key_bindings.kFWD)
+	end
+	local tobj = level.get_target_obj()
+	trace("looking at %s, %.2f m", tobj and tobj:name() or "nothing", level.get_target_dist())
+	aim = nil
+	wait(800)
+
+	-- 2. F: in
+	tap(key_bindings.kUSE)
+	if not wait(2000, function() return h:piloted() end) then
+		st.verdict = "FAIL"
+		return trace("F did not seat the player (holder %s)", tostring(a:get_holder() and a:get_holder():name()))
+	end
+	local holder = a:get_holder()
+	trace("seated: holder %s, actor %s", holder and holder:name() or "nil", vs(a:position()))
+	st.seated = true
+	if h.set_pilot_mode then
+		h:set_pilot_mode(0) -- engine E50: the realistic flight is the default; this scenario flies E44's simple one
+	end
+	tap(key_bindings.kCAM_2) -- the view is behind already: the engine log says whether F2 reaches the helicopter
+	wait(1500)
+
+	-- 3. lift off: 45 m
+	aim = vector():set(heli:position()):add(vector():set(f):mul(200)):add(v3(0, 25, 0))
+	climb_to(start.y + 45)
+	trace("lifted off: %s, wheels %.1f m up", vs(heli:position()), agl())
+
+	-- 4. out north over the yards (200 m), then back south at the snipers: 50 m off the first one, 16 m over its roof
+	local home = v3(-59.69, start.y, 378)
+	local away = vector():set(home):sub(start)
+	away.y = 0
+	away:normalize()
+	local wp = vector():set(start):add(vector():set(away):mul(200))
+	fly_to(wp, 0, 32, 8)
+	local o1, p1, far1 = sniper_point(1)
+	local tgt = o1 and p1() or far1
+	if not tgt then
+		tgt = vector():set(start)
+	end
+	trace("target 1 %s %s", o1 and o1:name() or "(offline/none)", vs(tgt))
+	local spot = attack_spot(tgt, heli:position())
+	trace("attack spot %s", spot and vs(spot) or "none - 50 m off at the cruise height")
+	if spot then
+		fly_to(spot, 12, 28, 4) -- (to 0 m it circled the spot for 45 s, take 05: the last 12 m by the strafe keys)
+		hover_to(spot, 1.5, 15000)
+		aim = p1 or tgt
+		climb_to(spot.y)
+	else
+		fly_to(tgt, 50, 28, 4)
+	end
+	for n = 1, 4 do
+		local o = sniper_point(n)
+		trace("sniper %d: %s", n, o and string.format("%s alive, %s", o:name(), vs(o:position())) or "not online or dead")
+	end
+	o1, p1 = sniper_point(1)
+	local t1 = p1 and p1() or tgt
+	aim = p1 or tgt
+	trace("attack from %s, %.0f m off, %.1f m over the target, line %s", vs(heli:position()), heli:position():distance_to(t1),
+		heli:position().y - t1.y, tostring(fire_line(t1)))
+
+	-- 5. the cockpit view (F1: from 85-95 m behind the helicopter the hits were specks, take 05), the nose gun at
+	--    sniper 1 (or the spot), a strafe right while firing
+	tap(key_bindings.kCAM_1)
+	wait(4000, function() return on_target(type(aim) == "function" and aim() or aim, 1.0) end)
+	press(key_bindings.kWPN_FIRE)
+	wait(3000)
+	press(key_bindings.kR_STRAFE)
+	wait(1500)
+	release(key_bindings.kR_STRAFE)
+	release(key_bindings.kWPN_FIRE)
+	wait(1500)
+	trace("gun: sniper 1 %s", o1 and (o1:alive() and string.format("alive %.2f", o1.health) or "dead") or "-")
+
+	-- 6. rockets at sniper 2 (or 3, 4, or the spot), a roll left after
+	local o2, p2
+	for n = 2, 4 do
+		o2, p2 = sniper_point(n)
+		if o2 then break end
+	end
+	aim = p2 or (o1 and o1:alive() and p1) or tgt
+	wait(4000, function() return on_target(type(aim) == "function" and aim() or aim, 1.0) end)
+	press(key_bindings.kWPN_ZOOM)
+	wait(1300)
+	release(key_bindings.kWPN_ZOOM)
+	wait(3000)
+	trace("rockets: %s %s", o2 and o2:name() or "-", o2 and (o2:alive() and "alive" or "dead") or "-")
+	tap(key_bindings.kCAM_1) -- F1 again: behind it (take 06: F2 left it in the cockpit)
+	press(key_bindings.kL_STRAFE)
+	wait(1500)
+	release(key_bindings.kL_STRAFE)
+	wait(1500)
+	trace("%.0f m from the take-off spot at most", st.far or 0)
+
+	-- 7. back up to 40 m, to the take-off spot (the last stretch slow), down onto the wheels
+	climb_to(start.y + 40)
+	fly_to(start, 25)
+	hover_to(start, 1.0)
+	-- down: the view 11 deg under the horizon all the way (a fixed point turned it up as it sank and the camera behind
+	-- went down into the grass, take 05); on its wheels once it stops sinking with the key held, near the ground (the
+	-- model's box swings with the rotor's animation by 0.3-0.5 m from take to take: no exact wheel height to wait for)
+	local hd = device().cam_dir
+	hd = v3(hd.x, 0, hd.z):normalize()
+	aim = function()
+		local hp = heli:position()
+		return v3(hp.x + hd.x * 60, hp.y - 12, hp.z + hd.z * 60)
+	end
+	press(key_bindings.kCROUCH)
+	local y_last, t_still = heli:position().y, time_global()
+	local down = wait(25000, function()
+		local y = heli:position().y
+		if math.abs(y - y_last) > 0.01 then
+			y_last, t_still = y, time_global()
+		end
+		return time_global() - t_still > 600 and agl() < 0.8
+	end)
+	wait(800)
+	release(key_bindings.kCROUCH)
+	wait(1500)
+	st.landed = down and agl() < 0.8
+	trace("down: %s, %s, wheels %.2f m up, %.1f m off the spot", tostring(down), vs(heli:position()), agl(),
+		flat_dist(heli:position(), start))
+
+	-- 8. F: out, a look back at it
+	aim = nil
+	tap(key_bindings.kUSE)
+	local got_out = wait(2000, function() return not h:piloted() and a:get_holder() == nil end)
+	wait(600)
+	aim = function() return vector():set(heli:position()):add(v3(0, 2, 0)) end
+	wait(2500)
+	aim = nil
+	local ap = a:position()
+	trace("out: %s, actor %s (%.1f m from the helicopter, %.2f m over the ground)", tostring(got_out), vs(ap),
+		ap:distance_to(heli:position()), ap.y - (ground_y(ap, 0.5) or ap.y))
+	local far = st.far or 0
+	st.max_up = st.max_up or 0
+	st.verdict = (st.seated and got_out and st.landed and st.max_up > 15 and far > 150) and "PASS" or "FAIL"
+	trace("verdict %s: seated %s, up %.1f m, %.0f m away, landed %s, out %s", st.verdict, tostring(st.seated),
+		st.max_up, far, tostring(st.landed), tostring(got_out))
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	if not st then
+		-- the mouse made finer for the take (a count turns the view 0.17 deg, not 0.46), put back at the end
+		local ok, sens = pcall(function() return get_console():get_float("mouse_sens") end)
+		st = { t = time_global() + 1500, sens0 = ok and sens or nil, sens = 0.15 }
+		get_console():execute("mouse_sens 0.15")
+		pcall(function() st.sens = get_console():get_float("mouse_sens") end)
+		portal_mod.trace("AUTOTEST armed (heli) level " .. level.name())
+		return
+	end
+	if st.done or time_global() < st.t then
+		return
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		for k in pairs(held) do
+			level.send_event_key_release(k)
+		end
+		if st.sens0 then
+			get_console():execute(string.format("mouse_sens %.3f", st.sens0))
+		end
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT " .. (st.verdict or "DONE") .. " (heli)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

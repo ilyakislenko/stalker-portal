@@ -60,6 +60,7 @@ function on_actor_reinit(binder)
 	pm_doors.reset()
 	pm_dual.reset()
 	pm_armor.reset()
+	pm_heli.reset()
 	-- a new game or a loaded save starts with no portals; the engine must not keep the ones from before
 	if level.portal_clear then
 		level.portal_clear(0)
@@ -73,6 +74,7 @@ function on_actor_destroy(actor)
 	actor:set_callback(callback.on_actor_land, nil)
 	actor:set_callback(callback.on_key_press, nil)
 	actor:set_callback(callback.on_key_release, nil)
+	pm_heli.destroy() -- the pilot's display too
 end
 
 local SCENARIOS = { boots = "pm_test", gallery = "pm_gallery", portals = "pm_portal_test", gun = "pm_gun_test", bar = "pm_bar_test", npc = "pm_npc_test", walk = "pm_walk_test", mods = "pm_mods_test", mirror = "pm_mirror_test", stutter = "pm_stutter_test" }
@@ -134,6 +136,7 @@ function on_update(delta)
 	pm_doors.update()
 	pm_dual.update()
 	pm_armor.update() -- the T-800: no weight limit
+	pm_heli.update() -- the Mi-24: the call radio, the pilot's display, ammunition, parked ones
 	pm_minigun.update() -- the M134's barrels spin while it fires
 	issue_kit()
 	local scenario = setting("autotest")

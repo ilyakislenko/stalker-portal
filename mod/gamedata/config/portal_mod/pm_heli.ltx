@@ -1,0 +1,46 @@
+; The Mi-24 for the player (scripts\pm_heli.script, engine E44/E47/E50). Included from portal_mod.ltx. UTF-8 in the repo,
+; cp1251 in the game (deploy.py).
+; A radio in the backpack: used from the inventory it calls a Mi-24 - it flies in and lands on a free pad near the
+; player (the one called before comes back if it is still whole). Any live Mi-24 on the level can be flown: F at its
+; hull. The pilot's display is drawn in After Effects (tools\heli_hud.py) and fed with the helicopter's data.
+
+[pm_heli_radio]:identity_immunities
+GroupControlSection     = spawn_group
+discovery_dependency    =
+$spawn                  = "devices\pm_heli_radio"
+$prefetch               = 4
+class                   = II_MEDKI          ; usable from the inventory ("Use"): the script calls the helicopter
+cform                   = skeleton
+visual                  = equipments\item_pda.ogf
+description             = Армейская рация с частотой вертолётного звена. Использовать - вызвать Ми-24: он прилетит и сядет на свободную площадку рядом с вами. F у кабины - сесть. Реалистичное управление: мышь - ручка циклического шага (наклон вперёд-назад и крен, наклон держится), W/S - нос вниз / вверх, A/D - педали, пробел / Ctrl - рычаг общего шага (вверх / вниз, остаётся где оставили; Shift - быстрее), R держать - автоматическое зависание, V - простой режим (как в игре: мышь - обзор, W/S/A/D - лететь), F1 - кабина / вид сзади, ЛКМ - пулемёт, ПКМ - ракеты С-5, F - выйти (в воздухе вертолёт без пилота упадёт). Боекомплект - 1470 патронов и 128 ракет, пополняется на земле с заглушённым двигателем. За штурвалом нельзя сохраняться и уходить на другую локацию.
+inv_name                = Рация вызова Ми-24
+inv_name_short          = Рация Ми-24
+inv_weight              = 0.8
+cost                    = 6000
+
+inv_grid_width          = 2                 ; the PDA's icon
+inv_grid_height         = 1
+inv_grid_x              = 6
+inv_grid_y              = 13
+
+; eatable item (II_MEDKI): no effect, one use (the script gives it back)
+eat_health              = 0
+eat_satiety             = 0
+eat_power               = 0
+eat_radiation           = 0
+wounds_heal_perc        = 0
+eat_portions_num        = 1
+eat_max_power           = 0
+animation_slot          = 4
+hud                     = wpn_vodka_hud
+
+; the call - scripts\pm_heli.script
+call_distance           = 120               ; m: where a new one appears (out of sight, in the direction with open sky)
+call_height             = 60                ; m over the ground it comes in at
+call_speed              = 30                ; m/s on the way
+pad_search              = 140               ; m: the farthest pad from the player it lands on
+
+; the ammunition (the engine loads 1470 / 128 the first time it is flown) and the rearming
+rounds                  = 1470              ; YaKB-12.7: the belt
+rockets                 = 128               ; S-5: 4 x UB-32
+rearm_time              = 30                ; s on the ground with the collective down (or nobody in it) to rearm

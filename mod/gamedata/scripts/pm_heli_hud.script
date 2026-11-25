@@ -1,0 +1,416 @@
+-- The Mi-24 pilot's display (user, 2026-11-24, the helicopter round 2: «Да, весь список» - the pilot's display drawn in
+-- After Effects like the drone's and fed with the helicopter's real data). Its art is rendered by tools/heli_hud.py:
+--   pm_heli_frame    the static frame over the whole screen (corners, the tape panels, the weapons / hull / collective
+--                    panels and their labels, a vignette);
+--   pm_heli_glyphs   white digits in two sizes, words, sprites (the pipper, the flight path marker, the waterline, dots) -
+--                    tinted here; pm_heli_atlas.script says where each is;
+--   pm_heli_compass / pm_heli_speed / pm_heli_alt   tapes, scrolled here by the heading, the speed, the height;
+--   pm_heli_hints    the key hints of the realistic and of the simple flight.
+-- Everything live comes from pm_heli each frame (update(d)): the flight mode, hover hold, the view, the speed, the height
+-- over the ground, the vertical speed, the heading, the pitch and bank, the collective, rounds and rockets, the hull,
+-- warnings, and world points projected through the camera: the pipper on the guns' aim point, the flight path marker
+-- along the velocity, the waterline along the nose, the horizon and the pitch ladder (world-locked: they roll with the
+-- cockpit's view).
+-- Layout in the design's 1920x1080 pixels, scaled to the HUD's 1024x768.
+
+local SX, SY = 1024 / 1920, 768 / 1080
+local TEX = "portal_mod\\pm_heli_glyphs"
+local C_LINE = GetARGB(255, 140, 255, 158)
+local C_DIM = GetARGB(190, 140, 255, 158)
+local C_AMBER = GetARGB(255, 255, 184, 56)
+local C_RED = GetARGB(255, 255, 82, 64)
+local TAPE_CUT = { 553, 607 }
+local VIEW = { x0 = 380, x1 = 1540, y0 = 170, y1 = 870 }
+
+local A = nil
+local ui = nil
+
+function available()
+	if A == nil then
+		local ok, m = pcall(function() return pm_heli_atlas end)
+		A = (ok and type(m) == "table" and m.BIG) and m or false
+	end
+	return A ~= false
+end
+
+local function new_static(parent, tex, px, py, pw, ph, color)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(px * SX, py * SY, pw * SX, ph * SY)
+	if tex then
+		s:InitTexture(tex)
+		s:SetStretchTexture(true)
+	end
+	if color then
+		s:SetColor(color)
+	end
+	parent:AttachChild(s)
+	return s
+end
+
+local function place(s, px, py, pw, ph)
+	s:SetWndPos(px * SX, py * SY)
+	s:SetWndSize(pw * SX, ph * SY)
+end
+
+local function sprite(parent, id, color)
+	local r = A.SPRITE[id]
+	local s = new_static(parent, TEX, 0, 0, 10, 10, color)
+	s:SetOriginalRect(r[1], r[2], r[3], r[4])
+	s:Show(false)
+	return s
+end
+
+local function field(parent, set, n, scale, color)
+	local f = { set = A[set], scale = scale, items = {}, color = color, last = nil }
+	for i = 1, n do
+		local s = new_static(parent, TEX, 0, 0, 10, 10, color)
+		s:Show(false)
+		f.items[i] = s
+	end
+	return f
+end
+
+-- text: digits . - : % + and "o" for degrees; align l / c / r at px, top at py
+local function put(f, text, px, py, align, color)
+	local key = text .. "|" .. px .. "|" .. py .. "|" .. (color or 0)
+	if f.last == key then
+		return
+	end
+	f.last = key
+	local set, k, gap = f.set, f.scale, 1.5
+	local space = set["0"][3] * k * 0.8
+	local rects, xs, w = {}, {}, 0
+	for i = 1, #text do
+		local ch = text:sub(i, i)
+		local r = set[ch == "o" and "deg" or ch]
+		if ch == " " then
+			w = w + space
+		elseif r and #rects < #f.items then
+			w = w + (#rects > 0 and gap or 0)
+			table.insert(rects, r)
+			table.insert(xs, w)
+			w = w + r[3] * k
+		end
+	end
+	local x = align == "r" and px - w or (align == "c" and px - w / 2 or px)
+	for i, s in ipairs(f.items) do
+		local r = rects[i]
+		if r then
+			s:SetOriginalRect(r[1], r[2], r[3], r[4])
+			place(s, x + xs[i], py, r[3] * k, r[4] * k)
+			s:SetColor(color or f.color)
+			s:Show(true)
+		else
+			s:Show(false)
+		end
+	end
+end
+
+local function hide_field(f)
+	if f.last ~= false then
+		for _, s in ipairs(f.items) do
+			s:Show(false)
+		end
+		f.last = false
+	end
+end
+
+local function put_word(s, id, px, py, scale, align, color)
+	local r = id and A.WORD[id]
+	if not r then
+		s:Show(false)
+		return
+	end
+	local w = r[3] * scale
+	local x = align == "r" and px - w or (align == "c" and px - w / 2 or px)
+	s:SetOriginalRect(r[1], r[2], r[3], r[4])
+	place(s, x, py, w, r[4] * scale)
+	s:SetColor(color or C_LINE)
+	s:Show(true)
+end
+
+-- ----------------------------------------------------------------------------------------------------------- open
+function open()
+	if ui or not available() then
+		return
+	end
+	local w = CUIWindow()
+	w:Init(0, 0, 1024, 768)
+	ui = { wnd = w }
+	ui.frame = new_static(w, "portal_mod\\pm_heli_frame", 0, 0, 1920, 1080)
+	-- tapes (in two halves, above and below their readout boxes)
+	ui.compass = new_static(w, "portal_mod\\pm_heli_compass", 720, 34, 480, 58, C_LINE)
+	ui.speed = { new_static(w, "portal_mod\\pm_heli_speed", 250, 400, 100, TAPE_CUT[1] - 400, C_LINE),
+		new_static(w, "portal_mod\\pm_heli_speed", 250, TAPE_CUT[2], 100, 760 - TAPE_CUT[2], C_LINE) }
+	ui.alt = { new_static(w, "portal_mod\\pm_heli_alt", 1570, 400, 100, TAPE_CUT[1] - 400, C_LINE),
+		new_static(w, "portal_mod\\pm_heli_alt", 1570, TAPE_CUT[2], 100, 760 - TAPE_CUT[2], C_LINE) }
+	-- the horizon and the pitch ladder
+	ui.hdots, ui.ldots, ui.llabels = {}, {}, {}
+	for i = 1, 40 do
+		ui.hdots[i] = sprite(w, "dot_big", C_LINE)
+	end
+	for i = 1, 72 do
+		ui.ldots[i] = sprite(w, "dot", C_DIM)
+	end
+	for i = 1, 8 do
+		ui.llabels[i] = field(w, "SMALL", 3, 0.5, C_DIM)
+	end
+	-- the world markers
+	ui.waterline = sprite(w, "waterline", C_LINE)
+	ui.fpm = sprite(w, "fpm", C_LINE)
+	ui.pipper = sprite(w, "pipper", C_LINE)
+	-- values
+	ui.f_head = field(w, "SMALL", 3, 0.82, C_LINE)
+	ui.f_speed = field(w, "BIG", 3, 0.52, C_LINE)
+	ui.f_alt = field(w, "BIG", 4, 0.52, C_LINE)
+	ui.noagl = new_static(w, TEX, 0, 0, 10, 10)
+	ui.f_vs = field(w, "SMALL", 5, 0.62, C_LINE)
+	ui.f_bank = field(w, "BIG", 4, 0.5, C_LINE)
+	ui.f_pitch = field(w, "BIG", 4, 0.5, C_LINE)
+	ui.f_rounds = field(w, "BIG", 4, 0.5, C_LINE)
+	ui.f_rockets = field(w, "BIG", 3, 0.5, C_LINE)
+	ui.rounds_fill = new_static(w, "portal_mod\\pm_white", 381, 931, 198, 12, C_LINE)
+	ui.rockets_fill = new_static(w, "portal_mod\\pm_white", 381, 977, 198, 12, C_LINE)
+	ui.hull_fill = new_static(w, "portal_mod\\pm_white", 1384, 962, 254, 26, C_LINE)
+	ui.f_hull = field(w, "BIG", 4, 0.56, C_LINE)
+	ui.coll_fill = new_static(w, "portal_mod\\pm_white", 801, 991, 318, 12, C_LINE)
+	ui.f_coll = field(w, "SMALL", 4, 0.62, C_LINE)
+	ui.mode = new_static(w, TEX, 0, 0, 10, 10)
+	ui.view = new_static(w, TEX, 0, 0, 10, 10)
+	ui.hover = new_static(w, TEX, 0, 0, 10, 10)
+	ui.warn = new_static(w, TEX, 0, 0, 10, 10)
+	ui.f_rearm = field(w, "SMALL", 3, 0.7, C_AMBER)
+	ui.hint = new_static(w, "portal_mod\\pm_heli_hints", 60, 1030, 1800, 48, C_DIM)
+	ui.hint:Show(false)
+	get_hud():AddDialogToRender(w)
+end
+
+function is_open()
+	return ui ~= nil
+end
+
+function close()
+	if not ui then
+		return
+	end
+	pcall(function() get_hud():RemoveDialogToRender(ui.wnd) end)
+	ui = nil
+end
+
+-- ------------------------------------------------------------------------------------------------------ the world
+-- a world direction w on the screen (design pixels), or nil behind the camera / out of the view box
+local function project(w, cam, free)
+	local z = w:dotproduct(cam.d)
+	if z < 0.1 then
+		return nil
+	end
+	local x = 960 + w:dotproduct(cam.r) / z * cam.k
+	local y = 540 - w:dotproduct(cam.n) / z * cam.k
+	if not free and (x < VIEW.x0 or x > VIEW.x1 or y < VIEW.y0 or y > VIEW.y1) then
+		return nil
+	end
+	return x, y
+end
+
+local function sky_dir(h, h_r, el, az)
+	local ce = math.cos(el)
+	local ca, sa = math.cos(az), math.sin(az)
+	return vector():set(h.x * ca * ce + h_r.x * sa * ce, math.sin(el), h.z * ca * ce + h_r.z * sa * ce)
+end
+
+local LADDER = { 10, -10, 20, -20, 30, -30, 60, -60 }
+
+local function horizon(cam)
+	local d, n = cam.d, cam.n
+	local h = vector():set(d.x, 0, d.z)
+	if h:magnitude() < 0.25 then
+		h = vector():set(n.x, 0, n.z):mul(d.y < 0 and 1 or -1)
+	end
+	if h:magnitude() < 1e-3 then
+		h = vector():set(0, 0, 1)
+	end
+	h:normalize()
+	local h_r = vector():set(h.z, 0, -h.x)
+	local i = 0
+	for az = -50, 50, 2.5 do
+		if math.abs(az) > 3 then
+			i = i + 1
+			local s = ui.hdots[i]
+			if s then
+				local x, y = project(sky_dir(h, h_r, 0, math.rad(az)), cam)
+				if x then
+					place(s, x - 20, y - 20, 40, 40)
+					s:Show(true)
+				else
+					s:Show(false)
+				end
+			end
+		end
+	end
+	for k = i + 1, #ui.hdots do
+		ui.hdots[k]:Show(false)
+	end
+	local j = 0
+	for li, el in ipairs(LADDER) do
+		local step = el > 0 and 1.25 or 2.5 -- below the horizon dashed
+		for side = -1, 1, 2 do
+			for az = 3, 8, step do
+				j = j + 1
+				local s = ui.ldots[j]
+				if s then
+					local x, y = project(sky_dir(h, h_r, math.rad(el), math.rad(side * az)), cam)
+					if x and not (math.abs(x - 960) < 70 and math.abs(y - 540) < 26) then
+						place(s, x - 16, y - 16, 32, 32)
+						s:Show(true)
+					else
+						s:Show(false)
+					end
+				end
+			end
+		end
+		local x, y = project(sky_dir(h, h_r, math.rad(el), math.rad(9.5)), cam)
+		local x8 = project(sky_dir(h, h_r, math.rad(el), math.rad(8)), cam)
+		if x then
+			if x8 and x < x8 then
+				put(ui.llabels[li], tostring(el), x - 4, y - 12, "r")
+			else
+				put(ui.llabels[li], tostring(el), x + 4, y - 12, "l")
+			end
+		else
+			hide_field(ui.llabels[li])
+		end
+	end
+	for k = j + 1, #ui.ldots do
+		ui.ldots[k]:Show(false)
+	end
+end
+
+-- a marker at a world direction (or hidden off the view)
+local function marker(s, w, cam, size)
+	local x, y = nil, nil
+	if w then
+		x, y = project(w, cam, true)
+	end
+	if x and x > 60 and x < 1860 and y > 60 and y < 1020 then
+		place(s, x - size / 2, y - size / 2, size, size)
+		s:Show(true)
+	else
+		s:Show(false)
+	end
+end
+
+-- --------------------------------------------------------------------------------------------------------- update
+local function tape(t, y0)
+	t[1]:SetOriginalRect(0, y0, 100, TAPE_CUT[1] - 400)
+	t[2]:SetOriginalRect(0, y0 + TAPE_CUT[2] - 400, 100, 760 - TAPE_CUT[2])
+end
+
+local function level_color(v, lo, hi)
+	return v < lo and C_RED or (v < hi and C_AMBER or C_LINE)
+end
+
+function update(d, now)
+	if not ui then
+		return
+	end
+	local blink = math.floor(now / 400) % 2 == 0
+
+	-- heading: the tape shows 80 degrees around it, 6 px a degree, from -60
+	local hd = d.heading % 360
+	ui.compass:SetOriginalRect((hd - 40 + 60) * 6, 0, 480, 58)
+	put(ui.f_head, string.format("%03d", math.floor(hd + 0.5) % 360), 960, 113, "c")
+	-- speed (km/h) and height over the ground (m): the value at the pointer (the tapes' middle, y 580)
+	local S, H = A.SPEED, A.ALT
+	local sp = math.max(S.lo, math.min(S.hi, d.speed))
+	tape(ui.speed, (S.hi - sp) * S.ppu + 100 - 180)
+	put(ui.f_speed, tostring(math.floor(d.speed + 0.5)), 336, 558, "r")
+	if d.agl < 399 then
+		local al = math.max(H.lo, math.min(H.hi, d.agl))
+		tape(ui.alt, (H.hi - al) * H.ppu + 100 - 180)
+		put(ui.f_alt, d.agl < 100 and string.format("%.1f", math.max(0, d.agl)) or tostring(math.floor(d.agl + 0.5)), 1585, 558, "l",
+			d.warn == "pullup" and C_RED or C_LINE)
+		ui.noagl:Show(false)
+		ui.alt[1]:Show(true)
+		ui.alt[2]:Show(true)
+	else
+		hide_field(ui.f_alt)
+		put_word(ui.noagl, "noagl", 1585, 556, 0.9, "l")
+		ui.alt[1]:Show(false)
+		ui.alt[2]:Show(false)
+	end
+	put(ui.f_vs, string.format("%+.1f", d.vs), 1620, 846, "c", d.vs < -8 and C_AMBER or C_LINE)
+
+	-- the attitude
+	put(ui.f_bank, string.format("%+d", math.floor(d.bank + 0.5)), 1806, 74, "r", math.abs(d.bank) > 50 and C_AMBER or C_LINE)
+	put(ui.f_pitch, string.format("%+d", math.floor(d.pitch + 0.5)), 1806, 126, "r")
+
+	-- the weapons
+	local rf, kf = math.max(0, d.rounds) / d.rounds_full, math.max(0, d.rockets) / d.rockets_full
+	put(ui.f_rounds, tostring(math.max(0, d.rounds)), 360, 922, "r", d.rounds == 0 and C_RED or (rf < 0.2 and C_AMBER or C_LINE))
+	put(ui.f_rockets, tostring(math.max(0, d.rockets)), 360, 968, "r", d.rockets == 0 and C_RED or (kf < 0.2 and C_AMBER or C_LINE))
+	ui.rounds_fill:SetWndSize(198 * math.min(1, rf) * SX, 12 * SY)
+	ui.rockets_fill:SetWndSize(198 * math.min(1, kf) * SX, 12 * SY)
+	ui.rounds_fill:SetColor(level_color(rf * 100, 1, 20))
+	ui.rockets_fill:SetColor(level_color(kf * 100, 1, 20))
+
+	-- the hull
+	local hc = level_color(d.hull * 100, 30, 60)
+	ui.hull_fill:SetWndSize(math.max(0, 254 * d.hull) * SX, 26 * SY)
+	ui.hull_fill:SetColor(d.hull < 0.3 and not blink and GetARGB(120, 255, 82, 64) or hc)
+	put(ui.f_hull, string.format("%d%%", math.floor(d.hull * 100 + 0.5)), 1830, 950, "r", d.hull < 0.3 and C_RED or C_LINE)
+
+	-- the collective (the realistic flight; the simple one has none)
+	if d.mode == "real" then
+		ui.coll_fill:SetWndSize(math.max(0, 318 * d.coll) * SX, 12 * SY)
+		ui.coll_fill:SetColor(d.coll > 0.95 and C_AMBER or C_LINE)
+		ui.coll_fill:Show(true)
+		put(ui.f_coll, string.format("%d%%", math.floor(d.coll * 100 + 0.5)), 1132, 978, "l")
+	else
+		ui.coll_fill:Show(false)
+		hide_field(ui.f_coll)
+	end
+
+	-- top left: the mode, the view, hover hold
+	put_word(ui.mode, d.mode, 90, 128, 0.86, "l")
+	put_word(ui.view, d.view == 1 and "cockpit" or "behind", 90, 172, 0.62, "l", C_DIM)
+	if d.hover then
+		put_word(ui.hover, "hover", 90, 210, 0.7, "l", C_AMBER)
+	elseif d.on_ground then
+		put_word(ui.hover, "ground", 90, 210, 0.7, "l", C_DIM)
+	else
+		ui.hover:Show(false)
+	end
+
+	-- a warning in the middle, low; the rearming's seconds after it
+	if d.warn then
+		local red = d.warn_red
+		put_word(ui.warn, d.warn, 960, 900, 1.0, "c", red and (blink and C_RED or GetARGB(255, 120, 30, 25)) or (blink and C_AMBER or GetARGB(200, 140, 100, 30)))
+	else
+		ui.warn:Show(false)
+	end
+	if d.warn == "rearm" and d.rearm_left then
+		put(ui.f_rearm, tostring(math.ceil(d.rearm_left)), 960, 950, "c")
+	else
+		hide_field(ui.f_rearm)
+	end
+
+	-- the key hints for a while after getting in and after a mode switch
+	if d.hint then
+		local r = A.HINT[d.hint]
+		if r then
+			ui.hint:SetOriginalRect(r[1], r[2], r[3], r[4])
+			place(ui.hint, 960 - r[3] / 2, 1030, r[3], r[4])
+			ui.hint:Show(true)
+		end
+	else
+		ui.hint:Show(false)
+	end
+
+	-- the world: the horizon and the ladder, the waterline (the nose), the flight path marker, the pipper
+	horizon(d.cam)
+	marker(ui.waterline, d.nose, d.cam, 128)
+	marker(ui.fpm, d.speed > 15 and d.vel or nil, d.cam, 100)
+	marker(ui.pipper, d.aim_dir, d.cam, 128)
+	ui.pipper:SetColor(d.rounds == 0 and d.rockets == 0 and C_DIM or C_LINE)
+end

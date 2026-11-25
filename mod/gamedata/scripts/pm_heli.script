@@ -1,0 +1,713 @@
+-- The Mi-24 for the player (engine E44: a helicopter is a holder - F at its hull gets in; E47; E50: the realistic flight
+-- by default (V: E44's simple one), crashes, ammunition, parked / falling with nobody at the controls, no saving and no
+-- level change at the controls, the use tip "Сесть в вертолёт").
+-- User, 2026-11-24 (the helicopter, round 2, «Да, весь список»):
+--   - a radio in the backpack (pm_heli_radio, handed out once per game): used, it calls a Mi-24 - a new one appears
+--     out of sight and the AI lands it on a free pad near the player; the one called before comes back while it is
+--     whole; the radio goes back into the backpack;
+--   - the pilot's display (pm_heli_hud, drawn in After Effects by tools/heli_hud.py) on the helicopter's real data; the
+--     game's own HUD hidden meanwhile (engine E49's level.drone_fpv_hud);
+--   - a helicopter the player takes leaves its logic (no scheme moves it, its own guns off) and is mortal;
+--   - the ammunition is kept per helicopter (the actor's pstor), rearmed after rearm_time s on the ground with the
+--     collective down (or nobody in it);
+--   - the hull: on fire under 30 %, destroyed at 0 (a helicopter spawned without [logic] has no script binder: nothing
+--     else would kill it);
+--   - a helicopter left on the ground stays parked across saves and level visits (the engine keeps no pilot state).
+-- Config: config\portal_mod\pm_heli.ltx. Lab scenarios: pm_heli_test (E44's simple flight), pm_heli_real (the realistic
+-- flight, the radio, a crash).
+
+SECTION = "pm_heli_radio"
+local HELI = "helicopter"
+
+local st = nil
+local cfgc = {}
+
+local function trace(fmt, ...)
+	portal_mod.trace("pm_heli: " .. string.format(fmt, ...))
+end
+
+local function cfg(key, def)
+	if cfgc[key] == nil then
+		local ini = system_ini()
+		cfgc[key] = ini:section_exist(SECTION) and ini:line_exist(SECTION, key) and ini:r_float(SECTION, key) or def
+	end
+	return cfgc[key]
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.1f, %.1f, %.1f)", p.x, p.y, p.z)
+end
+
+local DOWN = v3(0, -1, 0)
+
+local function enabled()
+	return not mod_manager or not mod_manager.enabled or mod_manager.enabled("heli")
+end
+
+-- (get_helicopter on anything else logs a script error: the class first; the game's helicopters are C_HLCP_S =
+-- clsid.script_heli, class_registrator.script - clsid.helicopter is the engine's own class, kept in case)
+local HELI_CLS = {}
+for _, k in ipairs({ "script_heli", "helicopter" }) do
+	local ok, v = pcall(function() return clsid[k] end)
+	if ok and v then
+		HELI_CLS[v] = true
+	end
+end
+
+-- the velocity and the guns' aim point by component (pilot_vel / pilot_aim_at, E50): the vectors pilot_velocity() and
+-- pilot_aim() return read inf in some runs while the engine's own numbers were right
+function vel_of(h)
+	if h.pilot_vel then
+		return v3(h:pilot_vel(0), h:pilot_vel(1), h:pilot_vel(2))
+	end
+	return h:pilot_velocity()
+end
+
+function aim_of(h)
+	if h.pilot_aim_at then
+		return v3(h:pilot_aim_at(0), h:pilot_aim_at(1), h:pilot_aim_at(2))
+	end
+	return h:pilot_aim()
+end
+
+local function heli_of(o)
+	if not o or not HELI_CLS[o:clsid()] then
+		return nil
+	end
+	local ok, h = pcall(function() return o:get_helicopter() end)
+	return ok and h or nil
+end
+
+-- a helicopter's key in the saved tables: the level and its id (ids repeat across levels)
+local function hkey(id)
+	return level.name() .. ":" .. id
+end
+
+local function whole(h)
+	return h and not h.m_dead and h:GetfHealth() > 0.005
+end
+
+local function ground_y(p, up, range)
+	local top = v3(p.x, p.y + up, p.z)
+	local rq = level.ray_query(top, DOWN, range or (up + 300), rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+------------------------------------------------------------------------------------------------------ saved state
+-- pstor strings: "pm_heli_ammo" = "level:id:rounds:rockets;...", "pm_heli_parked" = "level:id;...", "pm_heli_called"
+local function load_state()
+	st.ammo, st.parked = {}, {}
+	local s = xr_logic.pstor_retrieve(db.actor, "pm_heli_ammo", "")
+	for k, r, n in string.gmatch(s, "([^;:]+:%d+):(%-?%d+):(%-?%d+)") do
+		st.ammo[k] = { tonumber(r), tonumber(n) }
+	end
+	s = xr_logic.pstor_retrieve(db.actor, "pm_heli_parked", "")
+	for k in string.gmatch(s, "([^;]+)") do
+		st.parked[k] = true
+	end
+	st.called = xr_logic.pstor_retrieve(db.actor, "pm_heli_called", "")
+end
+
+local function save_state()
+	local t = {}
+	for k, a in pairs(st.ammo) do
+		t[#t + 1] = string.format("%s:%d:%d", k, a[1], a[2])
+	end
+	xr_logic.pstor_store(db.actor, "pm_heli_ammo", table.concat(t, ";"))
+	t = {}
+	for k in pairs(st.parked) do
+		t[#t + 1] = k
+	end
+	xr_logic.pstor_store(db.actor, "pm_heli_parked", table.concat(t, ";"))
+	xr_logic.pstor_store(db.actor, "pm_heli_called", st.called or "")
+end
+
+local function keep_ammo(id, h)
+	local k = hkey(id)
+	local r, n = h:pilot_rounds(), h:pilot_rockets()
+	if r >= 0 and n >= 0 then
+		local a = st.ammo[k]
+		if not a or a[1] ~= r or a[2] ~= n then
+			st.ammo[k] = { r, n }
+			st.dirty = true
+		end
+	end
+end
+
+---------------------------------------------------------------------------------------------------------- the call
+-- a pad near c: every ray straight down from 40 m over a disc (its middle, rings of 16) ends on the ground within tol of
+-- the middle - nothing stands over it or next to it (as in pm_heli_test: a 6 m check put the nose into a house). The
+-- strict pass wants a 15 m disc flat to 0.8 m, the loose one 9 m to 1.5 m. A frame per spot (a coroutine).
+local function ground_both(q, up)
+	local top = v3(q.x, q.y + up, q.z)
+	local rq = level.ray_query(top, DOWN, up + 15, rq_target.rqtBoth, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+local function pad_ground(q, rings, tol)
+	local g = ground_both(q, 40)
+	if not g then
+		return nil
+	end
+	for _, rr in ipairs(rings) do
+		for j = 0, 15 do
+			local b = j * math.pi / 8
+			local gj = ground_both(v3(q.x + math.cos(b) * rr, g, q.z + math.sin(b) * rr), 40)
+			if not gj or math.abs(gj - g) > tol then
+				return nil
+			end
+		end
+	end
+	return g
+end
+
+-- what the rays miss: a helicopter's bones have no shapes for rays (the call put one onto the parked rostok_helicopter)
+-- - no helicopter, car or living thing within the pad's disc + 9 m (the Mi-24's half length)
+local CAR_CLS = {}
+for _, k in ipairs({ "car_s", "script_car" }) do
+	local ok, v = pcall(function() return clsid[k] end)
+	if ok and v then
+		CAR_CLS[v] = true
+	end
+end
+
+local function pad_free(q, r, self_id)
+	if not level.iterate_nearest then
+		return true
+	end
+	local busy = nil
+	level.iterate_nearest(q, r, function(o)
+		local id = o:id()
+		if id == self_id or id == db.actor:id() then
+			return false
+		end
+		local cls = o:clsid()
+		if HELI_CLS[cls] or CAR_CLS[cls] or ((IsStalker(o, cls) or IsMonster(o, cls)) and o:alive()) then
+			busy = o
+			return true
+		end
+		return false
+	end)
+	if busy and (st.pad_busy_logged or 0) < 3 then
+		st.pad_busy_logged = (st.pad_busy_logged or 0) + 1
+		trace("pad at %s taken by %s", vs(q), busy:name())
+	end
+	return busy == nil
+end
+
+local function find_pad(c, self_id)
+	local far = cfg("pad_search", 140)
+	for _, pass in ipairs({ { { 4, 8, 12, 15 }, 0.8 }, { { 4, 9 }, 1.5 } }) do
+		for _, r in ipairs({ 16, 22, 30, 40, 50, 65, 80, 100, 120, 140, 170, 200 }) do
+			if r > far then
+				break
+			end
+			local n = r < 50 and 16 or 32
+			for k = 0, n - 1 do
+				local ang = k * 2 * math.pi / n
+				local q = v3(c.x + math.cos(ang) * r, c.y, c.z + math.sin(ang) * r)
+				local g = pad_ground(q, pass[1], pass[2])
+				if g and pad_free(v3(q.x, g, q.z), pass[1][#pass[1]] + 9, self_id) then
+					q.y = g
+					return q, r
+				end
+				coroutine.yield()
+			end
+		end
+	end
+end
+
+-- a new Mi-24 out of sight: call_distance away (in the view's direction first, then round), call_height over the
+-- ground there; kept online whatever the distance (the ALife would take it offline past ~150 m)
+local function spawn_heli()
+	local a = db.actor
+	local ap = a:position()
+	local dist, up = cfg("call_distance", 120), cfg("call_height", 60)
+	local cd = device().cam_dir
+	local h0 = math.atan2(cd.x, cd.z)
+	local from = v3(ap.x, ap.y + 40, ap.z)
+	local best = nil
+	for _, dz in ipairs({ 0, 45, -45, 90, -90, 135, -135, 180 }) do
+		local ang = h0 + math.rad(dz)
+		local q = v3(ap.x + math.sin(ang) * dist, ap.y, ap.z + math.cos(ang) * dist)
+		local g = ground_y(q, 250, 600)
+		if g then
+			local p = v3(q.x, math.max(g, ap.y) + up, q.z)
+			local d = vector():sub(p, from)
+			local len = d:magnitude()
+			d:normalize()
+			if not level.ray_query(from, d, len, rq_target.rqtStatic, a).result then
+				best = p
+				break
+			end
+			best = best or p
+		end
+	end
+	if not best then
+		return nil
+	end
+	local se = alife():create(HELI, best, a:level_vertex_id(), a:game_vertex_id())
+	if not se then
+		return nil
+	end
+	pcall(function() alife():set_switch_offline(se.id, false) end)
+	pcall(function() alife():set_switch_online(se.id, true) end)
+	trace("spawned %s %d at %s", HELI, se.id, vs(best))
+	return se.id
+end
+
+local function give_radio()
+	portal_mod.give(SECTION)
+end
+
+local function radio_used()
+	local a = db.actor
+	give_radio()
+	if a:get_holder() then
+		portal_mod.news("Рация: вы уже за штурвалом.")
+		return
+	end
+	if st.call then
+		portal_mod.news("Рация: Ми-24 уже в пути.")
+		return
+	end
+	-- the one called before, while it is whole and nobody flies it
+	local id = nil
+	local k, cid = string.match(st.called or "", "^(.+):(%d+)$")
+	if k == level.name() then
+		local o = level.object_by_id(tonumber(cid))
+		local h = heli_of(o)
+		if whole(h) and not h:piloted() then
+			id = o:id()
+			if h:pilot_parked() then
+				h:set_pilot_parked(false)
+			end
+			st.parked[hkey(id)] = nil
+			st.dirty = true
+		end
+	end
+	if not id then
+		id = spawn_heli()
+		if not id then
+			portal_mod.news("Рация: тишина - вертолёту здесь не пролететь.")
+			trace("no spawn point")
+			return
+		end
+		st.called = hkey(id)
+		st.dirty = true
+	end
+	st.call = { id = id, phase = "online", t = time_global() }
+	portal_mod.news("Рация: «Ми-24 вылетел, ищем площадку рядом с вами».")
+	trace("called %d", id)
+end
+
+local function call_step(now)
+	local c = st.call
+	if not c then
+		return
+	end
+	local o = level.object_by_id(c.id)
+	local h = heli_of(o)
+	if c.phase == "online" then
+		if not h then
+			if now - c.t > 6000 then
+				portal_mod.news("Рация: вертолёт не отвечает.")
+				trace("%d never came online", c.id)
+				st.call = nil
+			end
+			return
+		end
+		h:TurnEngineSound(true)
+		h:ClearEnemy()
+		h.m_use_rocket_on_attack = false
+		h.m_use_mgun_on_attack = false
+		local s = db.storage[c.id]
+		if s then
+			s.active_section = nil
+		end
+		h:SetMaxVelocity(cfg("call_speed", 30))
+		local ap = db.actor:position()
+		h:SetDestPosition(v3(ap.x, math.max(o:position().y, ap.y + 30), ap.z))
+		h:SetSpeedInDestPoint(0)
+		c.co = coroutine.create(find_pad)
+		c.from = vector():set(ap)
+		c.phase = "pad"
+		c.t = now
+		return
+	end
+	if not whole(h) then
+		trace("the called one %d is lost", c.id)
+		st.call = nil
+		return
+	end
+	if c.phase == "pad" then
+		local ok, pad, r = coroutine.resume(c.co, c.from, c.id)
+		if not ok then
+			trace("pad search error %s", tostring(pad))
+			st.call = nil
+			return
+		end
+		if coroutine.status(c.co) ~= "dead" then
+			return
+		end
+		if not pad then
+			portal_mod.news("Рация: «Сесть негде - выйдите на открытое место». Вертолёт висит над вами.")
+			trace("no pad near %s", vs(c.from))
+			st.call = nil
+			return
+		end
+		c.dest = v3(pad.x, pad.y + h:pilot_gear() + 0.03, pad.z)
+		-- the AI's movement calls a point reached within on_point_range_dist (10 m) once its next step along the heading
+		-- would take it farther - straight down that is at once (it hung 7.9 m over the pad): a short range meanwhile
+		c.range0 = c.range0 or h:GetOnPointRangeDist()
+		h:SetOnPointRangeDist(2)
+		h:SetMaxVelocity(cfg("call_speed", 30))
+		h:SetDestPosition(v3(c.dest.x, c.dest.y + 12, c.dest.z))
+		h:SetSpeedInDestPoint(0)
+		c.phase = "approach"
+		c.t = now
+		trace("pad %s, %d m from the player", vs(pad), r)
+		return
+	end
+	local d = o:position():distance_to(c.dest)
+	if c.phase == "approach" then
+		if (d < 13 and h:GetCurrVelocity() < 1.5) or now - c.t > 70000 then
+			h:SetMaxVelocity(5)
+			h:SetOnPointRangeDist(0.25)
+			h:SetDestPosition(c.dest)
+			c.phase = "land"
+			c.t = now
+		end
+		return
+	end
+	if c.phase == "land" then
+		if d < 0.3 or (now - c.t > 30000 and d < 3) then
+			h:SetOnPointRangeDist(c.range0 or 10)
+			h:set_pilot_parked(true)
+			st.parked[hkey(c.id)] = true
+			st.dirty = true
+			local far = o:position():distance_to(db.actor:position())
+			portal_mod.news(string.format("Ми-24 сел в %d м от вас. F у кабины - сесть.", math.floor(far + 0.5)))
+			trace("%d landed at %s, %.0f m from the player", c.id, vs(o:position()), far)
+			st.call = nil
+		elseif now - c.t > 30000 then
+			h:SetOnPointRangeDist(c.range0 or 10)
+			trace("%d did not get down (%.1f m off)", c.id, d)
+			st.call = nil
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------- at the controls
+local function rearm(key, h, cond, now)
+	local R, K = cfg("rounds", 1470), cfg("rockets", 128)
+	-- (-1: never flown - loaded full when first flown)
+	if h:pilot_rounds() < 0 or (h:pilot_rounds() >= R and h:pilot_rockets() >= K) then
+		st.rearm[key] = nil
+		return nil
+	end
+	if not cond then
+		st.rearm[key] = nil
+		return nil
+	end
+	st.rearm[key] = st.rearm[key] or now
+	local left = cfg("rearm_time", 30) - (now - st.rearm[key]) / 1000
+	if left > 0 then
+		return left
+	end
+	h:set_pilot_ammo(R, K)
+	st.rearm[key] = nil
+	st.ammo[key] = { R, K }
+	st.dirty = true
+	trace("%s rearmed: %d rounds, %d rockets", key, R, K)
+	return 0
+end
+
+-- the hull: on fire under 30 %, destroyed at 0
+local function hull_check(h)
+	if h.m_dead then
+		return
+	end
+	local hull = h:pilot_hull()
+	if hull < 0.3 and not h.m_flame_started then
+		h:StartFlame()
+		trace("on fire, hull %.2f", hull)
+	end
+	if hull <= 0.005 then
+		trace("destroyed, hull %.3f", hull)
+		h:Die()
+	end
+end
+
+local function on_attach(o)
+	local h = o:get_helicopter()
+	local id = o:id()
+	st.flown = id
+	local s = db.storage[id]
+	if s then
+		s.active_section = nil -- out of its logic: no scheme moves it while it stands or flies
+		s.invulnerable = false
+		s.immortal = false
+	end
+	h:ClearEnemy()
+	h.m_use_rocket_on_attack = false
+	h.m_use_mgun_on_attack = false
+	local key = hkey(id)
+	local am = st.ammo[key]
+	if am then
+		h:set_pilot_ammo(am[1], am[2])
+	else
+		h:set_pilot_ammo(cfg("rounds", 1470), cfg("rockets", 128))
+		st.ammo[key] = { cfg("rounds", 1470), cfg("rockets", 128) }
+	end
+	if st.parked[key] then
+		st.parked[key] = nil
+	end
+	st.dirty = true
+	if st.call and st.call.id == id then
+		st.call = nil
+	end
+	st.mode = h:pilot_mode()
+	st.hint_until = time_global() + 15000
+	st.attached_t = time_global()
+	if pm_heli_hud.available() then -- (without the AE art the game's own HUD stays)
+		if level.drone_fpv_hud then
+			level.drone_fpv_hud(true)
+		end
+		pm_heli_hud.open()
+	end
+	if not st.told then
+		st.told = true
+		portal_mod.news("Ми-24: мышь - ручка циклического шага, A/D - педали, пробел / Ctrl - общий шаг, R - зависание, V - простой режим, F1 - вид, ЛКМ / ПКМ - пулемёт / ракеты, F - выйти.")
+	end
+	trace("in %s %d: %d rounds, %d rockets, hull %.2f, mode %d", o:name(), id, h:pilot_rounds(), h:pilot_rockets(),
+		h:pilot_hull(), h:pilot_mode())
+end
+
+local function on_detach(id)
+	pm_heli_hud.close()
+	if level.drone_fpv_hud then
+		level.drone_fpv_hud(false)
+	end
+	local o = level.object_by_id(id)
+	local h = heli_of(o)
+	if h then
+		keep_ammo(id, h)
+		if h:pilot_parked() then
+			st.parked[hkey(id)] = true
+		end
+		trace("out of %d: %s, %d rounds, %d rockets, hull %.2f", id, h:pilot_parked() and "parked" or (h.m_dead and "destroyed" or "in the air, nobody at the controls"),
+			h:pilot_rounds(), h:pilot_rockets(), h:pilot_hull())
+	end
+	st.flown = nil
+	st.dirty = true
+end
+
+local function hud_data(o, h, now)
+	local v = vel_of(h)
+	local H = h:pilot_heading()
+	local pitch, bank = h:pilot_pitch(), h:pilot_bank()
+	local p = math.rad(pitch)
+	local f = v3(-math.sin(H), 0, math.cos(H))
+	local nose = v3(f.x * math.cos(p), math.sin(p), f.z * math.cos(p))
+	local cp = device().cam_pos
+	local cd, cn = device().cam_dir, device().cam_top
+	local cam = { d = cd, n = cn, r = vector():crossproduct(cn, cd), k = 540 / math.tan(math.rad(device().fov) / 2) }
+	local aim = aim_of(h)
+	local agl = h:pilot_agl()
+	local ground = h:pilot_on_ground()
+	local key = hkey(o:id())
+	local mode = h:pilot_mode()
+	local rearm_left = rearm(key, h, ground and v:magnitude() < 0.5 and (mode == 0 or h:pilot_collective() < 0.15), now)
+	if rearm_left == 0 then
+		st.rearmed_until = now + 3000
+		rearm_left = nil
+	end
+	local warn, red = nil, false
+	if h.m_dead then
+		warn, red = "dead", true
+	elseif h.m_flame_started then
+		warn, red = "fire", true
+	elseif h:pilot_crash_age() < 2500 then
+		warn, red = "impact", true
+	elseif not ground and v.y < -3 and agl < 399 and agl / -v.y < 4 then
+		warn, red = "pullup", true
+	elseif math.abs(bank) > 50 then
+		warn = "bank"
+	elseif rearm_left then
+		warn = "rearm"
+	elseif now < (st.rearmed_until or 0) then
+		warn = "rearmed"
+	elseif h:pilot_rounds() == 0 then
+		warn = "gun_empty"
+	elseif h:pilot_rockets() == 0 then
+		warn = "rkt_empty"
+	end
+	if mode ~= st.mode then
+		st.mode = mode
+		st.hint_until = now + 10000
+	end
+	return {
+		mode = mode == 1 and "real" or "simple", hover = h:pilot_assist(), view = h:pilot_view(), on_ground = ground,
+		speed = math.sqrt(v.x * v.x + v.z * v.z) * 3.6, agl = agl, vs = v.y, heading = (-math.deg(H)) % 360,
+		pitch = pitch, bank = bank, coll = h:pilot_collective(),
+		rounds = h:pilot_rounds(), rockets = h:pilot_rockets(), rounds_full = cfg("rounds", 1470), rockets_full = cfg("rockets", 128),
+		hull = h:pilot_hull(), warn = warn, warn_red = red, rearm_left = rearm_left,
+		hint = now < (st.hint_until or 0) and (mode == 1 and "real" or "simple") or nil,
+		cam = cam, nose = nose, vel = v, aim_dir = vector():sub(aim, cp),
+	}
+end
+
+---------------------------------------------------------------------------------------------------- the backpack
+-- the radio left the backpack: used (destroyed) -> the call; dropped -> it lies there
+local function watch_backpack(now)
+	local item = db.actor:object(SECTION)
+	if item then
+		st.item_id = item:id()
+		st.item_gone = nil
+		return
+	end
+	if not st.item_id then
+		return
+	end
+	st.item_gone = st.item_gone or now
+	if now - st.item_gone < 300 then
+		return
+	end
+	local o = level.object_by_id(st.item_id)
+	st.item_id, st.item_gone = nil, nil
+	if not o then
+		trace("the radio used")
+		radio_used()
+	end
+end
+
+local function issue_once()
+	if st.issued_checked or not db.storage[db.actor:id()] then
+		return
+	end
+	st.issued_checked = true
+	if portal_mod.setting("autotest") or not enabled() or xr_logic.pstor_retrieve(db.actor, "pm_heli_radio_issued", false) then
+		return
+	end
+	xr_logic.pstor_store(db.actor, "pm_heli_radio_issued", true)
+	if not db.actor:object(SECTION) then
+		give_radio()
+	end
+	portal_mod.news("Рация вызова Ми-24 в рюкзаке: используйте её - вертолёт прилетит и сядет рядом. F у кабины - сесть.")
+	trace("radio issued")
+end
+
+-------------------------------------------------------------------------------------------------------- the hooks
+function reset()
+	st = nil
+end
+
+function destroy()
+	pm_heli_hud.close()
+	if level.drone_fpv_hud and st and st.flown then
+		level.drone_fpv_hud(false)
+	end
+	st = nil
+end
+
+-- for the lab: the call as the radio makes it
+function call()
+	if st then
+		radio_used()
+	end
+end
+
+function called_id()
+	return st and st.call and st.call.id
+end
+
+function update()
+	local a = db.actor
+	if not a or not db.storage[a:id()] then
+		return
+	end
+	if not st then
+		st = { rearm = {} }
+		load_state()
+	end
+	local now = time_global()
+	issue_once()
+	if enabled() then
+		watch_backpack(now)
+	end
+	call_step(now)
+
+	-- in / out (the engine's attach / detach, read from the actor's holder)
+	local holder = a:get_holder()
+	local hid = holder and heli_of(holder) and holder:id() or nil
+	if hid ~= st.flown then
+		if st.flown then
+			on_detach(st.flown)
+		end
+		if hid then
+			on_attach(holder)
+		end
+	end
+	if st.flown then
+		local o = level.object_by_id(st.flown)
+		local h = heli_of(o)
+		if h then
+			hull_check(h)
+			if pm_heli_hud.is_open() then
+				if level.drone_fpv_hud then
+					level.drone_fpv_hud(true) -- (one global flag: pm_drone turns it off on its own events - set each frame)
+				end
+				pm_heli_hud.update(hud_data(o, h, now), now)
+			end
+			if now >= (st.keep_t or 0) then
+				st.keep_t = now + 2000
+				keep_ammo(st.flown, h)
+			end
+		end
+	end
+
+	-- each second: the parked ones held parked (after a load or coming back online the engine has forgotten it) and
+	-- rearmed in time; the hull of the called one
+	if now >= (st.scan_t or 0) then
+		st.scan_t = now + 1000
+		local lv = level.name()
+		for k in pairs(st.parked) do
+			local l, id = string.match(k, "^(.+):(%d+)$")
+			if l == lv then
+				local o = level.object_by_id(tonumber(id))
+				local h = heli_of(o)
+				if h then
+					if h.m_dead then
+						st.parked[k] = nil
+						st.dirty = true
+					elseif not h:piloted() then
+						if not h:pilot_parked() then
+							h:set_pilot_parked(true)
+							trace("%s parked again", k)
+						end
+						rearm(k, h, true, now)
+					end
+				elseif not alife():object(tonumber(id)) then
+					st.parked[k] = nil
+					st.dirty = true
+				end
+			end
+		end
+		local k, cid = string.match(st.called or "", "^(.+):(%d+)$")
+		if k == lv then
+			local h = heli_of(level.object_by_id(tonumber(cid)))
+			if h then
+				hull_check(h)
+			end
+		end
+		if st.dirty then
+			st.dirty = false
+			save_state()
+		end
+	end
+end
