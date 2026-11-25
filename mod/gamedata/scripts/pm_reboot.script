@@ -1,0 +1,1189 @@
+-- portal-mod E74: a reboot instead of the player's death - the script's side. The engine (xrGame/portal_mod_reboot.cpp,
+-- tools/engine_patches/patch_e74.py) keeps the reboot's state and timeline, the camera (the fall onto his side, lying,
+-- getting up like a machine) and the picture (red flash, black, the red machine vision); this file adds:
+--   - the boot sequence on the HUD: the lines are drawn once by tools/reboot_hud.py into textures\portal_mod\
+--     pm_reboot_text (Consolas Bold, pale with a red glow, Russian like the series' plates) with their places in
+--     scripts\pm_reboot_atlas.script; here they are typed a character at a time: CRITICAL DAMAGE / POWER FAILURE as he
+--     falls, the BIOS lines in the black, the diagnostics while the vision comes back (the servos, the hydraulics, the
+--     optics calibrating with zoom pulses), the load bar, the reserve of reboots and its countdown, brackets on the men
+--     coming to the body, SYSTEM RESTORED as he stands;
+--   - the sound (tools/reboot_sfx.py, sounds\portal_mod\reboot\): the failure and the fall, relays, the heavy power-up
+--     hum, the servos, the optics, the rise, back online;
+--   - the enemies that come to the body: the killer first, then the nearest hostile stalkers within loot_radius - the
+--     first walks up to the body and kneels to search it (SoC's own kneeling animation, dinamit_1, the dynamite
+--     planting), taking a small thing from the player's pack; the second stands over it; the machine gets up only
+--     once the first has knelt a while (level.pm_reboot_extend, up to total_max); they are let go as he stands;
+--   - the reboot through a save: the charges and a reboot under way are kept in the actor's pstor and given back to
+--     the engine after a load (level.pm_reboot_restore).
+-- Config: config\portal_mod\pm_reboot.ltx. My Mods: "reboot" (the engine reads it; mod_manager.push_engine too).
+-- Bot API: pm_reboot.state(), active(), charges(), trigger(killer, force), set_charges(n, recharge_left) - README.
+
+local function trace(fmt, ...)
+	portal_mod.trace("[reboot] " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local BAD_LV = 4294967295
+local SX, SY = 1024 / 1920, 768 / 1080 -- design px (1920 x 1080) to HUD units
+local M_CYR = "\204" -- the cp1251 capital EM (metres) in the atlas's glyph set
+
+------------------------------------------------------------------------------------------------------------ config
+local CFG = nil
+local function cfg(key, def)
+	if not CFG then
+		CFG = {}
+		local ok, ini = pcall(ini_file, "portal_mod\\pm_reboot.ltx")
+		if ok and ini and ini:section_exist("pm_reboot") then
+			local n = ini:line_count("pm_reboot")
+			for i = 0, n - 1 do
+				local _, k, v = ini:r_line("pm_reboot", i, "", "")
+				CFG[k] = tonumber(v) or v
+			end
+		end
+	end
+	local v = CFG[key]
+	if v == nil then
+		return def
+	end
+	return v
+end
+
+------------------------------------------------------------------------------------------------------------ state
+local R = nil -- the reboot under way (or just over: its last lines)
+local restored = false -- the save's record given back to the engine for this actor
+local persist_t = 0
+local SND_OK = nil
+
+local function atlas()
+	local ok, a = pcall(function()
+		return pm_reboot_atlas.LINES and pm_reboot_atlas or nil
+	end)
+	return ok and a or nil
+end
+
+local function info()
+	local I = {}
+	if not level.pm_reboot_info then
+		return I
+	end
+	for k, v in string.gmatch(level.pm_reboot_info(), "([%w_]+)=([%-%d%.]+)") do
+		I[k] = tonumber(v)
+	end
+	return I
+end
+
+------------------------------------------------------------------------------------------------------------ sound
+local function snd_ok()
+	if SND_OK == nil then
+		SND_OK = getFS():exist("$game_sounds$", "portal_mod\\reboot\\pm_reboot_fail.ogg") ~= nil
+		if not SND_OK then
+			trace("no sounds\\portal_mod\\reboot (run tools/reboot_sfx.py): silent")
+		end
+	end
+	return SND_OK
+end
+
+local function snd(name, vol)
+	if not snd_ok() or not db.actor then
+		return
+	end
+	local ok, err = pcall(function()
+		local s = sound_object("portal_mod\\reboot\\" .. name)
+		s:play(db.actor, 0, sound_object.s2d)
+		s.volume = (vol or 1) * cfg("volume", 1)
+		if R then
+			R.snds[#R.snds + 1] = s
+		end
+	end)
+	if not ok then
+		trace("sound %s: %s", name, tostring(err))
+	end
+end
+
+local function stop_sounds()
+	if R and R.snds then
+		for _, s in ipairs(R.snds) do
+			pcall(function()
+				if s:playing() then
+					s:stop()
+				end
+			end)
+		end
+		R.snds = {}
+	end
+end
+
+------------------------------------------------------------------------------------------------------------ HUD
+-- every static: the atlas's texture, stretched; placed in design px
+local function new_static(w, tex)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(0, 0, 1, 1)
+	s:InitTexture(tex)
+	s:SetStretchTexture(true)
+	w:AttachChild(s)
+	s:Show(false)
+	return s
+end
+
+local function put(s, x, y, w, h, u, v, uw, vh)
+	s:SetOriginalRect(u, v, uw, vh)
+	s:SetWndPos(x * SX, y * SY)
+	s:SetWndSize(w * SX, h * SY)
+end
+
+local function alpha_of(s, o, a, r, g, b)
+	local k = math.floor(255 * math.max(0, math.min(1, a)) + 0.5)
+	local key = k * 16777216 + (r or 255) * 65536 + (g or 255) * 256 + (b or 255)
+	if o.col ~= key then
+		o.col = key
+		s:SetColor(GetARGB(k, r or 255, g or 255, b or 255))
+	end
+end
+
+local function vis(o, on)
+	if o.on ~= on then
+		o.on = on
+		o.s:Show(on)
+	end
+end
+
+-- a line of the atlas whose text starts at (x, y) design px; the image has its glow pad round it
+local function new_line(H, key, x, y)
+	local L = H.A.LINES[key]
+	if not L then
+		return nil
+	end
+	local o = { s = new_static(H.w, H.A.TEX), L = L, x = x - H.A.PAD, y = y - H.A.PAD, tx = x, ty = y, n = -1 }
+	H.lines[key] = o
+	return o
+end
+
+-- the first n characters of it (n >= its length: all), alpha 0..1, tint
+local function line_show(H, o, n, a, r, g, b)
+	if not o then
+		return
+	end
+	if n <= 0 or a <= 0.01 then
+		vis(o, false)
+		return
+	end
+	local L = o.L
+	n = math.min(math.floor(n), L[6])
+	if n ~= o.n then
+		o.n = n
+		local wpx = n >= L[6] and L[3] or math.floor(H.A.PAD + n * L[5] + 0.5)
+		put(o.s, o.x, o.y, wpx, L[4], L[1], L[2], wpx, L[4])
+	end
+	alpha_of(o.s, o, a, r, g, b)
+	vis(o, true)
+end
+
+-- a plain rectangle (the atlas's white block)
+local function new_rect(H)
+	local o = { s = new_static(H.w, H.A.TEX) }
+	return o
+end
+
+local function rect_show(H, o, x, y, w, h, a, r, g, b)
+	if a <= 0.01 or w <= 0 or h <= 0 then
+		vis(o, false)
+		return
+	end
+	local key = string.format("%.1f %.1f %.1f %.1f", x, y, w, h)
+	if o.key ~= key then
+		o.key = key
+		local W = H.A.WHITE
+		put(o.s, x, y, w, h, W[1], W[2], W[3], W[4])
+	end
+	alpha_of(o.s, o, a, r, g, b)
+	vis(o, true)
+end
+
+-- a row of glyphs (digits and a few signs) whose text starts at (x, y)
+local function new_readout(H, size, n)
+	local r = { size = size, items = {} }
+	for i = 1, n do
+		r.items[i] = { s = new_static(H.w, H.A.TEX) }
+	end
+	return r
+end
+
+local function readout_show(H, r, text, x, y, a, rr, gg, bb)
+	local G = H.A.GLYPHS[r.size]
+	for i, o in ipairs(r.items) do
+		local ch = i <= #text and string.sub(text, i, i) or nil
+		local gi = ch and ch ~= " " and string.find(H.A.GLYPH_SET, ch, 1, true) or nil
+		if gi and a > 0.01 then
+			local g = G[gi]
+			local key = gi * 100000 + math.floor(x) * 10 + i
+			if o.key ~= key or o.ky ~= y then
+				o.key, o.ky = key, y
+				put(o.s, x - H.A.PAD + (i - 1) * g[5], y - H.A.PAD, g[3], g[4], g[1], g[2], g[3], g[4])
+			end
+			alpha_of(o.s, o, a, rr, gg, bb)
+			vis(o, true)
+		else
+			vis(o, false)
+		end
+	end
+end
+
+local function hide_all(H)
+	for _, o in pairs(H.lines) do
+		vis(o, false)
+	end
+	for _, o in ipairs(H.rects) do
+		vis(o, false)
+	end
+	for _, r in ipairs(H.readouts) do
+		for _, o in ipairs(r.items) do
+			vis(o, false)
+		end
+	end
+end
+
+-- layout (design px: where each line's text starts)
+local X0 = 120
+local DIAG = { -- key, s after the vision, its verdict, s after its line, what happens with the verdict
+	{ "d1", 0.50, "d1s", 0.40 },
+	{ "d2", 1.05, "d2s", 0.35 },
+	{ "d3", 1.60, "d3s", 0.45, fx = { 3, 1.0 }, snd = "pm_reboot_relay_2" },
+	{ "d4", 2.25, "d4s", 0.45, fx = { 1, 1.0 }, snd = "pm_reboot_servo_1" },
+	{ "d5", 2.90, "d5s", 0.45, fx = { 1, 0.5 }, snd = "pm_reboot_servo_3" },
+	{ "d6", 3.50, "d6s", 0.40 },
+	{ "d7", 4.30, "d7s", 0.40 },
+	{ "d8", 4.90, "d8s", 0.45, blink = true },
+}
+local BIOS = { { "bios1", 110 }, { "bios2", 152 }, { "bios3", 182 }, { "bios4", 212 } }
+
+local function hud_open()
+	local A = atlas()
+	if not A then
+		trace("no scripts\\pm_reboot_atlas (run tools/reboot_hud.py): no boot text")
+		return nil
+	end
+	local w = CUIWindow()
+	w:Init(0, 0, 1024, 768)
+	local H = { w = w, A = A, lines = {}, rects = {}, readouts = {} }
+	local function centred(key, y)
+		local L = A.LINES[key]
+		return new_line(H, key, 960 - L[5] * L[6] / 2, y)
+	end
+	centred("crit", 440)
+	centred("power", 515)
+	for _, b in ipairs(BIOS) do
+		new_line(H, b[1], X0, b[2])
+	end
+	for i, d in ipairs(DIAG) do
+		local y = 270 + (i - 1) * 30
+		new_line(H, d[1], X0, y)
+		new_line(H, d[3], X0 + 30 * A.ADV.S, y)
+	end
+	new_line(H, "d6ok", X0 + 30 * A.ADV.S, 270 + 5 * 30)
+	new_line(H, "boot", 660, 878)
+	new_line(H, "res_n", X0, 962)
+	new_line(H, "res_empty", X0, 962)
+	new_line(H, "res_t", X0, 992)
+	centred("restored", 470)
+	centred("resume", 548)
+	new_line(H, "contact", 0, 0)
+	H.contact2 = { s = new_static(w, A.TEX), L = A.LINES.contact, n = -1 }
+	H.lines.contact2 = H.contact2
+	new_line(H, "dist", 0, 0)
+	H.dist2 = { s = new_static(w, A.TEX), L = A.LINES.dist, n = -1 }
+	H.lines.dist2 = H.dist2
+	H.cursor = new_rect(H)
+	H.bar = {}
+	for i = 1, 5 do -- the frame (4) and the fill
+		H.bar[i] = new_rect(H)
+		H.rects[#H.rects + 1] = H.bar[i]
+	end
+	H.corner = {}
+	for i = 1, 8 do
+		H.corner[i] = new_rect(H)
+		H.rects[#H.rects + 1] = H.corner[i]
+	end
+	H.box = {}
+	for c = 1, 2 do
+		H.box[c] = {}
+		for i = 1, 8 do
+			H.box[c][i] = new_rect(H)
+			H.rects[#H.rects + 1] = H.box[c][i]
+		end
+	end
+	H.rects[#H.rects + 1] = H.cursor
+	H.pct = new_readout(H, "S", 4)
+	H.res_num = new_readout(H, "S", 2)
+	H.res_time = new_readout(H, "S", 5)
+	H.dist_num = { new_readout(H, "S", 6), new_readout(H, "S", 6) }
+	H.readouts = { H.pct, H.res_num, H.res_time, H.dist_num[1], H.dist_num[2] }
+	get_hud():AddDialogToRender(w)
+	return H
+end
+
+local function hud_close(H)
+	if H then
+		pcall(function()
+			get_hud():RemoveDialogToRender(H.w)
+		end)
+	end
+end
+
+local function typed(t, t0, cps)
+	return t < t0 and 0 or (t - t0) * cps
+end
+
+local function blink(t, hz)
+	return math.floor(t * hz * 2) % 2 == 0
+end
+
+-- a contact's bracket: the man from his feet to his head, projected
+local function contact(H, c, o, cam, a)
+	local box = H.box[c]
+	local lab = c == 1 and H.lines.contact or H.contact2
+	local dl = c == 1 and H.lines.dist or H.dist2
+	local function hide()
+		for i = 1, 8 do
+			vis(box[i], false)
+		end
+		vis(lab, false)
+		vis(dl, false)
+		readout_show(H, H.dist_num[c], "", 0, 0, 0)
+	end
+	if not o or a <= 0.01 then
+		return hide()
+	end
+	local ok, feet, head = pcall(function()
+		return vector():set(o:position()), vector():set(o:bone_position("bip01_head"))
+	end)
+	if not ok then
+		return hide()
+	end
+	head.y = head.y + 0.18
+	local xs, ys, zmin = {}, {}, 1e9
+	for _, p in ipairs({ feet, head }) do
+		local w = vector():sub(p, cam.p)
+		local z = w:dotproduct(cam.d)
+		if z < 0.4 then
+			return hide()
+		end
+		xs[#xs + 1] = 960 + w:dotproduct(cam.r) / z * cam.k
+		ys[#ys + 1] = 540 - w:dotproduct(cam.n) / z * cam.k
+		zmin = math.min(zmin, z)
+	end
+	local m = 0.32 * cam.k / zmin
+	local x0, x1 = math.min(xs[1], xs[2]) - m, math.max(xs[1], xs[2]) + m
+	local y0, y1 = math.min(ys[1], ys[2]) - m, math.max(ys[1], ys[2]) + m
+	local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+	if cx < 80 or cx > 1840 or cy < 110 or cy > 990 then -- mostly off the frame: a bracket cut by its edge (reboot_05)
+		return hide()
+	end
+	x0, x1 = math.max(x0, 40), math.min(x1, 1880)
+	y0, y1 = math.max(y0, 72), math.min(y1, 1000) -- room for CONTACT over it and the distance under it
+	local L = math.max(12, math.min(x1 - x0, y1 - y0) * 0.22)
+	local T = 3
+	local r, g, b = 255, 236, 228
+	local P = {
+		{ x0, y0, L, T }, { x0, y0, T, L }, { x1 - L, y0, L, T }, { x1 - T, y0, T, L },
+		{ x0, y1 - T, L, T }, { x0, y1 - L, T, L }, { x1 - L, y1 - T, L, T }, { x1 - T, y1 - L, T, L },
+	}
+	for i, q in ipairs(P) do
+		rect_show(H, box[i], q[1], q[2], q[3], q[4], a, r, g, b)
+	end
+	-- "CONTACT" over it, the distance under it
+	lab.x, lab.y = x0 - H.A.PAD, y0 - 30 - H.A.PAD
+	lab.n = -1
+	line_show(H, lab, 99, a)
+	dl.x, dl.y = x0 - H.A.PAD, y1 + 8 - H.A.PAD
+	dl.n = -1
+	line_show(H, dl, 99, a)
+	local d = o:position():distance_to(cam.p)
+	readout_show(H, H.dist_num[c], string.format("%.1f %s", d, M_CYR), x0 + 6 * H.A.ADV.S, y1 + 8, a)
+end
+
+-- the whole HUD at the reboot's time t (and after it: its last lines)
+local function hud_update(I, now)
+	local H = R and R.hud
+	if not H then
+		return
+	end
+	local A = H.A
+	local t = R.t
+	local F, D, V, RISE = R.fall, R.dark, R.vision, R.rise
+	local T = R.total
+	local rise0 = T - RISE
+	local sc = R.scale
+	local after = R.over_at and (now - R.over_at) / 1000 or nil -- s since he stood up
+	local fade_boot = rise0 and 1 - math.max(0, math.min(1, (t - rise0) / 0.6)) or 1
+	if after then
+		fade_boot = 0
+	end
+	local cur = nil -- the line being typed (the cursor follows it)
+	local function track(o, n)
+		if o and n > 0 and n < o.L[6] then
+			cur = { o = o, n = n }
+		end
+	end
+
+	-- the fall: CRITICAL DAMAGE flashing, POWER FAILURE typed; gone with the picture
+	do
+		local a = 0
+		if t < F then
+			a = blink(t, 3.5) and 1 or 0.25
+		elseif t < D then
+			a = (1 - (t - F) / (D - F)) * (math.random() > 0.3 and 1 or 0.2)
+		end
+		line_show(H, H.lines.crit, t >= 0.08 and 99 or 0, a)
+		local n = typed(t, 0.42, 40)
+		line_show(H, H.lines.power, n, t < D and a > 0 and math.max(a, 0.6) or 0)
+		track(H.lines.power, n)
+	end
+
+	-- the black: the BIOS, typed fast, line after line; dimmer once the diagnostics run
+	local tb = D + 0.15
+	local bios_a = (t < V + 3 and 1 or 0.5) * fade_boot
+	for i, b in ipairs(BIOS) do
+		local o = H.lines[b[1]]
+		local n = typed(t, tb, 95)
+		line_show(H, o, n, bios_a)
+		if n >= o.L[6] and not R.fired[b[1]] then
+			R.fired[b[1]] = true
+			snd("pm_reboot_relay_" .. (1 + (i % 3)), 0.8)
+		end
+		track(o, n)
+		tb = tb + o.L[6] / 95 + 0.08
+	end
+
+	-- the vision: the diagnostics and their verdicts
+	for i, d in ipairs(DIAG) do
+		local t0 = V + d[2] * sc
+		local o, s = H.lines[d[1]], H.lines[d[3]]
+		local n = typed(t, t0, 110)
+		line_show(H, o, n, fade_boot)
+		track(o, n)
+		local ts = t0 + (30 / 110) + d[4] * sc
+		if t >= ts then
+			if not R.fired[d[3]] then
+				R.fired[d[3]] = true
+				if d.fx and level.pm_reboot_fx and I.active == 1 then
+					level.pm_reboot_fx(d.fx[1], d.fx[2])
+				end
+				snd(d.snd or ("pm_reboot_relay_" .. (1 + (i % 3))), 0.75)
+			end
+			local a = fade_boot
+			if d.blink and t - ts < 1.2 then
+				a = a * (blink(t, 3) and 1 or 0.15)
+			end
+			local rr, gg, bb = 255, 255, 255
+			if d.blink then
+				rr, gg, bb = 255, 150, 130
+			end
+			if d[1] == "d6" then -- the optics: CALIBRATION, two zoom pulses, then OK
+				local tz1, tz2, tok = ts + 0.25, ts + 0.7, ts + 1.15
+				for k, tz in ipairs({ tz1, tz2 }) do
+					if t >= tz and not R.fired["zoom" .. k] then
+						R.fired["zoom" .. k] = true
+						if level.pm_reboot_fx and I.active == 1 then
+							level.pm_reboot_fx(2, k == 1 and 12 or 8)
+						end
+						snd("pm_reboot_zoom", 0.9)
+					end
+				end
+				line_show(H, s, t < tok and 99 or 0, a * (t < tok and (blink(t, 4) and 1 or 0.45) or 0))
+				line_show(H, H.lines.d6ok, t >= tok and 99 or 0, a)
+			else
+				line_show(H, s, typed(t, ts, 140), a, rr, gg, bb)
+			end
+		else
+			line_show(H, s, 0, 0)
+			if d[1] == "d6" then
+				line_show(H, H.lines.d6ok, 0, 0)
+			end
+		end
+	end
+
+	-- the load bar
+	do
+		local t0 = V + 0.3
+		local a = (t >= t0 and 1 or 0) * fade_boot
+		local o = H.lines.boot
+		local n = typed(t, t0, 60)
+		line_show(H, o, n, a)
+		local p = 0
+		if t >= t0 + 0.2 then
+			p = math.max(0, math.min(1, (t - t0) / math.max(0.5, rise0 - t0)))
+			p = math.floor(p * 14) / 14 -- the load in jumps
+		end
+		R.load = math.max(R.load or 0, p)
+		if t >= rise0 then
+			R.load = 1
+		end
+		local bx, by, bw, bh = 660, 912, 600, 12
+		local fr, fg, fb = 255, 236, 228
+		rect_show(H, H.bar[1], bx, by, bw, 2, a * 0.8, fr, fg, fb)
+		rect_show(H, H.bar[2], bx, by + bh - 2, bw, 2, a * 0.8, fr, fg, fb)
+		rect_show(H, H.bar[3], bx, by, 2, bh, a * 0.8, fr, fg, fb)
+		rect_show(H, H.bar[4], bx + bw - 2, by, 2, bh, a * 0.8, fr, fg, fb)
+		rect_show(H, H.bar[5], bx + 3, by + 3, (bw - 6) * R.load, bh - 6, a, 255, 210, 200)
+		readout_show(H, H.pct, string.format("%d%%", math.floor(R.load * 100 + 0.5)), bx + bw + 14, by - 6, a * (n >= o.L[6] and 1 or 0))
+	end
+
+	-- the reserve: the reboots left, or none and the countdown to the next
+	do
+		local t0 = V + 1.2
+		local a = (t >= t0 and 1 or 0) * fade_boot
+		local ch, rc = I.charges or 0, I.recharge or 0
+		if ch > 0 then
+			local o = H.lines.res_n
+			local n = typed(t, t0, 80)
+			line_show(H, o, n, a)
+			line_show(H, H.lines.res_empty, 0, 0)
+			line_show(H, H.lines.res_t, 0, 0)
+			readout_show(H, H.res_num, tostring(ch), X0 + 21 * A.ADV.S, 962, n >= o.L[6] and a or 0)
+			readout_show(H, H.res_time, "", 0, 0, 0)
+		else
+			line_show(H, H.lines.res_n, 0, 0)
+			readout_show(H, H.res_num, "", 0, 0, 0)
+			local o = H.lines.res_empty
+			local n = typed(t, t0, 80)
+			line_show(H, o, n, a * (blink(t, 1.2) and 1 or 0.55), 255, 150, 130)
+			local o2 = H.lines.res_t
+			local t2 = t0 + o.L[6] / 80 + 0.15
+			local n2 = typed(t, t2, 80)
+			line_show(H, o2, n2, a)
+			local s = math.max(0, math.floor(rc + 0.5))
+			readout_show(H, H.res_time, string.format("%d:%02d", math.floor(s / 60), s % 60), X0 + 24 * A.ADV.S, 992,
+				n2 >= o2.L[6] and a or 0)
+		end
+	end
+
+	-- the screen's corners while the vision is on
+	do
+		local a = 0
+		if t >= V + 0.25 and not after then
+			a = (t < V + 1 and (blink(t, 6) and 1 or 0.2) or 0.85) * (1 - math.max(0, math.min(1, (t - (T - 1.2)) / 1.2)))
+		end
+		local m, L, T3 = 64, 96, 3
+		local C = {
+			{ m, m, L, T3 }, { m, m, T3, L }, { 1920 - m - L, m, L, T3 }, { 1920 - m - T3, m, T3, L },
+			{ m, 1080 - m - T3, L, T3 }, { m, 1080 - m - L, T3, L }, { 1920 - m - L, 1080 - m - T3, L, T3 }, { 1920 - m - T3, 1080 - m - L, T3, L },
+		}
+		for i, q in ipairs(C) do
+			rect_show(H, H.corner[i], q[1], q[2], q[3], q[4], a, 255, 236, 228)
+		end
+	end
+
+	-- the men coming to the body
+	do
+		local a = (t >= V + 0.5 and not after) and fade_boot or 0
+		local d = device()
+		local cam = { p = vector():set(d.cam_pos), d = vector():set(d.cam_dir), n = vector():set(d.cam_top) }
+		cam.r = vector():crossproduct(cam.n, cam.d)
+		cam.k = 540 / math.tan(math.rad(d.fov) / 2)
+		for c = 1, 2 do
+			local l = R.looters[c]
+			contact(H, c, l and l.obj or nil, cam, (l and l.obj and l.state ~= "gone") and a or 0)
+		end
+	end
+
+	-- standing up: SYSTEM RESTORED, CONTINUING THE MISSION; gone 2 s after
+	do
+		local ts = rise0 + 1.55 * RISE / 2.4
+		if t >= ts and not R.fired.online then
+			R.fired.online = true
+			snd("pm_reboot_online", 1.0)
+		end
+		local a = 0
+		if t >= ts then
+			a = 1
+			if after then
+				a = 1 - math.max(0, math.min(1, (after - 2.0) / 0.5))
+			end
+		end
+		local n1 = typed(t, ts, 55)
+		line_show(H, H.lines.restored, n1, a)
+		track(H.lines.restored, n1)
+		local n2 = typed(t, ts + 0.6, 45)
+		line_show(H, H.lines.resume, n2, a)
+		track(H.lines.resume, n2)
+	end
+
+	-- the cursor after what is being typed
+	if cur and blink(t, 5) then
+		local o, n = cur.o, cur.n
+		local h = o.L[4] - 2 * A.PAD
+		rect_show(H, H.cursor, o.x + A.PAD + math.floor(n) * o.L[5] + 2, o.y + A.PAD + 2, math.max(4, o.L[5] * 0.6), h - 4, 0.9, 255, 236, 228)
+	else
+		vis(H.cursor, false)
+	end
+end
+
+------------------------------------------------------------------------------------------------------------ looters
+local function hostile(o)
+	if not (o and IsStalker(o) and o:alive() and o:id() ~= db.actor:id()) then
+		return false
+	end
+	local ok, res = pcall(function()
+		local c = o:character_community()
+		if c == "zombied" or c == "trader" or o:get_script() or o:wounded() then
+			return false
+		end
+		return o:relation(db.actor) == game_object.enemy
+	end)
+	return ok and res
+end
+
+local function vertex_near(p)
+	local function ok(lv)
+		return lv and lv < BAD_LV and math.abs(level.vertex_position(lv).y - p.y) < 1.2
+	end
+	local lv = level.vertex_id(p)
+	if ok(lv) then
+		return lv
+	end
+	for r = 0.5, 2.0, 0.5 do
+		for k = 0, 7 do
+			lv = level.vertex_id(vector():set(p):add(v3(math.cos(k * math.pi / 4) * r, 0, math.sin(k * math.pi / 4) * r)))
+			if ok(lv) then
+				return lv
+			end
+		end
+	end
+	return nil
+end
+
+-- where they go: the body's frame from the engine (the heading he lies along, the side he fell to)
+local function body_frame(I)
+	local yaw, sg = I.yaw or 0, I.side or 1
+	local pos = vector():set(db.actor:position())
+	local fwd = v3(-math.sin(yaw), 0, math.cos(yaw))
+	local side = v3(math.cos(yaw) * sg, 0, math.sin(yaw) * sg)
+	local eye = vector():set(pos):add(vector():set(side):mul(0.8))
+	local torso = vector():set(pos):add(vector():set(side):mul(0.35))
+	torso.y = pos.y + 0.25
+	return { pos = pos, fwd = fwd, side = side, eye = eye, torso = torso }
+end
+
+-- a spot along the view (so the camera lying sees him there): d m ahead of the eye, s m back toward the body's middle
+local function spot(B, d, s)
+	for _, k in ipairs({ 1, 1.3, 1.7, 0.8 }) do
+		local p = vector():set(B.eye):add(vector():set(B.fwd):mul(d * k)):sub(vector():set(B.side):mul(s))
+		local lv = vertex_near(p)
+		if lv then
+			local q = level.vertex_position(lv)
+			if vector():sub(q, B.eye):dotproduct(B.fwd) > 0.7 then
+				return lv, q
+			end
+		end
+	end
+	return nil
+end
+
+local function stand_still(o)
+	pcall(function()
+		o:set_movement_type(move.stand)
+	end)
+	pcall(function()
+		o:set_desired_position()
+	end)
+	local lv = o:level_vertex_id()
+	if lv and lv < BAD_LV then
+		pcall(function()
+			o:set_path_type(game_object.level_path)
+		end)
+		pcall(function()
+			o:set_dest_level_vertex_id(lv)
+		end)
+	end
+end
+
+local function hold(o, p, mental)
+	stand_still(o)
+	pcall(function()
+		o:set_mental_state(mental or anim.danger)
+	end)
+	o:reset_action_queue()
+	action(o, anim(mental or anim.danger), _G.look(_G.look.point, p), cond(cond.time_end, 100000))
+end
+
+-- walking to q by the scripts' own movement action (the level's paths to the position), weapon ready, looking at p.
+-- Built by its setters: move(body, type, path, vector) crashes the engine - luabind scores a non-const object for any
+-- `const T&` as a perfect match (Luabind policy.hpp, const_ref_converter::match: implicit_cast's -1 + !const_ = 0), so
+-- the vector goes to the CPatrolPathParams constructor (c0000005, take reboot_03); a setter has one overload
+local function go(o, q, run, p)
+	o:reset_action_queue()
+	local m = move()
+	m:body(move.standing)
+	m:move(run and move.run or move.walk)
+	m:path(move.line)
+	m:position(q)
+	action(o, m, _G.look(_G.look.point, p), anim(anim.danger), cond(cond.move_end))
+end
+
+local LOOT = { "ammo_", "medkit", "bandage", "antirad", "conserva", "bread", "kolbasa", "vodka", "energy_drink" }
+
+local function loot(o)
+	local slots = {}
+	for i = 0, 12 do
+		local it = db.actor:item_in_slot(i)
+		if it then
+			slots[it:id()] = true
+		end
+	end
+	local pick = nil
+	local seen = {}
+	db.actor:iterate_inventory(function(_, it)
+		if #seen < 12 then
+			seen[#seen + 1] = it:section()
+		end
+		if pick or slots[it:id()] then
+			return
+		end
+		local sec = it:section()
+		for _, pre in ipairs(LOOT) do
+			if string.find(sec, pre, 1, true) == 1 then
+				pick = it
+				return
+			end
+		end
+	end, nil)
+	if pick then
+		local sec = pick:section()
+		local ok = pcall(function()
+			db.actor:transfer_item(pick, o)
+		end)
+		trace("%s takes %s from the body: %s", o:name(), sec, tostring(ok))
+		return ok and sec or nil
+	end
+	trace("%s finds nothing small to take (the pack: %s)", o:name(), table.concat(seen, " "))
+	return nil
+end
+
+local function pick_looters(I)
+	local max = cfg("looters", 2)
+	local rad = cfg("loot_radius", 45)
+	local me = db.actor:position()
+	local list = {}
+	local k = I.killer and I.killer >= 0 and level.object_by_id(I.killer) or nil
+	if k and hostile(k) and k:position():distance_to(me) < rad then
+		list[#list + 1] = { obj = k, d = -1 }
+	end
+	for id, _ in pairs(db.storage) do
+		local o = level.object_by_id(id)
+		if o and (not k or id ~= k:id()) and hostile(o) then
+			local d = o:position():distance_to(me)
+			if d < rad then
+				list[#list + 1] = { obj = o, d = d }
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.d < b.d
+	end)
+	local B = body_frame(I)
+	for i = 1, math.min(max, #list) do
+		local o = list[i].obj
+		o:script(true, "pm_reboot")
+		hold(o, B.torso, anim.danger)
+		R.looters[i] = { obj = o, id = o:id(), state = "wait", role = i == 1 and "search" or "watch", t0 = time_global() }
+		trace("looter %d: %s (%s) %.1f m", i, o:name(), o:character_community(), o:position():distance_to(me))
+	end
+	if #R.looters == 0 then
+		trace("no enemy near to come to the body")
+	end
+	for i = math.min(max, #list) + 1, #list do
+		local o = list[i].obj
+		o:script(true, "pm_reboot")
+		hold(o, B.torso, anim.danger)
+		R.held[#R.held + 1] = o:id()
+	end
+	if #R.held > 0 then
+		trace("%d more enemies near held where they stand", #R.held)
+	end
+end
+
+local function release_looters()
+	if not R then
+		return
+	end
+	for _, id in ipairs(R.held) do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			pcall(function()
+				o:script(false, "pm_reboot")
+			end)
+		end
+	end
+	R.held = {}
+	for _, l in ipairs(R.looters) do
+		local o = level.object_by_id(l.id)
+		if o and o:alive() then
+			pcall(function()
+				o:clear_animations()
+			end)
+			pcall(function()
+				o:script(false, "pm_reboot")
+			end)
+		end
+		l.state = "gone"
+	end
+end
+
+local function looters_update(I, now)
+	local B = body_frame(I)
+	local t = R.t
+	local run_d = cfg("loot_run", 14)
+	for i, l in ipairs(R.looters) do
+		local o = level.object_by_id(l.id)
+		if not o or not o:alive() then
+			if l.state ~= "gone" then
+				trace("looter %d gone", i)
+			end
+			l.state = "gone"
+			l.obj = nil
+		elseif l.state ~= "gone" then
+			l.obj = o
+			if l.state == "wait" and t >= cfg("loot_delay", 2.4) + (i - 1) * 0.6 then
+				local lv, q
+				if l.role == "search" then
+					lv, q = spot(B, 1.35, 0.35)
+				else
+					lv, q = spot(B, 3.0, 1.1)
+				end
+				if not lv then
+					lv = vertex_near(B.pos)
+					q = lv and level.vertex_position(lv) or nil
+				end
+				if lv then
+					l.lv, l.dest = lv, vector():set(q)
+					l.run = o:position():distance_to(q) > run_d
+					go(o, l.dest, l.run, B.torso)
+					l.goes = 1
+					l.state = "go"
+					l.last_p, l.last_t = vector():set(o:position()), now
+					trace("looter %d sets off %s, %.1f m to %s", i, l.run and "running" or "walking", o:position():distance_to(q), l.role)
+				end
+			elseif l.state == "go" then
+				local p = o:position()
+				local dd = v3(p.x - l.dest.x, 0, p.z - l.dest.z):magnitude()
+				if l.run and dd < run_d * 0.8 then -- the last metres at a walk
+					l.run = false
+					go(o, l.dest, false, B.torso)
+				elseif dd > 1.2 and not o:action() and l.goes < 4 then -- the walk ended short: again
+					l.goes = l.goes + 1
+					go(o, l.dest, l.run, B.torso)
+					trace("looter %d walks again (%.1f m left)", i, dd)
+				elseif dd >= 3 and now - l.last_t > 1500 and l.goes < 8 then
+					-- the action runs but he does not move (reboot_06: 8 s still at 16.8 m): given again, the second
+					-- time on to the body's own vertex (the spot's may be one he finds no way to)
+					l.goes = l.goes + 1
+					if l.goes >= 3 then
+						local lv = vertex_near(B.pos)
+						if lv then
+							l.lv, l.dest = lv, vector():set(level.vertex_position(lv))
+						end
+					end
+					go(o, l.dest, l.run, B.torso)
+					l.last_t = now
+					trace("looter %d stands still %.1f m off: off again (%d)", i, dd, l.goes)
+				end
+				if p:distance_to(l.last_p) > 0.3 then
+					l.last_p, l.last_t = vector():set(p), now
+				end
+				local stuck = now - l.last_t > 2500 and dd < 3
+				if dd < 0.8 or stuck then
+					if l.role == "search" then
+						stand_still(o)
+						pcall(function()
+							local wpn = o:best_weapon()
+							if wpn and state_mgr_weapon.strappable_weapon(wpn) then
+								o:set_item(object.strap, wpn)
+							else
+								o:set_item(object.idle, nil)
+							end
+						end)
+						o:reset_action_queue()
+						action(o, _G.look(_G.look.point, B.torso), cond(cond.time_end, 100000))
+						pcall(function()
+							o:clear_animations()
+							o:add_animation("dinamit_1", true, false)
+						end)
+						l.state = "kneel"
+						l.kneel_t = t
+						trace("looter %d kneels at the body (%.2f m off the spot%s) t=%.2f", i, dd, stuck and ", stuck" or "", t)
+					else
+						hold(o, B.torso, anim.danger)
+						l.state = "stand"
+						trace("looter %d stands over the body t=%.2f", i, t)
+					end
+				end
+			elseif l.state == "kneel" then
+				-- kneeling, searching: the animation again when it ends; a thing from the pack after a second
+				pcall(function()
+					if o:animation_count() == 0 then
+						o:add_animation("dinamit_1", true, false)
+					end
+				end)
+				if not l.looted and t - l.kneel_t > 1.0 then
+					l.looted = true
+					for _ = 1, cfg("loot_items", 1) do
+						local sec = loot(o)
+						if sec then
+							R.taken[#R.taken + 1] = sec
+						end
+					end
+				end
+				if I.phase == 4 and not l.startled then -- the machine moves: he gets up off his knees, weapon up
+					l.startled = true
+					pcall(function()
+						o:clear_animations()
+					end)
+					hold(o, vector():set(device().cam_pos), anim.danger)
+					l.state = "stand"
+					trace("looter %d starts up as the machine rises t=%.2f", i, t)
+				end
+			elseif l.state == "stand" and I.phase == 4 and not l.startled then
+				l.startled = true
+				hold(o, vector():set(device().cam_pos), anim.danger)
+			end
+		end
+	end
+	-- the rise waits for the first looter: on his way, or not yet knelt long enough
+	local l = R.looters[1]
+	if l and I.phase == 3 and level.pm_reboot_extend then
+		local rise0 = (I.total or 12) - (I.rise or 2.4)
+		local need = cfg("loot_kneel", 1.6)
+		if t > rise0 - 0.25 then
+			local waiting = (l.state == "go" and l.dest and l.obj and l.obj:position():distance_to(l.dest) < 30)
+				or (l.state == "kneel" and t - l.kneel_t < need) or l.state == "wait"
+			if waiting then
+				local tot = level.pm_reboot_extend(0.3)
+				if tot ~= R.extended then
+					R.extended = tot
+				end
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------------ the reboot
+local function begin(I, now)
+	if R then
+		release_looters()
+		stop_sounds()
+		hud_close(R.hud)
+	end
+	local T = I.total or 12
+	local V, RISE = I.vision or 3.6, I.rise or 2.4
+	R = {
+		gen = I.gen, t = I.t or 0, t_start = I.t or 0, fall = I.fall or 1.15, dark = I.dark or 1.9, vision = V, rise = RISE,
+		total = T, scale = math.max(0.4, math.min(1, (T - RISE - V - 0.9) / 5.1)), fired = {}, looters = {}, held = {}, taken = {},
+		snds = {}, hid = false,
+	}
+	R.hid = not level.game_indicators_shown or level.game_indicators_shown()
+	level.hide_indicators()
+	R.hud = hud_open()
+	if R.t > 0.5 then -- a save loaded mid-reboot: what was before is done
+		R.fired.fail, R.fired.hum = true, R.t > R.dark + 1.5
+		for _, b in ipairs(BIOS) do
+			R.fired[b[1]] = true
+		end
+		for _, d in ipairs(DIAG) do
+			if R.t > V + d[2] * R.scale + 0.8 then
+				R.fired[d[3]] = true
+			end
+		end
+		R.fired.zoom1, R.fired.zoom2 = R.t > V + 4.2, R.t > V + 4.6
+	end
+	trace("begin gen %d at t=%.2f: killer %s, %d charge(s) left, %.0f s to the next, HUD %s", I.gen or -1, R.t,
+		tostring(I.killer), I.charges or -1, I.recharge or -1, R.hud and "on" or "off")
+end
+
+local function over(now)
+	release_looters()
+	R.over_at = now
+	if R.hid then
+		level.show_indicators()
+	end
+	trace("over: up at t=%.2f, health %.2f, looters %d, taken %s", R.t, db.actor.health, #R.looters,
+		#R.taken > 0 and table.concat(R.taken, ",") or "nothing")
+end
+
+------------------------------------------------------------------------------------------------------------ persistence
+local function restore(I)
+	restored = true
+	local ch = xr_logic.pstor_retrieve(db.actor, "pm_rb_ch", nil)
+	if ch == nil then -- a new game, a save from before the mod: a full reserve
+		if level.pm_reboot_set_charges then
+			level.pm_reboot_set_charges(I.max or 1, 0)
+		end
+		trace("no record in this save: %d charge(s)", I.max or 1)
+		return
+	end
+	local rc = xr_logic.pstor_retrieve(db.actor, "pm_rb_rc", 0)
+	local act = xr_logic.pstor_retrieve(db.actor, "pm_rb_act", 0)
+	local t = xr_logic.pstor_retrieve(db.actor, "pm_rb_t", 0)
+	local k = xr_logic.pstor_retrieve(db.actor, "pm_rb_k", -1)
+	local s = xr_logic.pstor_retrieve(db.actor, "pm_rb_s", -1)
+	level.pm_reboot_restore(math.floor(ch + 0.5), rc, act == 1, t, math.floor(k + 0.5), math.floor(s + 0.5))
+	trace("the save's record: %d charge(s), %.0f s to the next%s", ch, rc, act == 1 and string.format(", a reboot at t=%.2f", t) or "")
+end
+
+local function persist(I, now)
+	if now < persist_t then
+		return
+	end
+	persist_t = now + 250
+	local a = I.active == 1
+	xr_logic.pstor_store(db.actor, "pm_rb_ch", I.charges or 0)
+	xr_logic.pstor_store(db.actor, "pm_rb_rc", I.recharge or 0)
+	xr_logic.pstor_store(db.actor, "pm_rb_act", a and 1 or 0)
+	xr_logic.pstor_store(db.actor, "pm_rb_t", a and (I.t or 0) or 0)
+	xr_logic.pstor_store(db.actor, "pm_rb_k", a and (I.killer or -1) or -1)
+	xr_logic.pstor_store(db.actor, "pm_rb_s", a and (I.slot or -1) or -1)
+end
+
+------------------------------------------------------------------------------------------------------------ every frame
+local function step(now)
+	local I = info()
+	if not restored then
+		restore(I)
+		I = info()
+	end
+	persist(I, now)
+	if I.active == 1 then
+		if not R or R.gen ~= I.gen or R.over_at then
+			begin(I, now)
+		end
+		R.t = I.t or R.t
+		R.total = I.total or R.total
+		if not R.fired.fail then
+			R.fired.fail = true
+			snd("pm_reboot_fail", 1.0)
+		end
+		if not R.fired.hum and R.t >= R.dark + 0.4 then
+			R.fired.hum = true
+			snd("pm_reboot_hum", 1.0)
+		end
+		if not R.fired.rise and I.phase == 4 then
+			R.fired.rise = true
+			snd("pm_reboot_rise", 1.0)
+			if level.pm_reboot_fx then
+				level.pm_reboot_fx(1, 1.2)
+			end
+		end
+		if not R.picked and R.t >= 0.3 then
+			R.picked = true
+			pick_looters(I)
+		end
+		looters_update(I, now)
+		if R.hid and level.game_indicators_shown and level.game_indicators_shown() then
+			level.hide_indicators() -- (something showed them back)
+		end
+		hud_update(I, now)
+	elseif R then
+		if not R.over_at then
+			R.t = R.total
+			over(now)
+		end
+		hud_update(I, now)
+		if now - R.over_at > 2600 then
+			hud_close(R.hud)
+			R = nil
+		end
+	end
+end
+
+local err_t = 0
+function update()
+	if not level.pm_reboot_info or not db.actor or not db.storage[db.actor:id()] then
+		return
+	end
+	local now = time_global()
+	local ok, err = pcall(step, now) -- (an error here must not stop the modules after it in portal_mod.on_update)
+	if not ok and now > err_t then
+		err_t = now + 5000
+		trace("error: %s", tostring(err))
+	end
+end
+
+-- the actor goes with the level (a save loaded, a level change, the game left): the HUD's window leaves the HUD's list
+-- now - closed later (reset, after the load) it stayed in the list while the load freed it: the next frame's
+-- CDialogHolder::OnFrame called a dead window (c0000005, takes reboot_04/05); the reboot itself goes on from the pstor
+function destroy()
+	if R then
+		stop_sounds()
+		hud_close(R.hud)
+		R.hud = nil
+	end
+	R = nil
+end
+
+-- the actor's binder spawned (a new game, a loaded save, a level): the old reboot's HUD and looters are gone with it
+function reset()
+	if R then
+		stop_sounds()
+		hud_close(R.hud)
+	end
+	R = nil
+	restored = false
+	persist_t = 0
+	CFG = nil
+	if level.pm_reboot_spawned then
+		level.pm_reboot_spawned()
+	end
+end
+
+------------------------------------------------------------------------------------------------------------ bot API
+-- {on, active, phase (0 idle, 1 fall, 2 down, 3 boot, 4 rise), t, total, charges, max, recharge (s to the next),
+--  killer, looters = {{id, state, role}}, taken = {sections}}; nil without the engine's E74
+function state()
+	if not level.pm_reboot_info then
+		return nil
+	end
+	local I = info()
+	local s = { on = I.on == 1, active = I.active == 1, phase = I.phase, t = I.t, total = I.total, charges = I.charges, max = I.max,
+		recharge = I.recharge, killer = I.killer, looters = {}, taken = {} }
+	if R then
+		for _, l in ipairs(R.looters) do
+			s.looters[#s.looters + 1] = { id = l.id, state = l.state, role = l.role }
+		end
+		for _, sec in ipairs(R.taken) do
+			s.taken[#s.taken + 1] = sec
+		end
+	end
+	return s
+end
+
+function active()
+	return level.pm_reboot_active ~= nil and level.pm_reboot_active()
+end
+
+function charges()
+	return level.pm_reboot_charges and level.pm_reboot_charges() or 0
+end
+
+-- down now as if killed by `killer` (a game_object, an id or nil: himself); force puts a charge in if none is left.
+-- Never a real death: false when the switch is off, no charge (without force), in a vehicle or already down
+function trigger(killer, force)
+	if not level.pm_reboot_trigger then
+		return false
+	end
+	local id = -1
+	if type(killer) == "number" then
+		id = killer
+	elseif killer then
+		id = killer:id()
+	end
+	return level.pm_reboot_trigger(id, force == true)
+end
+
+function set_charges(n, recharge_left)
+	if level.pm_reboot_set_charges then
+		level.pm_reboot_set_charges(n, recharge_left or 0)
+	end
+end

@@ -1,0 +1,34 @@
+; portal-mod E74: a reboot instead of the player's death (xrGame/portal_mod_reboot.cpp reads the engine's keys itself and
+; scripts\pm_reboot.script the rest; the file is not part of system.ltx). When his health runs out and a charge is left
+; the T-800 is not killed: he falls, the screen dies, the boot sequence runs, the enemies take him for dead and the
+; nearest come to search the body; at `total` s he gets up with `health`. With no charge left the death is the game's
+; own. My Mods' "T-800 Reboot" switches it off (every death real).
+
+[pm_reboot]
+; --- the engine (read once per game start; level.pm_reboot_reload() reads it again)
+charges             = 1         ; reboots in reserve
+recharge            = 300       ; s of play for a spent charge to come back
+health              = 0.5       ; his health when he stands up (the wounds closed)
+total               = 12        ; s from the death to standing (the script may hold it for a looter, up to total_max)
+total_max           = 16
+fall                = 1.15      ; s: the knees give, he topples onto his side, the head hits the ground
+dark                = 1.9       ; s: the picture has died to black
+vision              = 3.6       ; s: the red machine vision comes back (in steps)
+rise                = 2.4       ; s: getting up like a machine (the servo jolt, two pushes onto the knees, standing)
+eye_ground          = 0.42      ; m: the eye over the ground lying (lower, the grass hides everything)
+roll                = 80        ; deg: the view lies over this far (less against a wall)
+pitch_end           = 3         ; deg: the view's pitch lying (a little up: the men coming, not the ground)
+yaw_max             = 70        ; deg: he falls facing his killer, at most this far from where he looked
+vision_color        = 0.62, 0.13, 0.10 ; the red machine vision: the picture's luminance x this x 2
+vision_add          = 0.02      ; a red floor under it
+vision_noise        = 0.10      ; its noise once the optics settled (more while they come back)
+
+; --- the script: the enemies that come to the body
+looters             = 2         ; how many: the first kneels at the body and searches it, the second stands over it
+loot_radius         = 45        ; m: the hostile stalkers this close that see a body
+loot_delay          = 2.4       ; s from the death: they set off (in the black, so the vision finds them on the way)
+loot_run            = 14        ; m: farther than this they run, nearer they walk (weapons ready)
+loot_kneel          = 1.6       ; s the first must have knelt before the machine may get up (the rise waits for it)
+loot_items          = 1         ; small things he takes from the player's pack (food, medicine, ammo; never a slot's)
+; --- the script: the HUD and the sound
+volume              = 1.0       ; the reboot's sounds (servos, relays, the power-up hum)

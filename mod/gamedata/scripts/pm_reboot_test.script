@@ -1,0 +1,416 @@
+-- Lab scenario "reboot" (engine E74, scripts\pm_reboot.script): a reboot instead of the player's death. Any level: open
+-- flat ground near the save's spot (as "wounds" finds it, no stalker within 90 m); three bandits 22 m in front of the
+-- player open fire on him (god mode: their rounds do nothing); after 3 s of it he goes down as if a round of the
+-- nearest had killed him (level.pm_reboot_trigger, the bandit as the killer, a charge put in if none). The take is his
+-- own view. Logs "RTEST" lines; PASS when:
+--   - the reboot runs its phases in order (fall, down, boot, rise) and the eye lies low (under 0.6 m over the ground);
+--   - no bandit fires while he is down (their magazines from 1.5 s after the fall to the rise);
+--   - the first looter kneels at the body (within 2.5 m of it);
+--   - he stands up alive with about pm_reboot.ltx's `health`, one charge less.
+-- reboot:save - down the same way, the game saved 6 s into the reboot and loaded back: PASS when the reboot goes on
+-- after the load from about where it was (no charge spent by the load) and he stands up.
+
+local st = nil
+local SEC = "esc_bandit_respawn_1"
+local DOWN = vector():set(0, -1, 0)
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(v)
+	return string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+end
+
+local function trace(fmt, ...)
+	portal_mod.trace("RTEST " .. string.format(fmt, ...))
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function ground_at(p, up, range)
+	local top = v3(p.x, p.y + (up or 2), p.z)
+	local rq = level.ray_query(top, DOWN, range or 6, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or p.y
+end
+
+local function look_at(p)
+	local e = vector():set(db.actor:bone_position("bip01_head"))
+	local d = vector():sub(p, e)
+	local yaw, pitch = math.atan2(d.x, d.z), math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+	db.actor:set_actor_direction(yaw)
+	local c = actor_camera(0)
+	c.yaw = yaw
+	c.pitch = -pitch
+end
+
+local function stalkers_near(p, r)
+	local n = 0
+	for id, _ in pairs(db.storage) do
+		local o = level.object_by_id(id)
+		if o and IsStalker(o) and id ~= db.actor:id() and o:alive() and o:position():distance_to(p) < r then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+local function vert(lv, a, dist)
+	local v = level.vertex_in_direction(lv, v3(math.sin(a), 0, math.cos(a)), dist)
+	if not v or v >= 4294967295 then
+		return nil
+	end
+	return v, level.vertex_position(v)
+end
+
+-- open ground: the most of 8 directions reachable 22 m out within 2 m of its height, the bandits' way (north) among
+-- them, no stalker within 60 m; the first with 7 of 8, else the best with 5
+local function open_spot()
+	local a0 = db.actor:position()
+	local best, best_n, best_vp = nil, 4, nil
+	for _, r in ipairs({ 0, 40, 80, 120, 180, 240, 320 }) do
+		for k = 0, 11 do
+			local a = k * math.pi / 6
+			local p = v3(a0.x + math.sin(a) * r, a0.y, a0.z + math.cos(a) * r)
+			p.y = ground_at(p, 40, 90)
+			local lv = level.vertex_id(p)
+			if lv and lv < 4294967295 then
+				local vp = level.vertex_position(lv)
+				if vp:distance_to(p) < 2 and stalkers_near(vp, 60) == 0 then
+					local n, fwd = 0, false
+					for j = 0, 7 do
+						local _, q = vert(lv, j * math.pi / 4, 22)
+						if q and q:distance_to(vp) > 17 and math.abs(q.y - vp.y) < 2 then
+							n = n + 1
+							fwd = fwd or j == 0
+						end
+					end
+					if fwd and n >= 7 then
+						return lv, vp
+					end
+					if fwd and n > best_n then
+						best, best_n, best_vp = lv, n, vp
+					end
+				end
+			end
+		end
+	end
+	if best then
+		trace("open ground: the best has %d of 8 directions", best_n)
+	end
+	return best, best_vp
+end
+
+local function spawn(p, lv)
+	local se = alife():create(SEC, p, lv, db.actor:game_vertex_id())
+	local t_end = time_global() + 15000
+	local o
+	repeat
+		wait(200)
+		o = level.object_by_id(se.id)
+	until o or time_global() > t_end
+	return o, se.id
+end
+
+local function cleanup(ids)
+	for _, id in ipairs(ids) do
+		local se = alife():object(id)
+		if se then
+			alife():release(se, true)
+		end
+	end
+	wait(800)
+end
+
+local function ammo(o)
+	local ok, n = pcall(function()
+		local w = o:active_item()
+		return w and w:get_ammo_in_magazine() or -1
+	end)
+	return ok and n or -1
+end
+
+local function rinfo()
+	local I = {}
+	for k, v in string.gmatch(level.pm_reboot_info(), "([%w_]+)=([%-%d%.]+)") do
+		I[k] = tonumber(v)
+	end
+	return I
+end
+
+-- three bandits 22 m in front firing at the player; returns them (the nearest first)
+local function the_fight(lv, vp)
+	local yaw = 0
+	local _, c = vert(lv, yaw, 22)
+	if not c then
+		return nil, "no ground ahead"
+	end
+	db.actor:set_actor_position(vp)
+	wait(400)
+	local bands, ids = {}, {}
+	for k, off in ipairs({ 0, -4.5, 4.0 }) do
+		local p = v3(c.x + math.cos(yaw) * off, c.y, c.z - math.sin(yaw) * off)
+		p = v3(p.x, p.y, p.z + (k - 1) * 1.5)
+		local plv = level.vertex_id(p)
+		if not plv or plv >= 4294967295 then
+			plv = level.vertex_id(c)
+			p = level.vertex_position(plv)
+		end
+		local o, id = spawn(level.vertex_position(plv), plv)
+		ids[#ids + 1] = id
+		if o then
+			bands[#bands + 1] = o
+			pcall(function()
+				o:force_set_goodwill(-5000, db.actor)
+			end)
+			pcall(function()
+				o:set_relation(game_object.enemy, db.actor)
+			end)
+		end
+	end
+	st.ids = ids
+	if #bands == 0 then
+		return nil, "no bandits"
+	end
+	local cen = v3(0, 0, 0)
+	for _, o in ipairs(bands) do
+		cen:add(o:position())
+	end
+	cen:mul(1 / #bands)
+	trace("%d bandits round %s, %.1f m off", #bands, vs(cen), cen:distance_to(vp))
+	local t0 = time_global()
+	local firing = nil
+	while time_global() - t0 < 14000 do
+		look_at(v3(cen.x, cen.y + 1.2, cen.z))
+		for _, o in ipairs(bands) do
+			if not firing and o:best_enemy() and o:best_enemy():id() == db.actor:id() then
+				firing = time_global()
+				trace("the bandits fight the player after %.1f s", (firing - t0) / 1000)
+			end
+		end
+		if firing and time_global() - firing > 3000 then
+			break
+		end
+		wait(30)
+	end
+	table.sort(bands, function(a, b)
+		return a:position():distance_to(vp) < b:position():distance_to(vp)
+	end)
+	return bands
+end
+
+-- the reboot from the trigger to standing (or from the load): what the checks need
+local function watch(bands, from_load, save_at)
+	local I0 = rinfo()
+	local seen, order = {}, {}
+	local low, shots, kneel_d, kneel_seen, max_t, total = 9, 0, nil, false, 0, 0
+	local mags = {}
+	local t0 = time_global()
+	local last_log = 0
+	local last_f = time_global()
+	while time_global() - t0 < 30000 do
+		local I = rinfo()
+		local f = time_global()
+		if f - last_f > 120 then
+			trace("a long frame: %d ms at t=%.2f", f - last_f, I.t or -1)
+		end
+		last_f = f
+		if I.active ~= 1 then
+			break
+		end
+		if not seen[I.phase] then
+			seen[I.phase] = true
+			order[#order + 1] = I.phase
+			trace("phase %d at t=%.2f (total %.2f)", I.phase, I.t, I.total)
+		end
+		max_t, total = math.max(max_t, I.t), I.total
+		local gy = ground_at(db.actor:position())
+		if I.phase == 3 then
+			low = math.min(low, device().cam_pos.y - gy)
+		end
+		-- their fire while he is down
+		local down = I.t > I.fall + 1.5 and I.phase < 4
+		for _, o in ipairs(bands) do
+			if o:alive() then
+				local n = ammo(o)
+				local m = mags[o:id()]
+				if down and m and n >= 0 and n < m then
+					shots = shots + (m - n)
+					trace("%s fired %d round(s) t=%.2f, his enemy %s, scripted %s", o:name(), m - n, I.t,
+						o:best_enemy() and o:best_enemy():name() or "none", tostring(o:get_script()))
+				end
+				mags[o:id()] = n
+			end
+		end
+		local s = pm_reboot.state()
+		local l1 = s and s.looters[1]
+		if l1 and l1.state == "kneel" and not kneel_seen then
+			kneel_seen = true
+			local o = level.object_by_id(l1.id)
+			kneel_d = o and o:position():distance_to(db.actor:position()) or 99
+			trace("looter 1 kneels %.2f m from the body t=%.2f", kneel_d, I.t)
+		end
+		if time_global() - last_log > 1000 then
+			last_log = time_global()
+			local ls = {}
+			for i, l in ipairs(s and s.looters or {}) do
+				local o = level.object_by_id(l.id)
+				ls[#ls + 1] = string.format("%d:%s %.1fm", i, l.state, o and o:position():distance_to(db.actor:position()) or -1)
+			end
+			trace("t=%.2f ph=%d eye %.2f m, cam %s, looters %s", I.t, I.phase, device().cam_pos.y - gy, vs(device().cam_dir), table.concat(ls, " "))
+		end
+		if save_at and I.t >= save_at and I.phase == 3 then
+			return { save = true, I = I }
+		end
+		wait(30)
+	end
+	wait(400)
+	local I1 = rinfo()
+	return { order = order, low = low, shots = shots, kneel_d = kneel_d, kneel = kneel_seen, max_t = max_t, total = total,
+		alive = db.actor:alive(), health = db.actor.health, charges = I1.charges, I1 = I1 }
+end
+
+-- 6 s into a reboot under way: the game saved and loaded back (after_load() goes on from the load); first = the result
+-- of a reboot before it in the same run (reboot:all)
+local function save_part(bands, first)
+	local r = watch(bands, false, 6.0)
+	if not r.save then
+		return "FAIL the reboot ended before the save"
+	end
+	xr_logic.pstor_store(db.actor, "pm_rbt_stage", 2)
+	xr_logic.pstor_store(db.actor, "pm_rbt_t", r.I.t)
+	xr_logic.pstor_store(db.actor, "pm_rbt_ch", r.I.charges)
+	xr_logic.pstor_store(db.actor, "pm_rbt_first", first)
+	trace("saving at t=%.2f, %d charge(s)", r.I.t, r.I.charges)
+	get_console():execute("save pm_reboot_test")
+	wait(1500)
+	trace("loading")
+	get_console():execute("load pm_reboot_test")
+	wait(60000)
+	return "FAIL no load"
+end
+
+local function down_part(lv, vp)
+	local bands, err = the_fight(lv, vp)
+	if not bands then
+		return "FAIL " .. err
+	end
+	local k = bands[1]
+	level.pm_reboot_set_charges(1, 0)
+	local ch0 = level.pm_reboot_charges()
+	trace("down: the killer %s %.1f m off, charges %d, health %.2f", k:name(), k:position():distance_to(db.actor:position()), ch0, db.actor.health)
+	local ok = level.pm_reboot_trigger(k:id(), true)
+	trace("trigger: %s, %s", tostring(ok), level.pm_reboot_info())
+	if not ok then
+		return "FAIL no reboot"
+	end
+	if st.part == "save" then
+		return save_part(bands, "")
+	end
+	local r = watch(bands, false)
+	local hp = r.health
+	local order = table.concat(r.order, ",")
+	trace("up: phases %s, eye low %.2f m, shots at the body %d, looter knelt %s (%.2f m), t %.2f of %.2f, alive %s, health %.2f, charges %d -> %d",
+		order, r.low, r.shots, tostring(r.kneel), r.kneel_d or -1, r.max_t, r.total, tostring(r.alive), hp, ch0, r.charges)
+	wait(4000) -- the bandits see him up
+	trace("after: %s; bandit 1 enemy %s", level.pm_reboot_info(), k:alive() and k:best_enemy() and k:best_enemy():name() or "none")
+	local pass = order == "1,2,3,4" and r.low < 0.6 and r.shots == 0 and r.kneel and (r.kneel_d or 99) < 2.5 and r.alive and hp > 0.3
+		and hp < 0.75 and r.charges == ch0 - 1
+	if st.part == "all" then -- and down again, saved and loaded in the middle of it (one game start for both)
+		level.pm_reboot_set_charges(1, 0)
+		local k2 = k:alive() and k or nil
+		local ok2 = level.pm_reboot_trigger(k2 and k2:id() or -1, true)
+		trace("again for the save: %s, %s", tostring(ok2), level.pm_reboot_info())
+		if not ok2 then
+			return (pass and "PASS" or "FAIL") .. "; FAIL save: no second reboot"
+		end
+		return save_part(bands, pass and "PASS" or "FAIL")
+	end
+	return pass and "PASS" or "FAIL"
+end
+
+local function after_load()
+	local t_saved = xr_logic.pstor_retrieve(db.actor, "pm_rbt_t", 0)
+	local ch_saved = xr_logic.pstor_retrieve(db.actor, "pm_rbt_ch", -1)
+	xr_logic.pstor_store(db.actor, "pm_rbt_stage", 0)
+	local t0 = time_global()
+	while time_global() - t0 < 4000 and not level.pm_reboot_active() do
+		wait(30)
+	end
+	local I = rinfo()
+	trace("after the load: %s (saved at t=%.2f with %d charge(s)), health %.2f, alive() %s", level.pm_reboot_info(), t_saved, ch_saved,
+		db.actor.health, tostring(db.actor:alive()))
+	if I.active ~= 1 then
+		return "FAIL save: no reboot after the load"
+	end
+	local t_ok = I.t >= t_saved - 0.6 and I.t <= t_saved + 2.5
+	local bands = {}
+	for id, _ in pairs(db.storage) do
+		local o = level.object_by_id(id)
+		if o and IsStalker(o) and o:alive() and id ~= db.actor:id() and o:position():distance_to(db.actor:position()) < 50 then
+			bands[#bands + 1] = o
+		end
+	end
+	local r = watch(bands, true)
+	trace("save: up after the load: phases %s, alive %s, health %.2f, charges %d (saved %d), the time went on from %.2f (saved %.2f)",
+		table.concat(r.order, ","), tostring(r.alive), r.health, r.charges, ch_saved, I.t, t_saved)
+	local pass = t_ok and r.alive and r.health > 0.3 and r.charges == ch_saved
+	local first = xr_logic.pstor_retrieve(db.actor, "pm_rbt_first", "")
+	return (first ~= "" and first .. "; " or "") .. (pass and "PASS save" or "FAIL save")
+end
+
+local function run()
+	wait(3000)
+	if not level.pm_reboot_info then
+		return "FAIL no engine E74"
+	end
+	if xr_logic.pstor_retrieve(db.actor, "pm_rbt_stage", 0) == 2 then
+		return after_load()
+	end
+	get_console():execute("g_god on")
+	local lv, vp = open_spot()
+	if not lv then
+		return "FAIL no open ground"
+	end
+	trace("open ground at %s (lv %d), the save's spot %s", vs(vp), lv, vs(db.actor:position()))
+	db.actor:set_actor_position(vp)
+	wait(1500)
+	local ok, r = pcall(down_part, lv, vp)
+	if not ok then
+		trace("error: %s", tostring(r))
+		r = "FAIL error"
+	end
+	return r
+end
+
+function update()
+	if st and st.actor ~= db.actor then -- a save loaded (the second half of reboot:save): afresh
+		st = nil
+	end
+	if not st then
+		if not db.actor or not db.storage[db.actor:id()] then
+			return
+		end
+		local sc = portal_mod.setting("autotest") or ""
+		st = { part = sc:match("^[^:]+:(.+)$") or "", co = coroutine.create(run), actor = db.actor }
+		portal_mod.trace("AUTOTEST armed (reboot) level=" .. level.name())
+	end
+	if st.done then
+		return
+	end
+	local ok, res = coroutine.resume(st.co)
+	if not ok then
+		trace("error: %s", tostring(res))
+		res = "FAIL error"
+	end
+	if coroutine.status(st.co) == "dead" or not ok then
+		st.done = true
+		portal_mod.trace("AUTOTEST RESULT " .. tostring(res))
+		portal_mod.finish_autotest()
+	end
+end
