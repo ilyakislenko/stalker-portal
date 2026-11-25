@@ -1,0 +1,218 @@
+-- T-800 endoskeleton (user 2026-11-16: "give him strong weapon resistance, except the Gauss rifle, anomalies, grenades,
+-- rockets and some strong mutants like the pseudogiant"). The actor's incoming hits, before the engine applies them
+-- (OGSR callback entity_alive_before_hit, SHit.power is writable):
+--   bullets (fire_wound)           x K_BULLET, the knock x K_IMPULSE, sparks + a ricochet off the metal where it hit
+--                                  - but a Gauss slug, grenade/rocket fragments and blown-up barrels hit in full.
+--                                  The endoskeleton barely notices (user 2026-11-16: "damage to the terminator should be
+--                                  ~0.1 %, scratched paint; to the suit - fine as it is"): the suit takes the wear
+--                                  instead, its condition down by the bullet's power x K_SUIT
+--   blades, butts, claws, bites    x K_MELEE (a stalker's or a mutant's blow), the pseudogiant in full
+--   explosions, acid, radiation (grenades, rockets, anomalies)   in full
+--   fire (burn)                    none, and no pain sound (user 2026-11-18: only lava would burn it)
+--   electricity (shock: an Electra's discharge)   none - it charges the machine (user 2026-11-17: "take him into an
+--                                  Electra and, as a joke, the system's plate: energy reserve replenished"): the
+--                                  power goes to `charge`, an "ARMOR shock" line logged (the post's HUD counts it)
+--   psi (telepatic)                none: there is no brain to burn (the Yantar / Brain Scorcher gags)
+--   collisions (the actor's own falls and crashes) and thrown objects: untouched (the long fall boots' business)
+-- My Mods switch "t800_armor". Each softened bullet logs an "ARMOR" line (for the post's HUD).
+
+K_BULLET = 0.00018           -- ~0.1 % for a car park's worth of fire (19 hits, power 0.3 each); was 0.07 (8 % health)
+K_SUIT = 0.006               -- the same fire: ~3 % off the suit (0.07 tore 40 % off it)
+K_MELEE = 0.15
+K_IMPULSE = 0.15
+
+local FULL_WEAPONS = { "gauss", "grenade", "rpg", "rocket", "explosive", "ammo_vog", "ammo_m209", "ammo_og", "rg6", "rg-6" }
+local STRONG = { "gigant" }                 -- mutants whose blows go through in full (section names)
+local BONES = { "bip01_pelvis", "bip01_spine", "bip01_spine1", "bip01_spine2", "bip01_neck", "bip01_head",
+	"bip01_l_clavicle", "bip01_l_upperarm", "bip01_l_forearm", "bip01_l_hand", "bip01_r_clavicle", "bip01_r_upperarm",
+	"bip01_r_forearm", "bip01_r_hand", "bip01_l_thigh", "bip01_l_calf", "bip01_l_foot", "bip01_r_thigh", "bip01_r_calf",
+	"bip01_r_foot" }
+
+bullets = 0                                  -- softened bullets this session
+absorbed = 0                                 -- health they would have taken
+taken = 0                                    -- health they did take (the actor regenerates: health alone hides it)
+charge = 0                                   -- electricity drunk (shock hits turned into the machine's energy)
+local bone_name = nil                        -- bone id -> name (the hero skeleton: the same for every suit)
+local last_fx = 0
+local ric = {}
+
+local function has(s, list)
+	s = s or ""
+	for _, k in ipairs(list) do
+		if string.find(s, k, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function hit_pos(a, bone_id)
+	if not bone_name then
+		bone_name = {}
+		for _, n in ipairs(BONES) do
+			local ok, id = pcall(function() return a:get_bone_id(n) end)
+			if ok and id then
+				bone_name[id] = n
+			end
+		end
+	end
+	local n = bone_name[bone_id] or "bip01_spine2"
+	local ok, p = pcall(function() return a:bone_position(n) end)
+	return ok and p or vector():set(a:position()):add(vector():set(0, 1.3, 0))
+end
+
+-- metal: sparks where the bullet hit and a ricochet (rate-limited: a burst of fire stays readable)
+local function sparks(a, h)
+	local now = time_global()
+	if now - last_fx < 50 then
+		return
+	end
+	last_fx = now
+	local p = hit_pos(a, h.bone_id)
+	-- first person: the body is under the camera, so the sparks fly off the chest just in front of the lens,
+	-- towards the shooter (the viewer sees the bullet glance off)
+	local who = h.who_id and level.object_by_id(h.who_id)
+	local cam = device().cam_pos
+	if who and cam:distance_to(a:bone_position("bip01_head")) < 0.5 then
+		local d = vector():sub(who:position(), cam)
+		d.y = 0
+		d:normalize()
+		local side = vector():set(d.z, 0, -d.x):mul((math.random() - 0.5) * 0.5)
+		p = vector():set(cam):add(d:mul(0.55)):add(side):add(vector():set(0, -0.32 - math.random() * 0.12, 0))
+	end
+	pcall(function() particles_object("hit_fx\\hit_metal_02"):play_at_pos(p) end)
+	local k = math.random(1, 5)
+	ric[k] = ric[k] or sound_object("material\\bullet\\collide\\metall0" .. k .. "gr")
+	pcall(function() ric[k]:play_at_pos(a, p, 0, sound_object.s3d) end)
+end
+
+-- a living creature within r m of the actor (the crush rule below)
+local function someone_close(a, r)
+	for id in pairs(db.storage) do
+		local o = id ~= a:id() and level.object_by_id(id)
+		if o and (IsStalker(o) or IsMonster(o)) and o:alive() and o:position():distance_to(a:position()) < r then
+			return o
+		end
+	end
+end
+
+function on_before_hit(h)
+	if h.ignore_hit then
+		return
+	end
+	if mod_manager and not mod_manager.enabled("t800_armor") then
+		return
+	end
+	local a = db.actor
+	if not a then
+		return
+	end
+	local t = h.hit_type
+	if t == hit.telepatic then
+		-- (logged: the controller clip's HUD rings a call on each)
+		portal_mod.trace(string.format("ARMOR psi %.3f -> 0 t=%d", h.power, time_global()))
+		h.ignore_hit = true
+		return
+	end
+	if t == hit.burn then
+		-- fire (a flame poltergeist, a Burner, a campfire) does nothing to the metal (user 2026-11-18 on X-18: "burning
+		-- noises - the Terminator doesn't care about that fire, only lava would get it"): ignored here, before the
+		-- engine's CActor::Hit plays the actor's pain sound for the hit type (immunities come after the sound)
+		portal_mod.trace(string.format("ARMOR burn %.3f -> 0 t=%d", h.power, time_global()))
+		h.ignore_hit = true
+		return
+	end
+	if t == hit.shock then
+		charge = charge + h.power
+		local who = h.who_id and level.object_by_id(h.who_id)
+		portal_mod.trace(string.format("ARMOR shock %.3f -> 0 charge %.3f from %s health %.4f t=%d", h.power, charge,
+			who and who:name() or "?", a.health, time_global()))
+		h.ignore_hit = true
+		return
+	end
+	-- squeezed by a man (case_path_03: a soldier walked into it in a narrow alley by a fence, the engine's character
+	-- controllers pushed it up and its own "collision" took 0.3 and then the rest of its health in 0.13 s - a robot
+	-- killed by a bump): the actor's own hit while a living creature stands within 1.4 m is no fall - ignored, logged
+	if h.who_id == a:id() and (not h.weapon_id or h.weapon_id == a:id() or h.weapon_id == 65535) then
+		local o = someone_close(a, 1.4)
+		portal_mod.trace(string.format("ARMOR self type %s %.3f%s health %.4f t=%d", tostring(t), h.power,
+			o and (" - crushed by " .. o:name() .. ": ignored") or "", a.health, time_global()))
+		if o then
+			h.ignore_hit = true
+		end
+		return
+	end
+	if t ~= hit.fire_wound and t ~= hit.wound and t ~= hit.strike then
+		return                               -- explosions, anomalies, radiation: in full
+	end
+	local wpn = h.weapon_id and level.object_by_id(h.weapon_id)
+	local who = h.who_id and level.object_by_id(h.who_id)
+	local k
+	if t == hit.fire_wound then
+		if wpn and has(wpn:section(), FULL_WEAPONS) then
+			return                           -- a Gauss slug, fragments, a barrel
+		end
+		k = K_BULLET
+	else
+		if h.who_id == h.weapon_id and h.who_id == a:id() then
+			return                           -- its own collision
+		end
+		if not who or not (IsStalker(who) or IsMonster(who)) then
+			return                           -- an anomaly, a thrown object
+		end
+		if IsMonster(who) and has(who:section(), STRONG) then
+			return                           -- the pseudogiant
+		end
+		k = K_MELEE
+	end
+	local p0 = h.power
+	h.power = p0 * k
+	h.impulse = h.impulse * K_IMPULSE
+	absorbed = absorbed + p0 - h.power
+	taken = taken + h.power
+	local suit = a:item_in_slot(6)
+	if t == hit.fire_wound then
+		bullets = bullets + 1
+		sparks(a, h)
+		if suit then
+			suit:set_condition(math.max(0, suit:condition() - p0 * K_SUIT))
+		end
+	end
+	portal_mod.trace(string.format("ARMOR %s %.3f -> %.3f from %s (%s) bone %d health %.4f suit %.3f",
+		t == hit.fire_wound and "bullet" or "blow", p0, h.power, who and who:name() or "?", wpn and wpn:section() or "?",
+		h.bone_id or -1, a.health, suit and suit:condition() or -1))
+end
+
+-- No weight limit (user 2026-11-16: "remove the weight limit for the terminator"): with the switch on the actor carries
+-- any load and never slows down - the inventory's max weight and the walk weight (actor.ltx max_item_mass 50,
+-- max_walk_weight 60) go to NO_LIMIT; switched off, back to the configs' values. Looked at twice a second.
+NO_LIMIT = 100000
+local weight_on, weight_next = nil, 0
+
+local function weight_cfg()
+	local ini = system_ini()
+	return ini:r_float("actor", "max_item_mass"), ini:r_float("actor_condition", "max_walk_weight")
+end
+
+function update()
+	local a = db.actor
+	if not a or time_global() < weight_next then
+		return
+	end
+	weight_next = time_global() + 500
+	local want = not mod_manager or mod_manager.enabled("t800_armor")
+	if want ~= weight_on then
+		local m, w = NO_LIMIT, NO_LIMIT
+		if not want then
+			m, w = weight_cfg()
+		end
+		a:set_max_weight(m)
+		a:set_max_walk_weight(w)
+		weight_on = want
+		portal_mod.trace(string.format("ARMOR weight limit %s: max %.0f, walk %.0f", want and "off" or "back", m, w))
+	end
+end
+
+function reset()
+	weight_on, weight_next = nil, 0
+end

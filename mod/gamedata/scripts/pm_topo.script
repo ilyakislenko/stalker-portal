@@ -1,0 +1,171 @@
+-- Lab scenario "topo": a high still camera over NII Agroprom for the topographic grid effect (the grid and the
+-- flight arrows are drawn in post, projected with the camera logged here onto the level's height map).
+--   topo:recon - the height map of the whole level (static geometry, rays from above) -> $app_data_root$/topo_height.txt,
+--                then a screenshot from each candidate pose (POSES) -> _lab screenshots + "TOPO view" log lines
+--   topo       - the take: the camera holds POSES[TAKE] for HOLD ms (recorded), its exact pose and projection go to
+--                $app_data_root$/topo_cam.txt, plus a screenshot for checking the projection
+-- The level is lit at 13:00 with the fog pushed out (pm_cinema).
+
+local M = vector():set(64, 0, -70)                      -- between the actor's start (east road) and the hatch yard
+local POSES = {
+	S = { 0, 150, -170 },
+	N = { 0, 150, 170 },
+	SE = { 140, 220, -140 },
+	SW = { -120, 160, -160 },
+	TOP = { 0, 330, -60 },
+}
+local TAKE = "SE"
+local HOLD = 16000
+local HF = { x0 = -272, z0 = -362, x1 = 336, z1 = 220, step = 2, top = 220 }
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("TOPO " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.3f, %.3f, %.3f)", p.x, p.y, p.z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function app_file(name)
+	return getFS():update_path("$app_data_root$", name)
+end
+
+local function screenshot()
+	local dik = bind_to_dik(key_bindings.kSCREENSHOT)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+end
+
+local function pose(name)
+	local o = POSES[name]
+	local p = v3(M.x + o[1], M.y + o[2], M.z + o[3])
+	return p, vector():sub(M, p)
+end
+
+local function hold(p, d)
+	st.tick = function()
+		level.cine_cam(p, d, 0)
+	end
+end
+
+-- heights of the static geometry on a grid, rows of z (south to north), each row x west to east; -999 = no hit
+local function height_map()
+	local f = io.open(app_file("topo_height.txt"), "w")
+	local nx = math.floor((HF.x1 - HF.x0) / HF.step) + 1
+	local nz = math.floor((HF.z1 - HF.z0) / HF.step) + 1
+	f:write(string.format("%g %g %g %d %d\n", HF.x0, HF.z0, HF.step, nx, nz))
+	local down = v3(0, -1, 0)
+	local t0 = time_global()
+	for j = 0, nz - 1 do
+		local z = HF.z0 + j * HF.step
+		local row = {}
+		for i = 0, nx - 1 do
+			local x = HF.x0 + i * HF.step
+			local rq = level.ray_query(v3(x, HF.top, z), down, HF.top + 150, rq_target.rqtStatic, db.actor)
+			row[i + 1] = rq.result and string.format("%.2f", HF.top - rq.range) or "-999"
+		end
+		f:write(table.concat(row, " "), "\n")
+		if j % 4 == 3 then
+			coroutine.yield()
+		end
+	end
+	f:close()
+	trace("height map %dx%d written in %d ms", nx, nz, time_global() - t0)
+end
+
+local function recon()
+	height_map()
+	for _, name in ipairs({ "S", "N", "SE", "SW", "TOP" }) do
+		local p, d = pose(name)
+		hold(p, d)
+		wait(2500)
+		screenshot()
+		trace("view %s from %s dir %s fov %.3f aspect %.4f", name, vs(p), vs(device().cam_dir), device().fov, device().aspect_ratio)
+		wait(800)
+	end
+end
+
+local function take()
+	local p, d = pose(TAKE)
+	hold(p, d)
+	wait(1500)
+	local c, dir = device().cam_pos, device().cam_dir
+	local f = io.open(app_file("topo_cam.txt"), "w")
+	f:write(string.format("pose %s\npos %.4f %.4f %.4f\ndir %.6f %.6f %.6f\nfov %.4f\naspect %.6f\nres %d %d\n", TAKE,
+		c.x, c.y, c.z, dir.x, dir.y, dir.z, device().fov, device().aspect_ratio, device().width, device().height))
+	f:close()
+	trace("take %s cam %s dir %s fov %.3f aspect %.4f", TAKE, vs(c), vs(dir), device().fov, device().aspect_ratio)
+	screenshot()
+	trace("mark hold_start t=%d", time_global())
+	wait(HOLD)
+	trace("mark hold_end t=%d", time_global())
+end
+
+local function run()
+	get_console():execute("g_god on")
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	level.hide_indicators()
+	pm_bar_test.clear_monsters()
+	pm_cinema.set_hour(13)
+	st.air = 1000                                        -- the fog pushed far out (clear air)
+	wait(1500)
+	local mode = (portal_mod.setting("autotest") or ""):match(":(.+)$") or "take"
+	trace("level %s mode %s actor %s", level.name(), mode, vs(db.actor:position()))
+	if mode == "recon" then
+		recon()
+	else
+		take()
+	end
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { t = now + 4000 }
+		portal_mod.trace("AUTOTEST armed (topo) level " .. level.name())
+		return
+	end
+	if st.air then
+		pm_cinema.clear_air(st.air)
+	end
+	if st.tick then
+		st.tick()
+	end
+	if st.done or now < st.t then
+		return
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		st.tick = nil
+		level.cine_cam_off()
+		level.show_indicators()
+		get_console():execute("hud_draw 1")
+		get_console():execute("hud_crosshair 1")
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT DONE (topo)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

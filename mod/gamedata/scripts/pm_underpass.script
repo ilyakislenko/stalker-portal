@@ -1,0 +1,180 @@
+-- Lab scenario "underpass": the camera goes down through the ground at NII Agroprom into the underground (the
+-- underground level shares the surface's coordinates at the hatches, so one vertical line runs through both).
+--   underpass:recon - screenshots and ray measurements at each hatch, then through hatch 02 into the underground and
+--                     the same down there (no recording needed; _lab screenshots + UNDERPASS log lines)
+--   underpass       - the take: a drone shot down onto the hatch and into it (surface), the level change, the camera
+--                     out of the shaft's top down to the Marked One's eyes, then first person walking the tunnel.
+-- Logs "UNDERPASS cam t x y z" every frame of each camera move: the post seam is matched on them.
+
+local UP = vector():set(0, 1, 0)
+local DOWN = vector():set(0, -1, 0)
+local HATCH = {
+	["02"] = { -130.19, -2.91, -139.17, to = { -129.05, -3.96, -139.81 } },
+	["03"] = { -105.93, -2.59, -143.63, to = { -105.66, -3.97, -143.48 } },
+	["05"] = { -76.89, -1.55, 12.66, to = { -38.98, -3.9, 38.02 } },
+}
+local USE = "02"
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("UNDERPASS " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function ray(from, dir, far)
+	local rq = level.ray_query(from, dir, far, rq_target.rqtStatic, db.actor)
+	return rq.result and rq.range or -1
+end
+
+local function shot(tag, from, at)
+	local d = vector():sub(at, from)
+	if d:magnitude() < 0.01 then
+		d = v3(0, -1, 0.001)
+	end
+	level.cine_cam(from, d, 0)
+	wait(1500)
+	local dik = bind_to_dik(key_bindings.kSCREENSHOT)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+	trace("view %s from %s at %s", tag, vs(from), vs(at))
+	wait(700)
+end
+
+local function around(p, tag)
+	local out = {}
+	for k = 0, 7 do
+		local a = k * math.pi / 4
+		table.insert(out, string.format("%.1f", ray(p, v3(math.sin(a), 0, math.cos(a)), 40)))
+	end
+	trace("%s at %s: up %.2f, down %.2f, sides(N..) %s", tag, vs(p), ray(p, UP, 60), ray(p, DOWN, 60), table.concat(out, " "))
+end
+
+---------------------------------------------------------------------------------------------------- recon
+local function recon_surface()
+	for _, k in ipairs({ "02", "03", "05" }) do
+		local h = HATCH[k]
+		local p = v3(h[1], h[2], h[3])
+		local top = v3(p.x, p.y + 40, p.z)
+		local gy = top.y - ray(top, DOWN, 80)
+		trace("hatch %s changer %s, first hit from 40 m up at y %.2f", k, vs(p), gy)
+		around(v3(p.x, p.y + 0.5, p.z), "hatch " .. k .. " bottom")
+		around(v3(p.x, gy + 1.7, p.z), "hatch " .. k .. " eye")
+		shot("hatch " .. k .. " wide", v3(p.x + 18, gy + 22, p.z + 18), p)
+		shot("hatch " .. k .. " above", v3(p.x, gy + 10, p.z + 0.05), p)
+		shot("hatch " .. k .. " beside", v3(p.x + 3, gy + 1.7, p.z + 3), v3(p.x, p.y, p.z))
+	end
+	level.cine_cam_off()
+	-- into the underground through the hatch's level changer
+	local h = HATCH[USE]
+	trace("into changer %s", USE)
+	db.actor:set_actor_position(v3(h[1], h[2] + 0.3, h[3]), false)
+	wait(20000)
+	trace("still here after 20 s: trying jump_to_level")
+	get_console():execute("jump_to_level l03u_agr_underground")
+	wait(20000)
+end
+
+local function recon_under()
+	local a = db.actor
+	local p = a:position()
+	trace("underground: actor at %s, dir %s", vs(p), vs(a:direction()))
+	around(v3(p.x, p.y + 1.7, p.z), "arrival eye")
+	for _, k in ipairs({ "02", "03" }) do
+		local t = HATCH[k].to
+		around(v3(t[1], t[2] + 1.7, t[3]), "hatch " .. k .. " arrival")
+		local hs = HATCH[k]
+		around(v3(hs[1], hs[2] + 2.5, hs[3]), "hatch " .. k .. " shaft")
+	end
+	get_console():execute("hud_draw 0")
+	local e = v3(p.x, p.y + 1.7, p.z)
+	local f = a:direction()
+	shot("under forward", e, v3(e.x + f.x * 5, e.y, e.z + f.z * 5))
+	shot("under back", e, v3(e.x - f.x * 5, e.y, e.z - f.z * 5))
+	shot("under up", v3(e.x, e.y - 0.5, e.z), v3(e.x + 0.05, e.y + 5, e.z))
+	shot("under down from 3 m", v3(e.x, e.y + 1.3, e.z), v3(e.x + 0.3, p.y, e.z))
+	shot("under side", v3(e.x + 2.5, e.y + 0.3, e.z + 2.5), e)
+	level.cine_cam_off()
+	get_console():execute("hud_draw 1")
+end
+
+---------------------------------------------------------------------------------------------------- runner
+local function run()
+	get_console():execute("g_god on")
+	pm_bar_test.clear_monsters()
+	wait(500)
+	local mode = (portal_mod.setting("autotest") or ""):match(":(.+)$") or "take"
+	trace("level %s mode %s actor %s", level.name(), mode, vs(db.actor:position()))
+	if level.name() == "l03_agroprom" then
+		pm_cinema.set_hour(13)
+		st.air = true
+		wait(1000)
+		if mode == "recon" then
+			recon_surface()
+		else
+			pm_underpass_take.surface(st)
+		end
+	elseif level.name() == "l03u_agr_underground" then
+		if mode == "recon" then
+			recon_under()
+		else
+			pm_underpass_take.under(st)
+		end
+	else
+		error("not on Agroprom: " .. level.name())
+	end
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { t = now + 4000, prev = now }
+		portal_mod.trace("AUTOTEST armed (underpass) level " .. level.name())
+		return
+	end
+	local dt = (now - st.prev) / 1000
+	st.prev = now
+	if st.air then
+		pm_cinema.clear_air()
+	end
+	if st.tick then
+		st.tick(dt)
+	end
+	if st.done or now < st.t then
+		return
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		st.tick = nil
+		if level.cine_cam_off then
+			level.cine_cam_off()
+		end
+		get_console():execute("hud_draw 1")
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT DONE (underpass)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

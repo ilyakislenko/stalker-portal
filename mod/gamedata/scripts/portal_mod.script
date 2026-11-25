@@ -44,12 +44,22 @@ function give(section)
 	alife():create(section, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
 end
 
+-- every incoming hit on the actor, before the engine applies it: the long fall boots, then the T-800 armour
+function on_before_hit(h)
+	pm_boots.on_before_hit(h)
+	pm_armor.on_before_hit(h)
+end
+
 function on_actor_reinit(binder)
 	local actor = binder.object
-	actor:set_callback(callback.entity_alive_before_hit, pm_boots.on_before_hit)
+	actor:set_callback(callback.entity_alive_before_hit, on_before_hit)
 	actor:set_callback(callback.on_actor_land, pm_boots.on_land)
 	actor:set_callback(callback.on_key_press, on_key_press)
+	actor:set_callback(callback.on_key_release, on_key_release)
 	kit_checked = false
+	pm_doors.reset()
+	pm_dual.reset()
+	pm_armor.reset()
 	-- a new game or a loaded save starts with no portals; the engine must not keep the ones from before
 	if level.portal_clear then
 		level.portal_clear(0)
@@ -62,6 +72,7 @@ function on_actor_destroy(actor)
 	actor:set_callback(callback.entity_alive_before_hit, nil)
 	actor:set_callback(callback.on_actor_land, nil)
 	actor:set_callback(callback.on_key_press, nil)
+	actor:set_callback(callback.on_key_release, nil)
 end
 
 local SCENARIOS = { boots = "pm_test", gallery = "pm_gallery", portals = "pm_portal_test", gun = "pm_gun_test", bar = "pm_bar_test", npc = "pm_npc_test", walk = "pm_walk_test", mods = "pm_mods_test", mirror = "pm_mirror_test", stutter = "pm_stutter_test" }
@@ -95,6 +106,23 @@ local function issue_kit()
 	end
 end
 
+-- F5 (dev mode): something to shoot with - the RPG-7, the RG-6 "Bulldog", the M134 minigun, grenades
+local ARSENAL = {
+	{ "wpn_rpg7", 1 }, { "ammo_og-7b", 30 },
+	{ "wpn_rg-6", 1 }, { "ammo_vog-25", 60 },
+	{ "wpn_m134", 1 }, { "ammo_m134", 6 },
+	{ "grenade_f1", 15 }, { "grenade_rgd5", 15 },
+}
+function arsenal()
+	for _, it in ipairs(ARSENAL) do
+		for i = 1, it[2] do
+			give(it[1])
+		end
+	end
+	news("Arsenal: RPG-7 + 30 rockets, RG-6 Bulldog + 60 VOG-25, M134 minigun + 3000 rounds, 15 F-1, 15 RGD-5. Load each with R.")
+	trace("arsenal given")
+end
+
 -- My Mods switched something on: hand out what is now due
 function kit_recheck()
 	kit_checked = false
@@ -102,10 +130,15 @@ end
 
 function on_update(delta)
 	pm_portals.update(delta)
+	pm_esp.update() -- the wallhack overlay's export, only with $app_data_root$/esp_on
+	pm_doors.update()
+	pm_dual.update()
+	pm_armor.update() -- the T-800: no weight limit
+	pm_minigun.update() -- the M134's barrels spin while it fires
 	issue_kit()
 	local scenario = setting("autotest")
 	if scenario then
-		_G[SCENARIOS[scenario] or "pm_test"].update()
+		_G[SCENARIOS[scenario] or SCENARIOS[scenario:match("^[^:]+")] or "pm_test"].update() -- "cine:loop,juggle": a scenario and its part
 	end
 end
 
@@ -117,8 +150,14 @@ function finish_autotest()
 	end
 end
 
+function on_key_release(dik, bind)
+	pm_dual.on_key_release(dik, bind)
+end
+
 function on_key_press(dik, bind)
 	pm_portals.on_key_press(dik, bind)
+	pm_doors.on_key_press(dik, bind)
+	pm_dual.on_key_press(dik, bind)
 	if not setting("dev") then
 		return
 	end
@@ -130,5 +169,7 @@ function on_key_press(dik, bind)
 		news("Long fall boots received. Put them on your belt.")
 	elseif dik == DIK_keys.DIK_F10 then
 		pm_test.drop(12)
+	elseif dik == DIK_keys.DIK_F5 then
+		arsenal()
 	end
 end

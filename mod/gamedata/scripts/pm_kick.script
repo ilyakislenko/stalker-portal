@@ -1,0 +1,312 @@
+-- Lab scenario "kick": the robot gag at the very start of the game - Sidorovich's bunker door is locked while he
+-- talks the newcomer through it, and the Marked One (a robot here) kicks it off its hinges instead of listening. The
+-- leg is a 3D render put in post; the game gives the door flying and the camera standing still for the composite.
+--   kick:recon - the door, its joint and elements, where the actor and Sidorovich stand, screenshots (log KICK lines)
+--   kick       - the take: stand before the door a beat, the kick lands at KICK_AT (log "KICK mark hit t=..."), the
+--                leaf torn off its hinge (E25 joint:deactivate) and thrown out, the camera holds, then walks out.
+-- Save: "all" (the game's start, in the bunker, the door locked until esc_trader_can_leave).
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("KICK " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function screenshot(tag)
+	local dik = bind_to_dik(key_bindings.kSCREENSHOT)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+	trace("screenshot %s", tag)
+end
+
+-- the door: the nearest ph_door (an object with a physics shell and a joint named "door") within 25 m
+local function find_door()
+	local best, bd = nil, 1e9
+	local a = db.actor:position()
+	level.iterate_nearest(a, 25, function(o)
+		local name = o:name()
+		local sh = o:get_physics_shell()
+		local j = sh and sh:get_joint_by_bone_name("door")
+		local d = o:position():distance_to(a)
+		if j then
+			trace("door candidate %s sec %s at %s, %.1f m", name, o:section(), vs(o:position()), d)
+			if string.find(name, "trader") or d < bd then
+				best, bd = o, string.find(name, "trader") and -1 or d
+			end
+		end
+		return false
+	end)
+	return best
+end
+
+local function describe(door)
+	local sh = door:get_physics_shell()
+	trace("door %s: elements %d, joints %d, breakable %s", door:name(), sh:get_elements_number(), sh:get_joints_number(), tostring(sh:is_breakable()))
+	for i = 0, sh:get_elements_number() - 1 do
+		local e = sh:get_element_by_order(i)
+		local m = e:global_transform()
+		trace("  element %d mass %.1f fixed %s at %s", i, e:get_mass(), tostring(e:is_fixed()), vs(m.c))
+	end
+	for i = 0, sh:get_joints_number() - 1 do
+		local j = sh:get_joint_by_order(i)
+		local lo, hi = j:get_limits(0, 0, 0)
+		local an, ax = vector(), vector()
+		j:get_anchor(an)
+		j:get_axis_dir(0, ax)
+		trace("  joint %d bone %d axes %d anchor %s axis %s limits %.2f..%.2f angle %.2f", i, j:get_bone_id(), j:get_axes_number(),
+			vs(an), vs(ax), lo, hi, j:get_axis_angle(90))
+	end
+	local s = db.storage[door:id()]
+	trace("  logic section %s, esc_trader_can_leave %s", tostring(s and s.active_section), tostring(has_alife_info("esc_trader_can_leave")))
+end
+
+local function find_trader()
+	local t
+	level.iterate_nearest(db.actor:position(), 25, function(o)
+		-- (Sidorovich is a trader, not a stalker: IsStalker misses him)
+		if o:clsid() == clsid.trader or o:clsid() == clsid.script_trader then
+			t = o
+		end
+		return false
+	end)
+	return t
+end
+
+-- the view: yaw = atan2(dx, dz), pitch > 0 looks up (the actor camera, as the bot's hands set it)
+local function look(yaw, pitch)
+	db.actor:set_actor_direction(yaw)
+	local c = actor_camera(0)
+	c.yaw = yaw
+	c.pitch = -pitch
+end
+
+local function yaw_pitch_to(p)
+	local e = device().cam_pos
+	local d = vector():sub(p, e)
+	return math.atan2(d.x, d.z), math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+end
+
+local function face(p)
+	look(yaw_pitch_to(p))
+end
+
+---------------------------------------------------------------------------------------------------- recon
+local function recon()
+	local a = db.actor
+	for k = 1, 6 do -- (the game's start comes up out of black: when does the picture show, is a talk open)
+		trace("t+%d s: talking %s", k * 3, tostring(a:is_talking()))
+		screenshot("wait " .. k)
+		wait(3000)
+	end
+	trace("actor at %s dir %s level %s", vs(a:position()), vs(device().cam_dir), level.name())
+	local tr = find_trader()
+	trace("trader %s at %s", tr and tr:name() or "none", tr and vs(tr:position()) or "-")
+	local door = find_door()
+	if not door then
+		error("no door")
+	end
+	describe(door)
+	screenshot("start view")
+	wait(800)
+	face(door:position())
+	wait(1500)
+	screenshot("facing the door")
+	wait(800)
+	-- the leaf's middle and the way out
+	local sh = door:get_physics_shell()
+	local leaf = sh:get_element_by_bone_name("door")
+	local lm = leaf:global_transform()
+	trace("leaf at %s, cam %s dir %s fov %.1f", vs(lm.c), vs(device().cam_pos), vs(device().cam_dir), device().fov)
+	if tr then
+		face(tr:position())
+		wait(1500)
+		screenshot("facing Sidorovich")
+		wait(800)
+	end
+end
+
+---------------------------------------------------------------------------------------------------- the take
+local START_AFTER = 8.0    -- s after the load: the game's start has come up out of black and the task text is gone
+local HOLD_SID = 6.0       -- s looking at Sidorovich talking (the post's HUD marks his face: time to read it)
+local TURN = 0.9           -- s for the turn round to the door
+local KICK_AT = 2.0        -- s after the turn: the leg's impact (the HUD locks on the door first; the post puts the leg's contact on "mark hit")
+local AIM_DOWN = 0.25      -- m below the door's middle: where the view rests (the kick lands there)
+local THROW = 700          -- force per kg on the leaf along the look, applied PUSH_FRAMES frames (120 x 4 gave 3.7 m/s)
+local LIFT = 0.2           -- x THROW up
+local SPEED = 9.0          -- m/s along the look: the push stops there
+local PUSH_MAX = 0.15      -- s
+local CLEAR = 0.9          -- m out of the doorway along the look: the leaf collides with the world from there
+local HOLD_AFTER = 4.0     -- s watching it fly
+
+local function ease(x)
+	x = math.min(1, math.max(0, x))
+	return x * x * (3 - 2 * x)
+end
+
+local function cam_line(tag)
+	local c, d = device().cam_pos, device().cam_dir
+	trace("cam %s t=%d pos %s dir (%.4f, %.4f, %.4f) fov %.2f aspect %.4f", tag, time_global(), vs(c), d.x, d.y, d.z, device().fov, device().aspect_ratio)
+end
+
+local function take()
+	local door = find_door()
+	if not door then
+		error("no door")
+	end
+	describe(door)
+	local sh = door:get_physics_shell()
+	local leaf = sh:get_element_by_bone_name("door")
+	local joint = sh:get_joint_by_bone_name("door")
+	local c = door:center()
+	trace("door center %s radius %.2f, actor %s", vs(c), door:radius(), vs(db.actor:position()))
+	local lm0 = leaf:global_transform()
+	trace("leaf0 i %s j %s k %s c %s", vs(lm0.i), vs(lm0.j), vs(lm0.k), vs(lm0.c))
+	-- every frame for the post's HUD: the camera, Sidorovich's head, the leaf's transform
+	local tr = find_trader()
+	st.rec = function()
+		local cp, cd = device().cam_pos, device().cam_dir
+		local h = tr and tr:bone_position("bip01_head") or v3(0, 0, 0)
+		local m = leaf:global_transform()
+		trace("F %d %.4f %.4f %.4f %.5f %.5f %.5f %.3f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
+			time_global(), cp.x, cp.y, cp.z, cd.x, cd.y, cd.z, device().fov, h.x, h.y, h.z,
+			m.i.x, m.i.y, m.i.z, m.j.x, m.j.y, m.j.z, m.k.x, m.k.y, m.k.z, m.c.x, m.c.y, m.c.z)
+	end
+	while time_global() < st.t0 + START_AFTER * 1000 do
+		coroutine.yield()
+	end
+	door:set_tip_text("")     -- (no "door locked" tip under the crosshair)
+	-- Sidorovich: the view as the save has it, level
+	local y0 = actor_camera(0).yaw
+	look(y0, 0)
+	local t0 = time_global()
+	trace("mark start t=%d", t0)
+	cam_line("sid")
+	wait(HOLD_SID * 1000)
+	-- the turn round: the robot's head, smooth in, smooth out
+	local target = v3(c.x, c.y - AIM_DOWN, c.z)
+	local y1, p1 = yaw_pitch_to(target)
+	local dy = y1 - y0
+	while dy > math.pi do dy = dy - 2 * math.pi end
+	while dy < -math.pi do dy = dy + 2 * math.pi end
+	trace("mark turn t=%d (%.0f deg)", time_global(), math.deg(dy))
+	local ts = time_global()
+	while true do
+		door:set_tip_text("")
+		local k = ease((time_global() - ts) / (TURN * 1000))
+		look(y0 + dy * k, p1 * k)
+		if k >= 1 then
+			break
+		end
+		coroutine.yield()
+	end
+	trace("mark faced t=%d", time_global())
+	cam_line("door")
+	trace("target %s", vs(target))
+	wait(KICK_AT * 1000)
+	-- the hit: the door out of its scheme's hands, off the hinge, thrown along the look and a little up
+	local s = db.storage[door:id()]
+	if s then
+		s.active_scheme = nil
+		s.active_section = nil
+	end
+	joint:deactivate()
+	-- a door's shell ignores the static world (it hangs in its frame); free now, it must hit walls and floor: unfreeze
+	-- releases every element and turns static collision on, then the frame is fixed back in place
+	-- (a door's shell ignores the static world: it hangs in its frame. kick_02/04: with the world on at once the leaf
+	-- stuck in the doorway; so it leaves the doorway still ignoring the world, and once CLEAR m out, unfreeze turns the
+	-- static world on - it releases every element, so the frame is fixed back the same frame)
+	local p0 = leaf:global_transform().c
+	trace("mark hit t=%d (joint active %s)", time_global(), tostring(joint:is_active()))
+	local d = device().cam_dir
+	local out = v3(d.x, 0, d.z)
+	out:normalize()
+	local m = leaf:get_mass()
+	local vel = vector()
+	-- (the engine cuts a force to a velocity change per physics step, so one shove does little: push frame by frame
+	-- until the leaf goes SPEED m/s along the look, PUSH_MAX s at most)
+	local tp = time_global()
+	local k = 0
+	while time_global() - tp < PUSH_MAX * 1000 do
+		leaf:get_linear_vel(vel)
+		if vel.x * out.x + vel.z * out.z >= SPEED then
+			break
+		end
+		leaf:apply_force(out.x * THROW * m, (LIFT * THROW + 9.8) * m, out.z * THROW * m)
+		k = k + 1
+		coroutine.yield()
+	end
+	leaf:get_linear_vel(vel)
+	trace("pushed %d frames in %d ms, vel %s", k, time_global() - tp, vs(vel))
+	local tl = time_global()
+	local on = false
+	while time_global() - tl < HOLD_AFTER * 1000 do
+		look(y1, p1)
+		local pc = leaf:global_transform().c
+		if not on and ((pc.x - p0.x) * out.x + (pc.z - p0.z) * out.z > CLEAR or time_global() - tl > 600) then
+			sh:unfreeze()
+			sh:get_element_by_order(0):fix()
+			on = true
+			trace("world on t=%d at %s", time_global() - tl, vs(pc))
+		end
+		leaf:get_linear_vel(vel)
+		trace("leaf t=%d at %s vel %s", time_global() - tl, vs(leaf:global_transform().c), vs(vel))
+		coroutine.yield()
+	end
+	st.rec = nil
+	trace("mark end t=%d", time_global())
+end
+
+local function run()
+	local part = (portal_mod.setting("autotest") or ""):match(":(.*)$")
+	if part == "recon" then
+		recon()
+	else
+		take()
+	end
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { t = now + 1000, t0 = now }
+		trace("level %s", level.name())
+		portal_mod.trace("AUTOTEST armed (kick) level " .. level.name())
+		return
+	end
+	if st.done or now < st.t then
+		return
+	end
+	if st.rec then
+		st.rec()
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT DONE (kick)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

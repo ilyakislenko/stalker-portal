@@ -1,0 +1,1357 @@
+-- Lab scenario "wolf": the robot gag in the rookies' village - the robot (the Marked One) puts its hand on Wolf's
+-- shoulder, its HUD reads "required: suit, AKS-74U", Wolf puts his hands up; cut: the robot in Wolf's suit with his
+-- rifle walks off to the car park, Wolf behind it in a rookie's jacket, hands still up. The hand is a 3D render put
+-- in post; the game gives Wolf, the camera and the third-person shot.
+--   wolf:recon - where Wolf stands, his look, gear and bones; his hands-up animation; the actor in Wolf's suit seen
+--                through the cine camera (E21); Wolf's look changed to a rookie's; screenshots (log WOLF lines)
+-- Save: "all" (the game's start: Wolf is at the village)
+
+local st = nil
+local NOVICE = "actors\\novice\\green_stalker_2"
+
+local function trace(fmt, ...)
+	portal_mod.trace("WOLF " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function screenshot(tag)
+	local dik = bind_to_dik(key_bindings.kSCREENSHOT)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+	trace("screenshot %s", tag)
+end
+
+local function look_at(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+local BONES = { "bip01_head", "bip01_neck", "bip01_spine2", "bip01_r_clavicle", "bip01_l_clavicle", "bip01_r_upperarm", "bip01_l_upperarm" }
+
+local function bones(o, tag)
+	for _, b in ipairs(BONES) do
+		local ok, p = pcall(function() return o:bone_position(b) end)
+		trace("  %s bone %s %s", tag, b, ok and vs(p) or "-")
+	end
+end
+
+local function wolf_obj()
+	local se = alife():object("esc_wolf")
+	if not se then
+		return nil, nil
+	end
+	return level.object_by_id(se.id), se
+end
+
+local function describe(w)
+	trace("wolf id %d at %s dir %s visual %s community %s health %.2f alive %s", w:id(), vs(w:position()), vs(w:direction()),
+		tostring(w:get_visual_name()), w:character_community(), w.health, tostring(w:alive()))
+	local ai = w:active_item()
+	trace("  active item %s", ai and ai:section() or "none")
+	w:iterate_inventory(function(_, it)
+		trace("  item %s id %d", it:section(), it:id())
+	end, w)
+	local s = db.storage[w:id()]
+	trace("  scheme %s section %s", tostring(s and s.active_scheme), tostring(s and s.active_section))
+	bones(w, "wolf")
+end
+
+-- an NPC under script control playing one animation (the stalker set's own names: state_mgr_animation_list)
+local function play(w, name, ms)
+	if not w:get_script() then
+		w:script(true, script_name())
+	end
+	action(w, anim(name), look(look.point, device().cam_pos), cond(cond.time_end, ms or 100000))
+	trace("play %s", name)
+end
+
+local function cine(p, t, fov)
+	level.cine_cam(p, vector():sub(t, p), fov or 55)
+end
+
+---------------------------------------------------------------------------------------------------- recon
+local function recon()
+	local a = db.actor
+	wait(6000)
+	trace("actor at %s level %s talking %s", vs(a:position()), level.name(), tostring(a:is_talking()))
+	local w, se = wolf_obj()
+	if not se then
+		error("no esc_wolf")
+	end
+	trace("wolf server at %s online %s", vs(se.position), tostring(se.online))
+	-- next to him: the switch distance brings him online if he is not
+	local lv = level.vertex_id(se.position)
+	a:set_actor_position(level.vertex_position(lv), false)
+	wait_for(function() w = wolf_obj(); return w ~= nil end, 8000)
+	if not w then
+		error("wolf not online")
+	end
+	wait(1500)
+	describe(w)
+	-- 1.1 m in front of him, looking at his right shoulder (the robot's right hand goes on his left one: on screen the
+	-- right of the picture is his left)
+	local wd = w:direction()
+	wd.y = 0
+	wd:normalize()
+	local ap = vector():set(w:position()):add(vector():set(wd):mul(1.1))
+	a:set_actor_position(ap, false)
+	wait(500)
+	look_at(w:bone_position("bip01_neck"))
+	wait(1500)
+	trace("cam %s dir %s fov %.2f", vs(device().cam_pos), vs(device().cam_dir), device().fov)
+	bones(w, "close")
+	get_console():execute("hud_draw 0")
+	screenshot("close")
+	wait(1000)
+	-- his hands up
+	play(w, "hand_up_0")
+	wait(2500)
+	bones(w, "handsup")
+	screenshot("hands up")
+	wait(1000)
+	-- the actor in his suit, seen from outside
+	alife():create("pm_wolf_outfit", a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	local suit
+	wait_for(function() suit = a:object("pm_wolf_outfit"); return suit ~= nil end, 3000)
+	trace("suit %s", tostring(suit and suit:id()))
+	if suit then
+		local old = a:item_in_slot(6)
+		if old and old:id() ~= suit:id() then
+			a:move_to_ruck(old)
+		end
+		a:move_to_slot(suit, false)
+		wait(800)
+		trace("actor visual %s, outfit %s", tostring(a:get_visual_name()), tostring(a:item_in_slot(6) and a:item_in_slot(6):section()))
+	end
+	local ac = vector():set(a:position()):add(v3(0, 1.3, 0))
+	local side = vector():crossproduct(wd, v3(0, 1, 0))
+	cine(vector():set(ac):add(vector():set(side):mul(3.0)):add(v3(0, 0.3, 0)), w:bone_position("bip01_spine2"):add(ac):mul(0.5))
+	wait(800)
+	screenshot("side, both")
+	cine(vector():set(ac):add(vector():set(wd):mul(3.0)):add(v3(0, 0.2, 0)), ac)
+	wait(800)
+	screenshot("actor front")
+	cine(vector():set(ac):sub(vector():set(wd):mul(3.0)):add(v3(0, 0.6, 0)), ac)
+	wait(800)
+	screenshot("actor back, wolf behind")
+	-- Wolf's look changed to a rookie's: the server object's visual, then offline and back online
+	w:script(false, script_name())
+	local id = w:id()
+	se = alife():object(id)
+	se.visual_name = NOVICE
+	alife():set_switch_online(id, false)
+	alife():set_switch_offline(id, true)
+	local off = wait_for(function() return level.object_by_id(id) == nil end, 8000)
+	trace("wolf offline %s", tostring(off))
+	alife():set_switch_offline(id, false)
+	alife():set_switch_online(id, true)
+	local on = wait_for(function() return level.object_by_id(id) ~= nil end, 8000)
+	trace("wolf online again %s", tostring(on))
+	w = level.object_by_id(id)
+	if w then
+		wait(1500)
+		describe(w)
+		play(w, "hand_up_0")
+		wait(2000)
+		screenshot("wolf rookie hands up")
+	end
+	level.cine_cam_off()
+	get_console():execute("hud_draw 1")
+	wait(500)
+end
+
+---------------------------------------------------------------------------------------------------- recon 2
+local function torch(o)
+	local t
+	o:iterate_inventory(function(_, item)
+		if not t and item:is_torch() then
+			t = item
+		end
+	end, o)
+	return t and t:get_torch()
+end
+
+-- a camera spot r m from c (at height h over it) with nothing solid between it and c: the first clear of 16 bearings
+-- from a0 round
+local function clear_spot(c, r, h, a0)
+	for k = 0, 15 do
+		a = a0 + ((k % 2 == 0) and 1 or -1) * math.floor((k + 1) / 2) * math.pi / 8
+		local p = v3(c.x + math.sin(a) * r, c.y + h, c.z + math.cos(a) * r)
+		local d = vector():sub(p, c)
+		local len = d:magnitude()
+		d:normalize()
+		local rq = level.ray_query(c, d, len, rq_target.rqtStatic, db.actor)
+		if not rq.result or rq.range >= len - 0.05 then
+			return p, a
+		end
+	end
+	return v3(c.x, c.y + h + r, c.z), a0
+end
+
+local function cine_at(target, r, h, a0, tag)
+	local p, a = clear_spot(target, r, h, a0)
+	level.cine_cam(p, vector():sub(target, p), 55)
+	trace("cine %s at %s bearing %.0f", tag, vs(p), math.deg(a))
+	return a
+end
+
+local function swap_visual(id, vis)
+	local w = level.object_by_id(id)
+	if w and w:get_script() then
+		w:script(false, script_name())
+	end
+	local se = alife():object(id)
+	se.visual_name = vis
+	alife():set_switch_online(id, false)
+	alife():set_switch_offline(id, true)
+	wait_for(function() return level.object_by_id(id) == nil end, 8000)
+	alife():set_switch_offline(id, false)
+	alife():set_switch_online(id, true)
+	wait_for(function() return level.object_by_id(id) ~= nil end, 8000)
+	return level.object_by_id(id)
+end
+
+function recon2()
+	local a = db.actor
+	wait(6000)
+	local w, se = wolf_obj()
+	a:set_actor_position(level.vertex_position(level.vertex_id(se.position)), false)
+	wait_for(function() w = wolf_obj(); return w ~= nil end, 8000)
+	wait(1500)
+	local id = w:id()
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	get_console():execute("hud_crosshair_dist 0")
+	local tr = torch(a)
+	if tr then
+		tr:enable(false)
+	end
+	trace("torch %s", tr and tostring(tr.on) or "none")
+	local wd = w:direction()
+	wd.y = 0
+	wd:normalize()
+	a:set_actor_position(vector():set(w:position()):add(vector():set(wd):mul(1.1)), false)
+	wait(500)
+	look_at(w:bone_position("bip01_neck"))
+	wait(800)
+	-- the actor as the save has him (rookie's jacket, no gun in the village): standing or crouched?
+	local ac = function() return vector():set(a:position()):add(v3(0, 1.0, 0)) end
+	local yaw = math.atan2(wd.x, wd.z)
+	cine_at(ac(), 3.0, 0.3, yaw + math.pi / 2, "actor plain")
+	wait(800)
+	screenshot("actor plain")
+	-- the rookie looks for stripped Wolf: his face close up, hands up
+	local vis = { "green_stalker_1", "green_stalker_3", "green_stalker_4", "green_stalker_5", "green_stalker_6", "green_stalker_7",
+		"green_stalker_8", "green_stalker_9", "green_stalker_10", "green_stalker_11" }
+	level.cine_cam_off()
+	for _, v in ipairs(vis) do
+		w = swap_visual(id, "actors\\novice\\" .. v)
+		if w then
+			wait(600)
+			play(w, "hand_up_0")
+			wait(1200)
+			look_at(w:bone_position("bip01_head"))
+			wait(300)
+			screenshot("rookie " .. v)
+			wait(300)
+		end
+	end
+	w = swap_visual(id, NOVICE)
+	wait(800)
+	-- his rifle to the actor, out in the village (the no-weapon zone hid it on entry; it hides again only on the next entry)
+	local ak = w:object("wpn_ak74u")
+	trace("wolf ak %s", tostring(ak and ak:id()))
+	if ak then
+		w:transfer_item(ak, a)
+	end
+	local mine
+	wait_for(function() mine = a:object("wpn_ak74u"); return mine ~= nil end, 3000)
+	trace("actor ak %s", tostring(mine and mine:id()))
+	bind_stalker.restore_weapon()
+	wait(300)
+	if mine then
+		local held = a:item_in_slot(2)
+		if held and held:id() ~= mine:id() then
+			a:move_to_ruck(held)
+		end
+		a:move_to_slot(mine, false)
+		a:activate_slot(2)
+	end
+	wait(2000)
+	local ai = a:active_item()
+	trace("actor active %s, wolf active %s", ai and ai:section() or "none", w:active_item() and w:active_item():section() or "none")
+	screenshot("first person ak")
+	play(w, "hand_up_0")
+	wait(1000)
+	screenshot("wolf hands up, no ak")
+	cine_at(ac(), 3.0, 0.3, yaw + math.pi / 2, "actor ak")
+	wait(800)
+	screenshot("actor ak side")
+	cine_at(ac(), 3.5, 0.5, yaw + math.pi, "actor ak back")
+	wait(800)
+	screenshot("actor ak back")
+	level.cine_cam_off()
+	-- the car park (the bandits' place on Cordon): the smart terrains and their gulags, named
+	for i = 1, 65534 do
+		local o = alife():object(i)
+		if o and (string.find(o:name(), "fabri") or string.find(o:name(), "atp") or (o:section_name() == "smart_terrain")) then
+			trace("place %s sec %s at %s", o:name(), o:section_name(), vs(o.position))
+		end
+	end
+	get_console():execute("hud_draw 1")
+	get_console():execute("hud_crosshair 1")
+end
+
+---------------------------------------------------------------------------------------------------- the takes
+local DIST = 0.95          -- m from Wolf's body to the actor's (face to face: the robot's hand reaches his shoulder)
+local HOLD = 5.0           -- s on Wolf before his hands go up (the post's HUD reads him, the robot speaks)
+local PAT = 1.6            -- s after the hands go up: the robot's hand on his shoulder (post)
+local AFTER = 3.0          -- s after the pat
+local STRIPPED = "actors\\portal_mod\\wolf_novice"   -- a rookie's jacket with Wolf's own face (tools/head_swap.py;
+                                                   -- green_stalker_8's head is another man's)
+local ATP = v3(116.55, -6.02, -13.87) -- esc_fabrika_bandit, the car park's bandits
+
+local function common()
+	db.actor:give_info_portion("tutorial_part_15_hide_weapon") -- (the "some stalkers won't talk at gunpoint" tip)
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	local tr = torch(db.actor)
+	if tr then
+		tr:enable(false)
+	end
+end
+
+local function to_wolf()
+	local a = db.actor
+	local w, se = wolf_obj()
+	if not se then
+		error("no esc_wolf")
+	end
+	a:set_actor_position(level.vertex_position(level.vertex_id(se.position)), false)
+	wait_for(function() w = wolf_obj(); return w ~= nil end, 8000)
+	if not w then
+		error("wolf not online")
+	end
+	wait(1000)
+	return w
+end
+
+local function flat_dir(o)
+	local d = o:direction()
+	d.y = 0
+	d:normalize()
+	return d
+end
+
+-- every frame for the post: the camera, Wolf's head, neck, spine, shoulders and upper arms
+local function recorder(w)
+	local B = { "bip01_head", "bip01_neck", "bip01_spine2", "bip01_l_clavicle", "bip01_l_upperarm", "bip01_r_clavicle", "bip01_r_upperarm" }
+	return function()
+		local cp, cd = device().cam_pos, device().cam_dir
+		local s = string.format("F %d %.4f %.4f %.4f %.5f %.5f %.5f %.3f", time_global(), cp.x, cp.y, cp.z, cd.x, cd.y, cd.z, device().fov)
+		for _, b in ipairs(B) do
+			local p = w:bone_position(b)
+			s = s .. string.format(" %.4f %.4f %.4f", p.x, p.y, p.z)
+		end
+		trace(s)
+	end
+end
+
+-- he walks to his own spot and stops there by himself (taking him over mid-walk left his path running: he walked
+-- into the robot); only then the scene goes on
+local function wait_still(w)
+	local still_since, last_p = time_global(), vector():set(w:position())
+	local t_wait = time_global()
+	while time_global() - t_wait < 40000 do
+		local p = w:position()
+		if p:distance_to(last_p) > 0.05 then
+			still_since, last_p = time_global(), vector():set(p)
+		elseif time_global() - still_since > 1500 then
+			break
+		end
+		coroutine.yield()
+	end
+	trace("wolf still after %.1f s at %s", (time_global() - t_wait) / 1000, vs(w:position()))
+end
+
+-- first person: Wolf at his post, the robot face to face with him; his hands go up at "mark hands"
+function take_face()
+	local a = db.actor
+	wait(5000)
+	local w = to_wolf()
+	common()
+	wait_still(w)
+	w:script(true, script_name())
+	-- (an animation holds him in place; a look alone leaves his walker's path running. idle_2: the rifle idle)
+	local stay = function(lookp) return anim("idle_2_idle_1"), look(look.point, lookp) end
+	local m0, l0 = stay(vector():set(w:position()):add(vector():set(flat_dir(w)):mul(3)):add(v3(0, 1.6, 0)))
+	action(w, m0, l0, cond(cond.time_end, 100000))
+	wait(1200)
+	local wd = flat_dir(w)
+	local wp = vector():set(w:position())
+	a:set_actor_position(vector():set(wp):add(vector():set(wd):mul(DIST)), false)
+	wait(300)
+	m0, l0 = stay(vector():set(a:position()):add(v3(0, 1.6, 0)))
+	action(w, m0, l0, cond(cond.time_end, 100000))
+	-- the view level at his neck (the eye is 1.49 m up, his neck 1.6: looking up at him read weak); off by 3 degrees
+	-- until "mark start", when it snaps on, and off again at "mark end": two moments the post finds in the picture
+	local aim = function(off)
+		local n = w:bone_position("bip01_neck")
+		local e = device().cam_pos
+		local yaw = math.atan2(n.x - e.x, n.z - e.z) + math.rad(off or 0)
+		return v3(e.x + math.sin(yaw) * 2, e.y, e.z + math.cos(yaw) * 2)
+	end
+	look_at(aim(3))
+	wait(1500)
+	look_at(aim(3))
+	wait(200)
+	local eye = vector():set(device().cam_pos)
+	m0, l0 = stay(eye)
+	action(w, m0, l0, cond(cond.time_end, 100000))
+	trace("wolf at %s (now %s) dir %s, actor at %s, eye %s (%.2f over his feet)", vs(wp), vs(w:position()), vs(wd), vs(a:position()), vs(device().cam_pos), device().cam_pos.y - a:position().y)
+	bones(w, "start")
+	st.rec = recorder(w)
+	wait(500)
+	look_at(aim(0))
+	local t0 = time_global()
+	trace("mark start t=%d", t0)
+	wait(HOLD * 1000)
+	-- (the eye stays where it is: the view is set once; the post's camera moves are its own)
+	w:reset_action_queue() -- (action() queues: the idle's 100 s would run first)
+	action(w, anim("hand_up_0"), look(look.point, eye), cond(cond.time_end, 100000))
+	trace("mark hands t=%d", time_global())
+	wait(PAT * 1000)
+	trace("mark pat t=%d", time_global())
+	wait(AFTER * 1000)
+	look_at(aim(3))
+	trace("mark end t=%d", time_global())
+	wait(1000)
+	st.rec = nil
+end
+
+-- a bearing from p near want (radians) with nothing solid ahead for len m at chest height
+local function clear_bearing(p, want, len)
+	for k = 0, 16 do
+		local b = want + ((k % 2 == 0) and 1 or -1) * math.floor((k + 1) / 2) * math.rad(5)
+		local d = v3(math.sin(b), 0, math.cos(b))
+		local rq = level.ray_query(v3(p.x, p.y + 1.0, p.z), d, len, rq_target.rqtStatic, db.actor)
+		if not rq.result or rq.range >= len - 0.05 then
+			return b, k
+		end
+	end
+	return want, -1
+end
+
+local function keys(on, list)
+	for _, k in ipairs(list) do
+		local dik = bind_to_dik(k)
+		if on then
+			level.send_event_key_press(dik)
+		else
+			level.send_event_key_release(dik)
+		end
+	end
+end
+
+-- third person: the robot in Wolf's suit, his rifle in its hands, walks off to the car park; Wolf behind, stripped
+-- to a rookie's jacket, hands up
+local AHEAD = 7.0          -- m: the camera ahead on the way, low, the robot walking at it with Wolf behind
+local FOLLOW = 5.0         -- s behind it once it has passed
+function take_walk()
+	local a = db.actor
+	wait(5000)
+	local w = to_wolf()
+	local id = w:id()
+	common()
+	wait_still(w)
+	w = swap_visual(id, STRIPPED)
+	wait(500)
+	wait_still(w)
+	for _, sec in ipairs({ "wpn_ak74u", "wpn_pm" }) do
+		local it = w:object(sec)
+		if it then
+			w:transfer_item(it, a)
+		end
+	end
+	alife():create("pm_wolf_outfit", a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	local suit, ak
+	wait_for(function() suit, ak = a:object("pm_wolf_outfit"), a:object("wpn_ak74u"); return suit ~= nil and ak ~= nil end, 3000)
+	local old = a:item_in_slot(6)
+	if old and suit and old:id() ~= suit:id() then
+		a:move_to_ruck(old)
+	end
+	if suit then
+		a:move_to_slot(suit, false)
+	end
+	bind_stalker.restore_weapon()
+	if ak then
+		local held = a:item_in_slot(2)
+		if held and held:id() ~= ak:id() then
+			a:move_to_ruck(held)
+		end
+		a:move_to_slot(ak, false)
+		a:activate_slot(2)
+	end
+	-- the place: his own spot is a yard between sheds (no room for a camera), so the scene moves to the first open
+	-- ground on the line to the car park - the cut hides the move. Open: on the AI graph, clear for 25 m towards the
+	-- car park and AHEAD + 2 m of it for the camera, 2.5 m to each side
+	w:script(true, script_name())
+	action(w, anim("hand_up_0"), look(look.point, vector():set(w:position()):add(v3(0, 1.6, 0))), cond(cond.time_end, 100000))
+	local wp0 = vector():set(w:position())
+	local want = math.atan2(ATP.x - wp0.x, ATP.z - wp0.z)
+	local d = v3(math.sin(want), 0, math.cos(want))
+	local side = v3(d.z, 0, -d.x)
+	local function clear(o, dir, len)
+		local rq = level.ray_query(o, dir, len, rq_target.rqtStatic, db.actor)
+		return not rq.result or rq.range >= len - 0.05
+	end
+	-- (the line to the car park crosses the village's fences: the way out need not point there - near him, any
+	-- open run, the nearer him and the nearer the car park's bearing the better)
+	local start, best = nil, -1e9
+	for r = 4, 30, 2 do
+		for i = 0, 15 do
+			local a = i * math.pi / 8
+			local p = vector():set(wp0):add(v3(math.sin(a) * r, 0, math.cos(a) * r))
+			local lv = level.vertex_id(p)
+			if lv and lv < 4294967295 then
+				local g = level.vertex_position(lv)
+				if math.abs(g.y - wp0.y) < 2 then
+					local o = v3(g.x, g.y + 1.0, g.z)
+					for j = 0, 23 do
+						local b = j * math.pi / 12
+						local dd = v3(math.sin(b), 0, math.cos(b))
+						local sd = v3(dd.z, 0, -dd.x)
+						if clear(o, dd, 15) and clear(o, vector():set(dd):mul(-1), 2.5) and clear(o, sd, 1.5) and clear(o, vector():set(sd):mul(-1), 1.5) then
+							local off = math.abs(math.atan2(math.sin(b - want), math.cos(b - want)))
+							local score = -r * 0.5 - math.deg(off) * 0.05
+							if score > best then
+								best, start, d = score, g, dd
+							end
+						end
+					end
+				end
+			end
+		end
+		if start then
+			break
+		end
+	end
+	if start then
+		side = v3(d.z, 0, -d.x)
+		trace("open ground at %s, %.1f m from him, way bearing %.0f (car park %.0f)", vs(start), start:distance_to(wp0), math.deg(math.atan2(d.x, d.z)), math.deg(want))
+	end
+	if not start then
+		error("no open ground on the way")
+	end
+	-- Wolf 1.6 m behind the robot's start, facing it, hands up
+	local wpos = vector():set(start):sub(vector():set(d):mul(1.8)):add(vector():set(side):mul(0.8)) -- (beside the robot's line: it hid him)
+	local lvw = level.vertex_id(wpos)
+	if lvw and lvw < 4294967295 then
+		wpos = level.vertex_position(lvw)
+	end
+	w:set_npc_position(wpos)
+	a:set_actor_position(start, false)
+	H_look(d)
+	wait(300)
+	w:reset_action_queue()
+	action(w, anim("hand_up_0"), look(look.point, v3(start.x, start.y + 1.6, start.z)), cond(cond.time_end, 100000))
+	-- the camera ahead, low, looking back along the way at the robot's chest; then behind it as it goes
+	local camp = vector():set(start):add(vector():set(d):mul(AHEAD))
+	local lvc = level.vertex_id(camp)
+	if lvc and lvc < 4294967295 then
+		camp.y = level.vertex_position(lvc).y
+	end
+	camp.y = camp.y + 0.7 -- (low: the robot walks at it from above)
+	local chest = function() return vector():set(a:position()):add(v3(0, 1.2, 0)) end
+	level.cine_cam(camp, vector():sub(chest(), camp), 45)
+	wait(2500)
+	local tr = torch(a) -- (the suit put on lit the head torch again)
+	if tr then
+		trace("torch on %s before", tostring(tr.on))
+		if tr.on then
+			tr:switch()
+		end
+		trace("torch on %s after", tostring(tr.on))
+	end
+	trace("suit %s, active %s, actor visual %s, wolf visual %s", tostring(a:item_in_slot(6) and a:item_in_slot(6):section()),
+		tostring(a:active_item() and a:active_item():section()), tostring(a:get_visual_name()), tostring(w:get_visual_name()))
+	st.rec = function()
+		local p = a:position()
+		if w:position():distance_to(wpos) > 0.3 then
+			w:set_npc_position(wpos)
+		end
+		-- the picture's camera (the cine camera) and the robot's head and eyes: the post lights its eyes red
+		local cp, cd = device().cam_pos, device().cam_dir
+		local h, el, er = a:bone_position("bip01_head"), a:bone_position("eye_left"), a:bone_position("eye_right")
+		trace("W %d %.4f %.4f %.4f %.5f %.5f %.5f %.3f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f", time_global(),
+			cp.x, cp.y, cp.z, cd.x, cd.y, cd.z, device().fov, p.x, p.y, p.z, h.x, h.y, h.z, el.x, el.y, el.z, er.x, er.y, er.z)
+	end
+	trace("mark start t=%d", time_global())
+	wait(1000)
+	local tw = time_global()
+	trace("mark walk t=%d", tw)
+	-- the camera holds until it has passed, then turns to follow from behind
+	local cp, ct = vector():set(camp), chest()
+	local behind = false
+	local tb
+	local last = time_global()
+	while true do
+		local now = time_global()
+		local dt = (now - last) / 1000
+		last = now
+		H_look(d)
+		-- the legs: the engine's bot input (stalker-bot B13 bot_move2: forward, the walk key held), refreshed every
+		-- frame (it lapses after 300 ms); key events sent to the level did not move him
+		level.bot_move2(1, 0, false, false, false, true)
+		local c = chest()
+		local along = vector():sub(c, start):dotproduct(d)
+		if not behind and along > AHEAD - 1.2 then
+			behind, tb = true, now
+			trace("mark passed t=%d", now)
+		end
+		if not behind and now - tw > 15000 then
+			trace("stuck: actor at %s", vs(a:position()))
+			break
+		end
+		if behind then
+			local want_p = vector():set(c):sub(vector():set(d):mul(3.2)):add(v3(0, 0.5, 0))
+			cp:add(vector():sub(want_p, cp):mul(1 - math.exp(-dt * 1.2)))
+			if now - tb > FOLLOW * 1000 then
+				break
+			end
+		end
+		ct:add(vector():sub(c, ct):mul(1 - math.exp(-dt * 6)))
+		level.cine_cam(cp, vector():sub(ct, cp), 45)
+		coroutine.yield()
+	end
+	st.rec = nil
+	trace("mark end t=%d", time_global())
+	level.cine_cam_off()
+end
+
+function H_look(d)
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = 0
+	db.actor:set_actor_direction(-d:getH())
+end
+
+-- an outfit spawned into the actor's inventory and worn (the one worn before goes to the backpack)
+local function wear(section)
+	local a = db.actor
+	alife():create(section, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	local suit
+	wait_for(function()
+		suit = nil
+		a:iterate_inventory(function(_, it)
+			if it:section() == section and (not suit or it:id() > suit:id()) then
+				suit = it
+			end
+		end, nil)
+		return suit ~= nil
+	end, 3000)
+	local old = a:item_in_slot(6)
+	if old and suit and old:id() ~= suit:id() then
+		a:move_to_ruck(old)
+	end
+	if suit then
+		a:move_to_slot(suit, false)
+	end
+	return suit
+end
+
+-- every stock suit on the robot: its face close up, front and three quarters (screenshots, in this order)
+local SUITS = { "novice_outfit", "bandit_outfit", "killer_outfit", "monolit_outfit", "specops_outfit", "military_outfit",
+	"stalker_outfit", "scientific_outfit", "exo_outfit", "svoboda_light_outfit", "dolg_outfit", "ecolog_outfit",
+	"protection_outfit", "military_stalker_outfit", "soldier_outfit", "pm_wolf_outfit" }
+function look_suits(list)
+	local a = db.actor
+	wait(5000)
+	common()
+	local p = v3(-198.10, -19.96, -140.70)
+	a:set_actor_position(p, false)
+	local d = v3(1, 0, 0)
+	H_look(d)
+	wait(1000)
+	local side = v3(d.z, 0, -d.x)
+	for _, sec in ipairs(list or SUITS) do
+		wear(sec)
+		wait(1200)
+		local tr = torch(a)
+		if tr and tr.on then
+			tr:switch()
+		end
+		trace("suit %s visual %s", sec, tostring(a:get_visual_name()))
+		for _, sh in ipairs({ { "front", 0.8, 0 }, { "three quarters", 0.8, 0.55 } }) do
+			local eyes = vector():set(a:bone_position("eye_left")):add(a:bone_position("eye_right")):mul(0.5)
+			local cp = vector():set(eyes):add(vector():set(d):mul(sh[2])):add(vector():set(side):mul(sh[3]))
+			level.cine_cam(cp, vector():sub(eyes, cp), 40)
+			wait(700)
+			screenshot(sec .. " " .. sh[1])
+			wait(250)
+		end
+		level.cine_cam_off()
+	end
+end
+
+-- the robot's head close up through the cine camera: front, three quarters, side, back, wide (screenshots)
+function look_head()
+	local a = db.actor
+	wait(5000)
+	common()
+	wear("pm_wolf_outfit")
+	local p = v3(-198.10, -19.96, -140.70)
+	a:set_actor_position(p, false)
+	local d = v3(1, 0, 0)
+	H_look(d)
+	wait(1500)
+	local tr = torch(a)
+	if tr and tr.on then
+		tr:switch()
+	end
+	trace("actor visual %s", tostring(a:get_visual_name()))
+	local side = v3(d.z, 0, -d.x)
+	local shots = { { "front", 1.0, 0, 0.0 }, { "three quarters", 1.1, 0.7, 0.05 }, { "side", 1.0, 1.0, 0.0 },
+		{ "high front", 1.3, 0.2, 0.5 }, { "back", 1.2, 0.5, 0.2, true }, { "wide", 3.5, 0.3, -0.3 } }
+	for _, sh in ipairs(shots) do
+		local name, dist, sd, up, back = sh[1], sh[2], sh[3], sh[4], sh[5]
+		local eyes = vector():set(a:bone_position("eye_left")):add(a:bone_position("eye_right")):mul(0.5)
+		local f = back and -1 or 1
+		local cp = vector():set(eyes):add(vector():set(d):mul(dist * f)):add(vector():set(side):mul(sd)):add(v3(0, up, 0))
+		level.cine_cam(cp, vector():sub(eyes, cp), name == "wide" and 40 or 50)
+		wait(900)
+		screenshot(name)
+		wait(300)
+	end
+	level.cine_cam_off()
+end
+
+------------------------------------------------------------------------------------------------ storyboard
+-- everyone else around Wolf off the level for the take: stalkers and mutants within r switched offline and kept
+-- there (the lab session only)
+local function clear_npcs(c, r)
+	local w = wolf_obj()
+	local wid = w and w:id()
+	local n = 0
+	for id = 1, 65534 do
+		local o = level.object_by_id(id)
+		if o and id ~= wid and id ~= db.actor:id() and (IsStalker(o) or IsMonster(o)) and o:alive()
+			and o:position():distance_to(c) < r then
+			alife():set_switch_online(id, false)
+			alife():set_switch_offline(id, true)
+			n = n + 1
+		end
+	end
+	trace("cleared %d npcs within %.0f m", n, r)
+end
+
+local function sun_info()
+	local env = level.environment and level.environment()
+	if not env then
+		return "no environment api"
+	end
+	local ok, s = pcall(function()
+		local d = env:getCurrentWeather(0)
+		return string.format("sun_dir %s fog %.0f", tostring(d.sun_dir and vs(d.sun_dir)), d.fog_distance)
+	end)
+	return ok and s or ("err " .. tostring(s))
+end
+
+-- the place at sunset seen from above (a map to pick the shots' spots from) and round from Wolf's eyes
+function board_recon()
+	local a = db.actor
+	wait(5000)
+	common()
+	pm_cinema.set_hour(21)
+	local w = to_wolf()
+	wait_still(w)
+	local wp = vector():set(w:position())
+	clear_npcs(wp, 90)
+	-- the actor 10 m along +x of Wolf: marks the overhead's x axis
+	local mk = v3(wp.x + 10, wp.y, wp.z)
+	a:set_actor_position(level.vertex_position(level.vertex_id(mk)), false)
+	wait(1500)
+	trace("board wolf at %s, actor at %s, time %02d:%02d weather %s, %s", vs(wp), vs(a:position()),
+		level.get_time_hours(), level.get_time_minutes(), level.get_weather(), sun_info())
+	for _, h in ipairs({ 45, 100 }) do
+		pm_cinema.clear_air(800)
+		level.cine_cam(v3(wp.x, wp.y + h, wp.z), v3(0, -1, 0.02), 70)
+		wait(1500)
+		screenshot("overhead " .. h)
+	end
+	for k = 0, 7 do
+		local ang = k * math.pi / 4
+		pm_cinema.clear_air(800)
+		level.cine_cam(v3(wp.x, wp.y + 1.7, wp.z), v3(math.sin(ang), -0.05, math.cos(ang)), 75)
+		wait(700)
+		screenshot(string.format("pano %d", k * 45))
+	end
+	level.cine_cam_off()
+end
+
+-- a horizontal direction turned by deg about the vertical
+local function turn(d, deg)
+	local a = math.rad(deg)
+	local c, s = math.cos(a), math.sin(a)
+	return v3(d.x * c + d.z * s, 0, -d.x * s + d.z * c)
+end
+
+-- towards the sun, level (the weather's sun_dir is the light's way)
+local function sun_way()
+	local l = level.environment():getCurrentWeather(0).sun_dir
+	local d = v3(-l.x, 0, -l.z)
+	d:normalize()
+	return d
+end
+
+-- the ground (the AI graph) under p, if there is a node within 1.5 m
+local function ground(p)
+	local g = level.vertex_position(level.vertex_id(p))
+	if v3(g.x - p.x, 0, g.z - p.z):magnitude() > 1.5 then
+		return nil
+	end
+	return g
+end
+
+local function seen(a, b)
+	local d = vector():sub(b, a)
+	local len = d:magnitude()
+	d:normalize()
+	local rq = level.ray_query(a, d, len, rq_target.rqtStatic, db.actor)
+	return not rq.result or rq.range >= len - 0.05
+end
+
+local last_shot = 0
+local function frame(tag)
+	-- the game names screenshots by the second: one a second at most or they overwrite each other
+	wait(math.max(0, 1150 - (time_global() - last_shot)))
+	screenshot(tag)
+	last_shot = time_global()
+	wait(100)
+end
+
+local function walk_for(ms)
+	local t = time_global()
+	while time_global() - t < ms do
+		level.bot_move2(1, 0, false, false, false, true)
+		coroutine.yield()
+	end
+end
+
+-- the storyboard's set: sunset, Wolf at his post with everyone else gone
+local function board_setup()
+	local a = db.actor
+	wait(5000)
+	common()
+	pm_cinema.set_hour(21)
+	local w = to_wolf()
+	wait_still(w)
+	wait(2500)
+	wait_still(w)
+	local wp = vector():set(w:position())
+	clear_npcs(wp, 90)
+	local B = { w = w, id = w:id(), wp = wp, sun = sun_way(), head = vector():set(wp):add(v3(0, 1.62, 0)) }
+	trace("board wolf at %s, sun way %s, time %02d:%02d", vs(wp), vs(B.sun), level.get_time_hours(), level.get_time_minutes())
+	return B
+end
+
+-- the swap: Wolf in the robot's rookie jacket, the robot in his suit with an AK
+local function board_swap(B)
+	local a = db.actor
+	B.w = swap_visual(B.id, STRIPPED)
+	wait(500)
+	alife():create("pm_wolf_outfit", a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	local his = B.w:object("wpn_ak74u")
+	if his then
+		B.w:transfer_item(his, a)
+	else
+		alife():create("wpn_ak74u", a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	end
+	local suit, ak
+	wait_for(function() suit, ak = a:object("pm_wolf_outfit"), a:object("wpn_ak74u"); return suit ~= nil and ak ~= nil end, 3000)
+	local old = a:item_in_slot(6)
+	if old and suit and old:id() ~= suit:id() then
+		a:move_to_ruck(old)
+	end
+	if suit then
+		a:move_to_slot(suit, false)
+	end
+	bind_stalker.restore_weapon()
+	if ak then
+		local held = a:item_in_slot(2)
+		if held and held:id() ~= ak:id() then
+			a:move_to_ruck(held)
+		end
+		a:move_to_slot(ak, false)
+		a:activate_slot(2)
+	end
+	get_console():execute("hud_draw 0")
+	local tr = torch(a)
+	if tr and tr.on then
+		tr:switch()
+	end
+end
+
+local function free(p, d, len)
+	local rq = level.ray_query(p, d, len, rq_target.rqtStatic, db.actor)
+	return rq.result and rq.range or len
+end
+
+-- open ground for the walk at the camera with the sun behind: a corridor (a street) near Wolf running roughly away
+-- from the sun, clear 16 m towards the camera and 8 m back, 2 m each side at both ends; the few best, distinct
+local function sun_corridors(B, n)
+	local found = {}
+	local E = vector():set(B.sun):mul(-1)
+	for bdeg = -40, 40, 5 do
+		local dir = turn(E, bdeg)
+		local perp = v3(dir.z, 0, -dir.x)
+		for s = -14, 14, 1.5 do
+			local p0 = ground(vector():set(B.wp):add(vector():set(perp):mul(s)))
+			local pc = p0 and ground(vector():set(p0):add(vector():set(dir):mul(15)))
+			if p0 and pc then
+				local e0 = vector():set(p0):add(v3(0, 1.0, 0))
+				local ec = vector():set(pc):add(v3(0, 1.0, 0))
+				local ok = free(e0, dir, 16) >= 15.9 and free(e0, vector():set(dir):mul(-1), 8) >= 7.9
+					and math.min(free(e0, perp, 2), free(e0, vector():set(perp):mul(-1), 2)) >= 1.9
+					and math.min(free(ec, perp, 2), free(ec, vector():set(perp):mul(-1), 2)) >= 1.9
+				if ok then
+					found[#found + 1] = { sc = -math.abs(bdeg) * 0.08 - math.abs(s) * 0.5, p0 = p0, pc = pc, dir = dir, b = bdeg, s = s }
+				end
+			end
+		end
+	end
+	table.sort(found, function(x, y) return x.sc > y.sc end)
+	local out = {}
+	for _, c in ipairs(found) do
+		local far = true
+		for _, o in ipairs(out) do
+			if o.p0:distance_to(c.p0) < 4 and math.abs(o.b - c.b) < 15 then
+				far = false
+			end
+		end
+		if far and #out < n then
+			out[#out + 1] = c
+			trace("corridor bearing %+d off the sun's back, %+.1f m aside, from %s", c.b, c.s, vs(c.p0))
+		end
+	end
+	return out
+end
+
+-- 1, 2: through the robot's eyes, 4.5 m and 1 m from him, the sun behind him to one side
+local function board_pov(B, angles)
+	local a = db.actor
+	for _, ang in ipairs(angles) do
+		local L = turn(B.sun, ang)
+		for _, dist in ipairs({ 4.5, 1.0 }) do
+			local g = ground(vector():set(B.wp):sub(vector():set(L):mul(dist)))
+			if g then
+				a:set_actor_position(g, false)
+				wait(150)
+				look_at(B.head)
+				wait(100)
+				play(B.w, "idle_2_idle_1")
+				pm_cinema.clear_air(600)
+				frame(string.format("pov %d deg %.1f m at %s", ang, dist, vs(g)))
+			end
+		end
+	end
+end
+
+-- 3: his hands going up: close on him with a long lens (ang off the sun), and over the robot's shoulder
+local function board_close(B, angles, ots_ang)
+	local a = db.actor
+	local near = ground(vector():set(B.wp):sub(turn(B.sun, ots_ang))) or a:position()
+	a:set_actor_position(near, false)
+	wait(150)
+	look_at(B.head)
+	B.w:script(false, script_name())
+	wait(100)
+	play(B.w, "hand_up_0")
+	wait(1500)
+	for _, ang in ipairs(angles) do
+		local L = turn(B.sun, ang)
+		local cp = vector():set(B.head):sub(vector():set(L):mul(3.2)):add(v3(0, -0.2, 0))
+		pm_cinema.clear_air(600)
+		level.cine_cam(cp, vector():sub(vector():set(B.head):add(v3(0, -0.05, 0)), cp), 24)
+		frame(string.format("close %d deg", ang))
+	end
+	-- over the shoulder: behind the robot's head, a little to its right and to its left
+	local rh = vector():set(a:bone_position("bip01_head"))
+	local fwd = vector():sub(B.head, rh)
+	fwd.y = 0
+	fwd:normalize()
+	local side = v3(fwd.z, 0, -fwd.x)
+	for _, sd in ipairs({ 0.38, -0.38 }) do
+		local cp = vector():set(rh):sub(vector():set(fwd):mul(0.75)):add(vector():set(side):mul(sd)):add(v3(0, 0.06, 0))
+		pm_cinema.clear_air(600)
+		level.cine_cam(cp, vector():sub(vector():set(B.head):add(v3(0, -0.15, 0)), cp), 30)
+		frame(string.format("ots %+.2f", sd))
+	end
+	level.cine_cam_off()
+end
+
+-- 5: low, the sunset behind them: the robot walks at the camera; Wolf behind with his hands up (at his post if the
+-- camera sees him there, else at the corridor's start)
+local function board_hero(B, n)
+	local a = db.actor
+	for k, c in ipairs(sun_corridors(B, n)) do
+		local cp = vector():set(c.pc):add(v3(0, 0.45, 0))
+		local perp = v3(c.dir.z, 0, -c.dir.x)
+		for _, sd in ipairs({ 1.8, -1.8 }) do
+		local fov = 30
+		local at_post = false
+		local wolf_at = ground(vector():set(c.p0):sub(vector():set(c.dir):mul(1.0)):add(vector():set(perp):mul(sd))) or c.p0
+		B.w:set_npc_position(wolf_at)
+		play(B.w, "hand_up_0")
+		do
+			local rg = ground(vector():set(c.p0):add(vector():set(c.dir):mul(4.5))) or c.p0
+			a:set_actor_position(rg, false)
+			H_look(c.dir)
+			wait(300)
+			local aim = vector():set(c.p0):add(vector():set(c.dir):mul(4)):add(v3(0, 1.25, 0))
+			pm_cinema.clear_air(600)
+			level.cine_cam(cp, vector():sub(aim, cp), fov)
+			walk_for(1300)
+			frame(string.format("hero %d fov %d bearing %+d wolf aside %+.1f", k, fov, c.b, sd))
+			level.cine_cam_off()
+		end
+		end
+	end
+	B.w:set_npc_position(B.wp)
+end
+
+-- 6: Wolf alone in the jacket, his hands down, looking himself over (ang: the camera off the sun's way)
+local function board_after(B, angles)
+	local a = db.actor
+	a:set_actor_position(ground(vector():set(B.wp):sub(vector():set(B.sun):mul(25))) or a:position(), false)
+	B.w:set_npc_position(B.wp)
+	B.w:script(false, script_name())
+	wait(100)
+	B.w:script(true, script_name())
+	action(B.w, anim("idle_2_idle_1"), look(look.point, vector():set(B.wp):add(v3(0, 0.3, 0)):add(vector():set(B.sun):mul(1.2))),
+		cond(cond.time_end, 100000))
+	wait(1200)
+	level.cine_cam(vector():set(B.head):add(v3(0, 2, 4)), v3(0, -0.4, -1), 32)
+	wait(600)
+	for _, ang in ipairs(angles) do
+		local L = turn(B.sun, ang)
+		local cp = vector():set(B.head):sub(vector():set(L):mul(4.0)):add(v3(0, -0.3, 0))
+		pm_cinema.clear_air(600)
+		level.cine_cam(cp, vector():sub(vector():set(B.wp):add(v3(0, 1.1, 0)), cp), 32)
+		frame(string.format("after %d deg clear %s", ang, tostring(seen(cp, B.head))))
+	end
+	level.cine_cam_off()
+end
+
+-- the storyboard's frames, several framings each (the screenshots in the order logged "WOLF screenshot ...")
+function board_frames(only)
+	local B = board_setup()
+	if not only or only.pov then
+		board_pov(B, { -50, -25, 25, 50 })
+	end
+	if not only or only.close then
+		board_close(B, { 70, -70, -100 }, -50)
+	end
+	board_swap(B)
+	if not only or only.hero then
+		board_hero(B, 3)
+	end
+	if not only or only.after then
+		board_after(B, { 180, 150, -150 })
+	end
+end
+
+------------------------------------------------------------------------------------------------ the shoot
+-- The storyboard shot for real, one recording: each segment opens with a cut ("mark <name>" in the log) so the takes
+-- can be cut out by the picture. The walk's street from the storyboard (board3, corridor 2): fixed, Wolf's post varies.
+local HERO_P0 = v3(-200.20, -20.34, -144.90)
+local HERO_B = 20           -- deg off the sun's back
+local POV_ANG = -50         -- deg: the robot comes at Wolf from here off the sun's way
+-- Wolf stops at one of two spots by himself (3.7 m apart); the storyboard's frames were framed at these
+local WP_FIX = v3(-203.88, -19.99, -139.88)     -- shots 1-3 (board run 1)
+local AFTER_WP = v3(-200.17, -19.87, -136.18)   -- shot 6 (board run 3)
+
+local function seg(name)
+	trace("mark %s t=%d", name, time_global())
+end
+
+local function flat(v)
+	local d = v3(v.x, 0, v.z)
+	d:normalize()
+	return d
+end
+
+local function lerp(a, b, e)
+	return vector():set(a):mul(1 - e):add(vector():set(b):mul(e))
+end
+
+-- the cine camera from p0 to p1 looking from aim0 to aim1, eased, over ms; each(k) every frame
+local function cam_move(p0, p1, aim0, aim1, fov, ms, each)
+	local t0 = time_global()
+	while true do
+		local k = math.min(1, (time_global() - t0) / ms)
+		local e = k * k * (3 - 2 * k)
+		local p = lerp(p0, p1, e)
+		level.cine_cam(p, vector():sub(lerp(aim0, aim1, e), p), fov)
+		if each then
+			each(k)
+		end
+		if k >= 1 then
+			return
+		end
+		coroutine.yield()
+	end
+end
+
+local function wolf_do(w, name, at)
+	if not w:get_script() then
+		w:script(true, script_name())
+	end
+	w:reset_action_queue()
+	action(w, anim(name), look(look.point, at), cond(cond.time_end, 100000))
+end
+
+-- 6: Wolf alone in the jacket at his post; his hands come down and he looks himself over. One way to face all
+-- through (a little off the camera, after the robot): two looks the opposite ways turned him round mid-shot
+local function shoot_after(B, up)
+	local a = db.actor
+	B.wp = ground(AFTER_WP) or AFTER_WP
+	B.head = vector():set(B.wp):add(up(1.62))
+	a:set_actor_position(ground(vector():set(B.wp):sub(vector():set(B.sun):mul(25))) or a:position(), false)
+	B.w:set_npc_position(B.wp)
+	local Lc = turn(B.sun, -150)
+	local f0 = vector():set(B.head):sub(vector():set(Lc):mul(4.2)):add(up(-0.3))
+	local f1 = vector():set(B.head):sub(vector():set(Lc):mul(3.6)):add(up(-0.3))
+	local faim = vector():set(B.wp):add(up(1.1))
+	local face = turn(flat(vector():sub(f0, B.wp)), 20)
+	wolf_do(B.w, "hand_up_0", vector():set(B.head):add(vector():set(face):mul(3)))
+	wait(800)
+	level.cine_cam(f0, vector():sub(faim, f0), 32)
+	wait(800)
+	level.cine_cam(f0, vector():sub(faim, f0), 32)
+	wait(1200)
+	seg("after")
+	cam_move(f0, f0, faim, faim, 32, 900)
+	-- (was 0.3 m over his feet 1.2 m out: ~49 deg down from the eyes, his head sunk into the jacket - user 2026-11-18,
+	-- "as the soldier at the hatch had"; ~28 deg down as the hatch's spetsnaz reads as a man looking at the ground)
+	wolf_do(B.w, "idle_2_idle_1", vector():set(B.head):add(vector():set(face):mul(2.0)):add(up(-2.0 * math.tan(math.rad(28)))))
+	cam_move(f0, f1, faim, faim, 32, 4500)
+	seg("after_end")
+	level.cine_cam_off()
+end
+
+function shoot(only)
+	local a = db.actor
+	local B = board_setup()
+	pcall(function() level.set_time_factor(1) end)   -- the clock at real time: the light holds through the takes
+	local up = function(h) return v3(0, h, 0) end
+	B.wp = ground(WP_FIX) or WP_FIX
+	B.head = vector():set(B.wp):add(up(1.62))
+	B.w:set_npc_position(B.wp)
+	wolf_do(B.w, "idle_2_idle_1", vector():set(B.head):add(vector():set(B.sun):mul(-3)))
+	wait(500)
+	if only == "after" then
+		board_swap(B)
+		shoot_after(B, up)
+		return
+	end
+
+	if not only then   -- ("swap": shots 5 and 6 alone, Wolf in the jacket)
+	-- 1 + 2: through the robot's eyes: it walks at Wolf from up to 8 m and stops a step from him; he watches it come.
+	-- The start: the farthest on the line with the way to him clear at the knee and the eye
+	local L = turn(B.sun, POV_ANG)
+	local start, sd
+	for _, dist in ipairs({ 8, 7.5, 7, 6.5, 6, 5.5, 5, 4.5 }) do
+		local g = ground(vector():set(B.wp):sub(vector():set(L):mul(dist)))
+		if g then
+			local to = flat(vector():sub(B.wp, g))
+			if seen(vector():set(g):add(up(1.6)), B.head) and free(vector():set(g):add(up(0.5)), to, dist - 1.2) >= dist - 1.3 then
+				start, sd = g, dist
+				break
+			end
+		end
+	end
+	trace("pov start %s m out at %s", tostring(sd), start and vs(start) or "-")
+	a:set_actor_position(start or ground(vector():set(B.wp):sub(vector():set(L):mul(4.5))) or B.wp, false)
+	wait(300)
+	look_at(B.head)
+	wait(100)
+	wolf_do(B.w, "idle_2_idle_1", device().cam_pos)
+	wait(1500)
+	st.rec = recorder(B.w)
+	seg("pov")
+	wait(700)
+	local t0 = time_global()
+	-- (stopping by where he really stands: walking into him pushed him round)
+	while time_global() - t0 < 12000 do
+		local d, wpos = a:position(), B.w:position()
+		if v3(d.x - wpos.x, 0, d.z - wpos.z):magnitude() <= 1.3 then
+			break
+		end
+		look_at(B.w:bone_position("bip01_head"))
+		level.bot_move2(1, 0, false, false, false, true)
+		coroutine.yield()
+	end
+	seg("pov_stop")
+	local th = time_global()
+	while time_global() - th < 3500 do
+		look_at(B.w:bone_position("bip01_head"))
+		coroutine.yield()
+	end
+	st.rec = nil
+	seg("pov_end")
+
+	-- 3: over the robot's shoulder, a slow push in; his hands go up
+	local eye = vector():set(device().cam_pos)
+	local rh = vector():set(a:bone_position("bip01_head"))
+	local fwd = flat(vector():sub(B.head, rh))
+	local side = v3(fwd.z, 0, -fwd.x)
+	local c0 = vector():set(rh):sub(vector():set(fwd):mul(0.95)):add(vector():set(side):mul(0.38)):add(up(0.06))
+	local c1 = vector():set(rh):sub(vector():set(fwd):mul(0.68)):add(vector():set(side):mul(0.36)):add(up(0.05))
+	local aim = vector():set(B.head):add(up(-0.15))
+	seg("ots")
+	cam_move(c0, c0, aim, aim, 30, 700)
+	wolf_do(B.w, "hand_up_0", eye)
+	cam_move(c0, c1, aim, vector():set(aim):add(up(0.1)), 30, 3400)
+	seg("ots_end")
+	-- 3, the other way: close on him against the sun, long lens (his hands down and up again first, off the cut; the
+	-- robot stepped back out of the picture, he keeps looking where it stood)
+	wolf_do(B.w, "idle_2_idle_1", eye)
+	a:set_actor_position(ground(vector():set(B.wp):sub(vector():set(L):mul(12))) or a:position(), false)
+	wait(400)
+	local Lb = turn(B.sun, 70)
+	local b0 = vector():set(B.head):sub(vector():set(Lb):mul(3.5)):add(up(-0.2))
+	local b1 = vector():set(B.head):sub(vector():set(Lb):mul(3.0)):add(up(-0.2))
+	local baim = vector():set(B.head):add(up(-0.05))
+	level.cine_cam(b0, vector():sub(baim, b0), 24)
+	wait(2000)
+	seg("close")
+	cam_move(b0, b0, baim, baim, 24, 500)
+	wolf_do(B.w, "hand_up_0", eye)
+	cam_move(b0, b1, baim, vector():set(baim):add(up(0.08)), 24, 3400)
+	seg("close_end")
+	level.cine_cam_off()
+
+	end
+
+	-- 5: the swap; the walk at the camera down the street against the sunset, the camera backing off; Wolf aside
+	board_swap(B)
+	local E = vector():set(B.sun):mul(-1)
+	local dir = turn(E, HERO_B)
+	local perp = v3(dir.z, 0, -dir.x)
+	local p0 = ground(HERO_P0) or HERO_P0
+	B.w:set_npc_position(ground(vector():set(p0):sub(dir):add(vector():set(perp):mul(1.8))) or p0)
+	wolf_do(B.w, "hand_up_0", vector():set(p0):add(vector():set(dir):mul(6)):add(up(1.6)))
+	a:set_actor_position(ground(vector():set(p0):add(vector():set(dir):mul(1.5))) or p0, false)
+	H_look(dir)
+	local h0 = vector():set(ground(vector():set(p0):add(vector():set(dir):mul(15))) or p0):add(up(0.45))
+	local h1 = vector():set(ground(vector():set(p0):add(vector():set(dir):mul(17.5))) or p0):add(up(0.45))
+	local a0 = vector():set(p0):add(vector():set(dir):mul(4)):add(up(1.25))
+	local a1 = vector():set(p0):add(vector():set(dir):mul(8)):add(up(1.2))
+	wait(400)
+	level.cine_cam(h0, vector():sub(a0, h0), 30)
+	wait(1500)
+	seg("hero")
+	cam_move(h0, h0, a0, a0, 30, 800)
+	cam_move(h0, h1, a0, a1, 30, 7500, function()
+		if a:position():distance_to(h0) > 5 then
+			level.bot_move2(1, 0, false, false, false, true)
+		end
+	end)
+	seg("hero_end")
+	level.cine_cam_off()
+
+	shoot_after(B, up)
+end
+
+local function run()
+	local part = (portal_mod.setting("autotest") or ""):match(":(.*)$")
+	if part == "recon" then
+		recon()
+	elseif part == "recon2" then
+		recon2()
+	elseif part == "look" then
+		look_head()
+	elseif part == "shoot" then
+		shoot()
+	elseif part == "shoot_after" then
+		shoot("after")
+	elseif part == "shoot_swap" then
+		shoot("swap")
+	elseif part == "board_recon" then
+		board_recon()
+	elseif part == "board" then
+		board_frames()
+	elseif part == "board2" then
+		board_frames({ close = true, hero = true, after = true })
+	elseif part == "board3" then
+		board_frames({ hero = true, after = true })
+	elseif part == "suits" then
+		look_suits()
+	elseif part == "suits_glass" then
+		look_suits({ "scientific_outfit", "ecolog_outfit", "protection_outfit", "exo_outfit" })
+	elseif part == "walk" then
+		take_walk()
+	else
+		take_face()
+	end
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { t = now + 1000, t0 = now }
+		portal_mod.trace("AUTOTEST armed (wolf) level " .. level.name())
+		return
+	end
+	if st.done or now < st.t then
+		return
+	end
+	if st.rec then
+		st.rec()
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT DONE (wolf)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

@@ -1,0 +1,65 @@
+-- The M134's barrels spin while it fires (user 2026-11-24: "make the barrels spin when it shoots").
+-- Its world model (portal_mod\m134\wpn_m134_spin.ogf, tools/minigun_spin_ogf.py) has three cycles: idle (rest),
+-- spin (a loop, 675 deg/s) and spin_down (stops at the rest pose in 1.07 s). With no cycle at all the model rests,
+-- so a gun nobody fires needs nothing. Every frame (portal_mod.on_update) the actor's active M134 counts as firing
+-- while its magazine went down within FIRE_MS: it spins, then spins down, then rests. That is the world model: the
+-- 3rd person and the cine scenes; the 1st person HUD model has CWR's own fire motion.
+-- Each change logs "MINIGUN <cycle> t=.. ammo .." (the lab scene counts them).
+
+SECTION = "wpn_m134"
+local FIRE_MS = 150   -- no round out for this long: the burst is over (3000 a minute = a round every 20 ms)
+local DOWN_MS = 1150  -- spin_down's length (32 frames at 30 fps) and a margin
+
+state = "idle"        -- the cycle playing on the actor's minigun
+spins = 0             -- bursts that spun it this session
+local gun_id = nil
+local last_ammo = nil
+local last_shot = -100000
+local down_at = 0
+
+local function play(w, cycle, ammo)
+	state = cycle
+	w:play_cycle(cycle, false)
+	if cycle == "spin" then
+		spins = spins + 1
+	end
+	portal_mod.trace(string.format("MINIGUN %s t=%d ammo %s", cycle, time_global(), tostring(ammo)))
+end
+
+function update()
+	local a = db.actor
+	if not a then
+		return
+	end
+	local w = a:active_item()
+	if w and w:section() ~= SECTION then
+		w = nil
+	end
+	if gun_id and (not w or w:id() ~= gun_id) then -- put away, dropped or swapped: at rest
+		local old = level.object_by_id(gun_id)
+		if old and state ~= "idle" then
+			play(old, "idle")
+		end
+		gun_id, state, last_ammo = nil, "idle", nil
+	end
+	if not w then
+		return
+	end
+	gun_id = w:id()
+	local now = time_global()
+	local ammo = w:get_ammo_in_magazine()
+	if last_ammo and ammo < last_ammo then
+		last_shot = now
+	end
+	last_ammo = ammo
+	if now - last_shot < FIRE_MS then
+		if state ~= "spin" then
+			play(w, "spin", ammo)
+		end
+	elseif state == "spin" then
+		play(w, "spin_down", ammo)
+		down_at = now
+	elseif state == "spin_down" and now - down_at > DOWN_MS then
+		play(w, "idle", ammo)
+	end
+end

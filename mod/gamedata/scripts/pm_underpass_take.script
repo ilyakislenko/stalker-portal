@@ -1,0 +1,248 @@
+-- The "underpass" take (called by pm_underpass inside its coroutine). Hatch 02 at NII Agroprom: a round concrete well
+-- in a walled yard, an open shaft down to y -4.0; the underground level has the same shaft at the same x, z, opening
+-- into a round tunnel. Surface: a drone shot flying along the tunnel's heading onto the well (the Marked One beside it),
+-- sinking, then straight down into the hole at a steady speed; the level change through the hatch's changer;
+-- underground: the camera on down the shaft at the same speed, out of the ceiling, braking, pitching up along the
+-- tunnel into his eyes; then first person: the gun comes up, the torch on, he walks the tunnel.
+-- The camera's heading is the tunnel's all the way, so the cut between the levels (both looking straight down the
+-- shaft) has the same picture orientation and speed. "UNDERPASS mark <name> t=<time_global>" lines give the moments
+-- for the edit; "seam" marks are where each take passes Y_CUT.
+
+local P = { x = -130.19, z = -139.17, bottom = -4.0 }   -- the shaft's axis
+local ARRIVE = vector():set(-129.05, -3.96, -139.81)    -- where the changer puts him underground
+local EYE = vector():set(-128.87, -2.48, -139.57)       -- his first person camera there (measured, take 1)
+local TUNNEL = { x = 0.9848, z = -0.1736 }              -- the long tunnel's heading (sin, cos of 100 degrees)
+local Y_CUT = -0.3                                      -- the seam height: inside the shaft on both levels
+local SPEED = 4.5                                       -- m/s down the shaft, both levels
+
+local function trace(fmt, ...)
+	portal_mod.trace("UNDERPASS " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function mark(name)
+	local c = device().cam_pos
+	trace("mark %s t=%d cam (%.2f, %.2f, %.2f)", name, time_global(), c.x, c.y, c.z)
+end
+
+local function clamp01(x) return math.min(1, math.max(0, x)) end
+local function ss(x) x = clamp01(x); return x * x * (3 - 2 * x) end
+local function lerp(a, b, k) return a + (b - a) * k end
+
+local function ground_y(x, z)
+	local top = v3(x, 40, z)
+	local rq = level.ray_query(top, v3(0, -1, 0), 80, rq_target.rqtStatic, db.actor)
+	return rq.result and (40 - rq.range) or 0
+end
+
+-- looking at `d` but never losing the heading: when the look is near vertical, a sliver of TUNNEL stays in it
+local function heading_dir(dy, flat)
+	local m = math.max(flat, 0.015 * math.abs(dy))
+	return v3(TUNNEL.x * m, dy, TUNNEL.z * m)
+end
+
+-- run a camera move: fn(k 0..1) -> pos, dir; over ms of real time
+local function move(st, ms, fn, fov)
+	local t0 = time_global()
+	local done = false
+	st.tick = function()
+		local k = math.min(1, (time_global() - t0) / ms)
+		local p, d = fn(k)
+		level.cine_cam(p, d, fov or 0)
+		if k >= 1 then
+			done = true
+		end
+	end
+	while not done do
+		coroutine.yield()
+	end
+end
+
+local function hold(st, p, d)
+	st.tick = function()
+		level.cine_cam(p, d, 0)
+	end
+end
+
+-- the actor's torch (CTorch: .on, :enable(bool)); toggling it with the key gives the wrong state if it was on
+local function torch()
+	local t
+	db.actor:iterate_inventory(function(_, item)
+		if not t and item:is_torch() then
+			t = item
+		end
+	end, db.actor)
+	return t and t:get_torch()
+end
+
+local function gun_in_hands()
+	local a = db.actor
+	if not a:object(pm_portals.GUN) then
+		portal_mod.give(pm_portals.GUN)
+		wait(800)
+	end
+	local item = a:object(pm_portals.GUN)
+	local held = a:item_in_slot(2)
+	if held and item and held:id() ~= item:id() then
+		a:move_to_ruck(held)
+	end
+	if item then
+		a:move_to_slot(item, false)
+		a:activate_slot(2)
+	end
+end
+
+---------------------------------------------------------------------------------------------------- surface
+-- the drone's path for a start height h above the yard: pos(k), and the move's length for SPEED at the end
+local A = 0.6                                           -- accelerating for the first 60 %, then steady
+local function g(k) return k < A and k * k / (2 * A) or k - A / 2 end
+local G1 = g(1)
+local D = 20                                            -- start this far back along the heading
+
+local function path(gy, h)
+	local S0 = v3(P.x - TUNNEL.x * D, gy + h, P.z - TUNNEL.z * D)
+	local y_end = P.bottom + 0.5
+	local range = S0.y - y_end
+	local ms = math.floor(range / (SPEED * G1) * 1000)
+	local function pos(k)
+		local hk = ss(k / 0.62)                         -- over the well at 62 %
+		return v3(lerp(S0.x, P.x, hk), S0.y - range * g(k) / G1, lerp(S0.z, P.z, hk))
+	end
+	return pos, ms
+end
+
+-- the lowest start height whose approach sees the well all the way (no wall or building in between)
+local function pick_height(gy)
+	local target = v3(P.x, gy + 0.3, P.z)
+	for _, h in ipairs({ 14, 17, 21, 26, 32 }) do
+		local pos = path(gy, h)
+		local clear = true
+		for i = 0, 12 do
+			local p = pos(0.6 * i / 12)
+			local d = vector():sub(target, p)
+			local dist = d:magnitude()
+			if dist > 1 then
+				d:normalize()
+				local rq = level.ray_query(p, d, dist - 0.5, rq_target.rqtStatic, db.actor)
+				if rq.result then
+					clear = false
+					trace("surface: start height %d blocked at k=%.2f (%.1f m along)", h, 0.6 * i / 12, rq.range)
+					break
+				end
+			end
+		end
+		if clear then
+			return h
+		end
+	end
+	return 32
+end
+
+function surface(st)
+	local a = db.actor
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	level.hide_indicators()
+	gun_in_hands()
+	local gy = ground_y(P.x + 1.6, P.z)                  -- the yard's ground beside the well
+	-- the Marked One on the far side of the well, facing the camera, looking in
+	local stand = v3(P.x + TUNNEL.x * 1.35 + TUNNEL.z * 0.45, gy + 0.05, P.z + TUNNEL.z * 1.35 - TUNNEL.x * 0.45)
+	stand.y = ground_y(stand.x, stand.z) + 0.05
+	a:set_actor_position(stand, false)
+	pm_bar_test.look_at(v3(P.x, P.bottom, P.z))
+	local h = pick_height(gy)
+	local pos, ms = path(gy, h)
+	trace("surface: yard ground y %.2f, Marked One at (%.2f, %.2f, %.2f), start height %d, move %d ms", gy, stand.x, stand.y, stand.z, h, ms)
+	local p0 = pos(0)
+	hold(st, p0, vector():sub(v3(P.x, gy - 3, P.z), p0))
+	wait(2500)
+	mark("drone_start")
+	local seam = false
+	move(st, ms, function(k)
+		local p = pos(k)
+		local d = vector():sub(v3(P.x, gy - 3, P.z), p)
+		if not seam and p.y <= Y_CUT then
+			seam = true
+			mark("seam_surface")
+		end
+		return p, heading_dir(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+	end)
+	mark("shaft_end")
+	wait(300)
+	-- into the underground through the hatch's changer (the picture stays on the shaft till the level goes)
+	trace("into changer 02")
+	a:set_actor_position(v3(P.x, P.bottom + 1.1, P.z), false)
+	wait(30000)
+	error("the level did not change")
+end
+
+---------------------------------------------------------------------------------------------------- underground
+function under(st)
+	local a = db.actor
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	level.hide_indicators()
+	-- straight away: the camera in the shaft, looking down it, as the surface take left it
+	local top = v3(P.x, Y_CUT, P.z)
+	local down = heading_dir(-1, 0)
+	hold(st, top, down)
+	a:hide_weapon()
+	-- the torch on from the start (it lights the tunnel ahead of him, so the first person handover keeps the light)
+	local tr = torch()
+	trace("under: torch %s", tr and ("on=" .. tostring(tr.on)) or "not found")
+	if tr then
+		tr:enable(true)
+	end
+	-- out of the camera's sight: 3 m back up the tunnel
+	a:set_actor_position(v3(ARRIVE.x - TUNNEL.x * 3, ARRIVE.y, ARRIVE.z - TUNNEL.z * 3), false)
+	pm_bar_test.look_dir(v3(TUNNEL.x, 0, TUNNEL.z))
+	wait(1500)
+	-- the move: on down at SPEED, braking to a stop at his eye height (out of the ceiling on the way), pitching up
+	-- along the tunnel and sliding over into his eyes
+	local fall = 2 * (top.y - EYE.y) / SPEED              -- seconds of an even brake from SPEED to 0
+	local T = 2.9
+	mark("under_start")
+	mark("seam_under")
+	move(st, T * 1000, function(k)
+		local t = k * T
+		local u = clamp01(t / fall)
+		local y = lerp(top.y, EYE.y, 1 - (1 - u) * (1 - u))
+		local hz = ss((t - 0.4) / (T - 0.4))
+		local p = v3(lerp(P.x, EYE.x, hz), y, lerp(P.z, EYE.z, hz))
+		local look = ss((t - 0.15) / 2.0)
+		return p, heading_dir(lerp(-1, 0, look), look)
+	end)
+	-- hand over to the first person camera at the same place
+	a:set_actor_position(ARRIVE, false)
+	pm_bar_test.look_dir(v3(TUNNEL.x, 0, TUNNEL.z))
+	st.tick = nil
+	level.cine_cam_off()
+	mark("first_person")
+	get_console():execute("hud_draw 1")
+	level.hide_indicators()
+	a:restore_weapon()
+	wait(700)
+	-- walking the tunnel
+	local fw = bind_to_dik(key_bindings.kFWD)
+	level.send_event_key_press(fw)
+	local t_end = time_global() + 4500
+	while time_global() < t_end do
+		level.send_event_key_hold(fw)
+		coroutine.yield()
+	end
+	level.send_event_key_release(fw)
+	mark("walk_end")
+	wait(1000)
+	level.show_indicators()
+	get_console():execute("hud_crosshair 1")
+end

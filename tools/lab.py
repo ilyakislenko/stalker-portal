@@ -8,6 +8,7 @@
 - waits for exit / AUTOTEST RESULT / timeout, then prints the [portal_mod] lines and script errors
 """
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -50,6 +51,10 @@ UM_PY = UM_ROOT / ".venv" / "Scripts" / "python.exe"
 UM_ENV = {"LOCALAPPDATA": r"E:\tools\um-local", "UV_CACHE_DIR": r"E:\github\.uv-cache"}  # ffmpeg + capture tools live on E:
 UM_FFMPEG_BIN = r"E:\tools\um-local\universal-modder\ffmpeg\bin"
 VIDEOS = ROOT / "_videos"
+# the recorder's audio_offset_s counts 0.3 s from ffmpeg's spawn to its first frame; on this laptop (1080p x264 while the
+# game runs) the first frame comes ~0.92 s after it: every take's sound came 0.59-0.65 s late against its picture
+# (t800_ubandits_03..06: gunshot onsets vs the camera's own turns, 2026-11-17). tools/remux_audio.py fixes old takes.
+AV_FIX = 0.62
 
 
 def um(*args, **kw):
@@ -106,7 +111,9 @@ def main():
     if rec:
         out, _ = rec.communicate("\n", timeout=60)
         print(out.strip()[-800:], flush=True)
+        meta = json.loads(Path(base + ".json").read_text())
         mux = um("video", "mux", base + ".mkv", base + ".audio.raw", base + ".json", base + ".mp4",
+                 "--offset", "%.3f" % (meta.get("audio_offset_s", 0.0) + AV_FIX),
                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         print(mux.communicate(timeout=300)[0].strip()[-800:], flush=True)
     if proc.poll() is None:

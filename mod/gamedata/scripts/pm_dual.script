@@ -1,0 +1,214 @@
+-- portal-mod: dual wield, a gun in each hand as in the films (the T-800 video, user 2026-11-16: "добавить в игру
+-- возможность держать по стволу в каждой руке как в фильмах").
+-- Two guns of one kind - one in its slot, its twin in the backpack - and the gun in hand is held twice: the engine
+-- (E26, level.hud_dual) draws its HUD model again mirrored, a gun in the left hand too. The magazine holds both guns'
+-- rounds (twice its size). How they fire (user 2026-11-16: "two pistols fire fast in turn like in action movies, not
+-- both at once into the head; rifles fire both barrels at once"):
+--   pistols   in turn (engine E27, level.hud_dual_alt): every shot from the other hand, one bullet a shot - the gain is
+--             twice the rounds between reloads, not the damage (the robot's every hit is a head anyway)
+--   rifles    (automatic: AK, LR-300, Groza, Val, Vintorez, FN2000) by the trigger (user 2026-11-16: "tapping - they
+--             fire in turn like the pistols; held down - both barrels at once"): a tap fires in turn as the pistols do;
+--             the trigger held longer than HOLD_MS - both at once, every hit at double power, until it is let go
+-- Back to one gun (another weapon in hand, the twin dropped or sold): the magazine is its own size again and the rounds
+-- over it go back to the backpack.
+-- The hits are doubled in the victims' entity_alive_before_hit (set on the living things around every 2 s: a
+-- callback goes with its game object, which goes offline and comes back new).
+-- My Mods switch "t800_armor" (the T-800 entry). Logs "DUAL" lines.
+
+local SCAN_MS = 2000
+local SCAN_R = 120
+
+local RIFLES = { WP_AK74 = true, WP_LR300 = true, WP_GROZA = true, WP_VAL = true, WP_VINT = true, WP_FN2000 = true }
+local HOLD_MS = 180         -- a rifle's trigger held this long: both barrels (a tap is shorter; an AK fires every 100 ms)
+
+local on = false            -- the HUD shows two guns now
+local wpn_id = nil          -- the gun held twice
+local mode = nil            -- "alt" (in turn: pistols, a rifle tapped) or "both" (a rifle's trigger held)
+local kind = nil            -- what dual_mode() gave the gun: "alt" (a pistol) or "both" (a rifle - by the trigger)
+local fire_down = nil       -- time_global() the fire key went down (a rifle held twice), nil when up
+local base_mag = {}         -- pistol id -> its own magazine size
+local next_scan = 0
+
+local function trace(fmt, ...)
+	portal_mod.trace("DUAL " .. string.format(fmt, ...))
+end
+
+local function enabled()
+	return not mod_manager or mod_manager.enabled("t800_armor")
+end
+
+local function twin_of(a, w)
+	local sec, id, found = w:section(), w:id(), nil
+	a:iterate_inventory(function(_, o)
+		if not found and o:id() ~= id and o:section() == sec then
+			found = o
+		end
+	end, a)
+	return found
+end
+
+local function ammo_section(w)
+	local list = system_ini():r_string(w:section(), "ammo_class")
+	local k, i = 0, w:get_ammo_type()
+	for s in string.gmatch(list, "[^,%s]+") do
+		if k == i then
+			return s
+		end
+		k = k + 1
+	end
+end
+
+-- how a gun goes two-handed: "alt", "both" or nil (shotguns, snipers, launchers: one at a time)
+local function dual_mode(w)
+	if w:is_pistol() then
+		return "alt"
+	end
+	local ok, cls = pcall(function() return system_ini():r_string(w:section(), "class") end)
+	return ok and RIFLES[cls] and "both" or nil
+end
+
+local function set_on(a, w, m)
+	on, wpn_id, kind = true, w:id(), m
+	m = "alt"                                       -- (a rifle too until its trigger is held)
+	mode = m
+	fire_down = nil
+	local id = w:id()
+	if not base_mag[id] then
+		base_mag[id] = w:get_magazine_size()
+	end
+	w:set_magazine_size(base_mag[id] * 2)
+	if level.hud_dual_alt then
+		level.hud_dual_alt(m == "alt")
+	end
+	level.hud_dual(true)
+	trace("on: %s (%s), magazine %d -> %d", w:section(), kind, base_mag[id], base_mag[id] * 2)
+end
+
+local function set_off(a)
+	local w = wpn_id and level.object_by_id(wpn_id)
+	if w and base_mag[wpn_id] then
+		local size = base_mag[wpn_id]
+		w:set_magazine_size(size)
+		local n = w:get_ammo_in_magazine()
+		if n > size then
+			w:set_ammo_elapsed(size)
+			local sec = ammo_section(w)
+			if sec and w:parent() and w:parent():id() == a:id() then
+				alife():create_ammo(sec, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id(), n - size)
+			end
+			trace("off: %d rounds back to the backpack (%s)", n - size, tostring(sec))
+		end
+	end
+	on, wpn_id, mode, kind, fire_down = false, nil, nil, nil, nil
+	level.hud_dual(false)
+	if level.hud_dual_alt then
+		level.hud_dual_alt(false)
+	end
+	trace("off")
+end
+
+-- the victims' callback: the robot's hits with two rifles at once go in doubled (pistols in turn: one bullet a shot)
+function on_npc_before_hit(h)
+	if on and mode == "both" and h.weapon_id == wpn_id and db.actor and h.who_id == db.actor:id() then
+		h.power = h.power * 2
+		h.impulse = h.impulse * 1.5
+	end
+end
+
+-- (a helicopter too: engine E29 makes it take the callback's hit - two AKs at a Mi-24's tail rotor, user 2026-11-16;
+-- it has no alive(), its health says it)
+local function heli_up(o)
+	local ok, up = pcall(function() return o:section() == "helicopter" and o:get_helicopter():GetfHealth() > 0.005 end)
+	return ok and up
+end
+
+local function scan(a)
+	local p = a:position()
+	for id, s in pairs(db.storage) do
+		local o = s.object or level.object_by_id(id)
+		if o and id ~= a:id() and o:position():distance_to(p) < SCAN_R
+			and (((IsStalker(o) or IsMonster(o)) and o:alive()) or heli_up(o)) then
+			o:set_callback(callback.entity_alive_before_hit, on_npc_before_hit)
+		end
+	end
+end
+
+-- a rifle held twice: in turn or both at once (the HUD: E27's separate hands or E26's one model twice)
+local function set_mode(m, why)
+	if mode ~= m then
+		mode = m
+		if level.hud_dual_alt then
+			level.hud_dual_alt(m == "alt")
+		end
+		trace("mode %s (%s)", m, why)
+	end
+end
+
+-- (portal_mod's key callbacks: the press comes before the weapon sees it, so a tap's shot is already "in turn")
+function on_key_press(dik, bind)
+	if on and kind == "both" and bind == key_bindings.kWPN_FIRE then
+		fire_down = time_global()
+		set_mode("alt", "trigger down")
+	end
+end
+
+function on_key_release(dik, bind)
+	if bind == key_bindings.kWPN_FIRE and fire_down then
+		fire_down = nil
+		if on and kind == "both" then
+			set_mode("alt", "trigger up")
+		end
+	end
+end
+
+local next_check = 0
+
+function update()
+	local a = db.actor
+	if not a or not level.hud_dual then
+		return
+	end
+	local now = time_global()
+	if on and kind == "both" and fire_down and mode ~= "both" and now - fire_down >= HOLD_MS then
+		set_mode("both", string.format("trigger held %d ms", now - fire_down))
+	end
+	local w = a:active_item()
+	if now < next_check and (not on or (w and w:id() == wpn_id)) then
+		return                                      -- (the backpack is looked through 4 times a second)
+	end
+	next_check = now + 250
+	local want = enabled() and w and dual_mode(w) and twin_of(a, w) and dual_mode(w) or nil
+	if want and (not on or wpn_id ~= w:id()) then
+		if on then
+			set_off(a)
+		end
+		set_on(a, w, want)
+	elseif not want and on then
+		set_off(a)
+	end
+	if on and now >= next_scan then
+		next_scan = now + SCAN_MS
+		scan(a)
+	end
+end
+
+function reset()
+	on, wpn_id, mode, kind, fire_down = false, nil, nil, nil, nil
+	base_mag = {}
+	next_scan = 0
+	next_check = 0
+	if level.hud_dual then
+		level.hud_dual(false)
+	end
+	if level.hud_dual_alt then
+		level.hud_dual_alt(false)
+	end
+end
+
+function is_on()
+	return on
+end
+
+function get_mode()
+	return mode
+end

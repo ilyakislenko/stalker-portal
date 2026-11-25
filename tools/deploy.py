@@ -3,6 +3,9 @@
   python -I tools/deploy.py                 install (first run backs up the files it patches + saves)
   python -I tools/deploy.py --autotest X    install with [portal_mod] autotest = X (a lab scenario), autotest_quit = true
   python -I tools/deploy.py --uninstall     remove our files and hook lines
+  python -I tools/deploy.py --heli-nogun    also install Wild Territory's geometry without the Mi-24 wreck's nose gun
+                                            (tools/heli_gun.py; for the T-800 takes only - any deploy without the
+                                            flag, and --uninstall, take that copy out again)
 
 What it touches in the game:
   gamedata/config/portal_mod/*, gamedata/scripts/portal_mod.script, pm_*.script, mod_manager.script,
@@ -24,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "mod" / "gamedata"
 GEN = ROOT / "_gen" / "gamedata"  # converted from the user's Portal 2 by tools/p2_assets.py (never committed)
+OPT = {"heli_nogun": ROOT / "_gen" / "opt" / "l06_heli_nogun"}  # optional gamedata overlays, only on their flag
 GAME = Path(r"E:\Games\S.T.A.L.K.E.R. Shadow of Chernobyl")
 GD = GAME / "gamedata"
 SAVES = Path(r"C:\Users\User\docume~1\stalke~3\savedgames")
@@ -96,6 +100,24 @@ def copy_files(autotest):
         print(f"  {rel}")
 
 
+def opt_files(name):
+    root = OPT[name]
+    return [(p, p.relative_to(root)) for p in root.rglob("*") if p.is_file()] if root.exists() else []
+
+
+def set_opt(name, on):
+    """An overlay's files in (copied) or out (removed - only a file that is byte-for-byte our copy)."""
+    for p, rel in opt_files(name):
+        dst = GD / rel
+        if on:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            print(f"  {rel} ({name})")
+        elif dst.exists() and dst.stat().st_size == p.stat().st_size and dst.read_bytes() == p.read_bytes():
+            dst.unlink()
+            print(f"  removed {rel} ({name})")
+
+
 def patch_hooks():
     """Our marked lines into the game's files; each line once (a re-run adds nothing)."""
     for rel, hooks in HOOKS.items():
@@ -142,6 +164,8 @@ def patch_external():
 
 
 def uninstall():
+    for name in OPT:
+        set_opt(name, False)
     for _, rel in our_files():
         dst = GD / rel
         if dst.exists():
@@ -166,12 +190,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--autotest", metavar="SCENARIO", help="a lab scenario: boots, portals, gun, bar, npc, walk, mods...")
     ap.add_argument("--uninstall", action="store_true")
+    ap.add_argument("--heli-nogun", action="store_true", help="Wild Territory without the Mi-24 wreck's nose gun")
     a = ap.parse_args()
     if a.uninstall:
         uninstall()
         return
     backup_once()
     copy_files(a.autotest)
+    set_opt("heli_nogun", a.heli_nogun)
     patch_external()
     patch_hooks()
 

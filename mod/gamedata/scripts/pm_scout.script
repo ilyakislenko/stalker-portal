@@ -1,0 +1,272 @@
+-- Lab scenario "scout": what a level offers the video's shots, read off the level itself. Logs "SCOUT" lines:
+--   census - who lives here (stalkers, mutants: section, count, where);
+--   peaks  - the highest structures (chimneys, towers, roofs): a height scan over the level, the tops that stand out of
+--            the ground round them, each refined to its top point and how much of it one can stand on;
+--   views  - a screenshot from far over each side of the level and of each peak (in that order, _lab screenshots).
+-- No shots, nothing changed on the level: the cinema scenario's places are chosen from this.
+
+local UP = vector():set(0, 1, 0)
+local DOWN = vector():set(0, -1, 0)
+local STEP = 5 -- m, the height scan's grid
+local PEAKS = 12
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("SCOUT " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function vs(p)
+	return string.format("(%.0f, %.0f, %.0f)", p.x, p.y, p.z)
+end
+
+local function census()
+	local here = game_graph():vertex(db.actor:game_vertex_id()):level_id()
+	local by = {}
+	for id, se in alife():objects() do
+		local cls = se:clsid()
+		if (IsStalker(nil, cls) or IsMonster(nil, cls)) and id ~= 0 and se.m_game_vertex_id
+			and game_graph():vertex(se.m_game_vertex_id):level_id() == here then
+			local name = se:section_name()
+			local g = by[name] or { n = 0, x = 0, y = 0, z = 0, near = nil, nd = 1e9 }
+			local p = se.position
+			g.n, g.x, g.y, g.z = g.n + 1, g.x + p.x, g.y + p.y, g.z + p.z
+			local d = p:distance_to(db.actor:position())
+			if d < g.nd then
+				g.near, g.nd = vector():set(p), d
+			end
+			by[name] = g
+		end
+	end
+	local names = {}
+	for name in pairs(by) do
+		table.insert(names, name)
+	end
+	table.sort(names, function(a, b) return by[a].n > by[b].n end)
+	for _, name in ipairs(names) do
+		local g = by[name]
+		trace("census %-32s x%-3d centre (%.0f, %.0f, %.0f) nearest %s %.0f m", name, g.n, g.x / g.n, g.y / g.n, g.z / g.n, vs(g.near), g.nd)
+	end
+end
+
+-- the height of the first static surface under (x, z), from over the level
+local function top_at(x, z, box)
+	local from = v3(x, box.max.y + 2, z)
+	local rq = level.ray_query(from, DOWN, box.max.y - box.min.y + 4, rq_target.rqtStatic, db.actor)
+	return rq.result and (from.y - rq.range) or nil
+end
+
+local function scan(box)
+	local nx = math.floor((box.max.x - box.min.x) / STEP)
+	local nz = math.floor((box.max.z - box.min.z) / STEP)
+	local h, hits = {}, 0
+	for i = 0, nx do
+		local col = {}
+		for j = 0, nz do
+			col[j] = top_at(box.min.x + i * STEP, box.min.z + j * STEP, box)
+			if col[j] then
+				hits = hits + 1
+			end
+		end
+		h[i] = col
+		if i % 4 == 0 then
+			coroutine.yield()
+		end
+	end
+	trace("scan %dx%d cells of %d m, %d hit", nx + 1, nz + 1, STEP, hits)
+	local lo, hi, n = v3(1e9, 0, 1e9), v3(-1e9, 0, -1e9), 0
+	for i = 0, nx, 2 do
+		for j = 0, nz, 2 do
+			if h[i][j] then
+				local p = v3(box.min.x + i * STEP, h[i][j], box.min.z + j * STEP)
+				local lv = level.vertex_id(p)
+				if lv and lv < 4294967295 and level.vertex_position(lv):distance_to(p) < 3 then
+					n = n + 1
+					lo.x, lo.z = math.min(lo.x, p.x), math.min(lo.z, p.z)
+					hi.x, hi.z = math.max(hi.x, p.x), math.max(hi.z, p.z)
+				end
+			end
+		end
+		if i % 8 == 0 then
+			coroutine.yield()
+		end
+	end
+	trace("walkable: %d cells of %d m, x %.0f..%.0f, z %.0f..%.0f", n, 2 * STEP, lo.x, hi.x, lo.z, hi.z)
+	return h, nx, nz
+end
+
+-- the tops: the highest cell within 15 m round and 15 m over the lowest within 40 m round
+local function peaks(h, nx, nz, box)
+	local found = {}
+	for i = 0, nx do
+		for j = 0, nz do
+			local c = h[i][j]
+			if c then
+				local top = true
+				for di = -3, 3 do
+					local col = h[i + di]
+					for dj = -3, 3 do
+						local o = col and col[j + dj]
+						if o and (o > c or (o == c and (di < 0 or (di == 0 and dj < 0)))) then
+							top = false
+						end
+					end
+				end
+				if top then
+					local low = c
+					for di = -8, 8 do
+						local col = h[i + di]
+						for dj = -8, 8 do
+							local o = col and col[j + dj]
+							if o and o < low then
+								low = o
+							end
+						end
+					end
+					if c - low > 15 then
+						local near = c
+						for di = -2, 2 do
+							local col = h[i + di]
+							for dj = -2, 2 do
+								local o = col and col[j + dj]
+								if o and o < near then
+									near = o
+								end
+							end
+						end
+						table.insert(found, { x = box.min.x + i * STEP, z = box.min.z + j * STEP, y = c, rise = c - low, steep = c - near })
+					end
+				end
+			end
+		end
+		if i % 16 == 0 then
+			coroutine.yield()
+		end
+	end
+	table.sort(found, function(a, b)
+		local sa, sb = a.steep > 10, b.steep > 10
+		if sa ~= sb then
+			return sa
+		end
+		return a.y > b.y
+	end)
+	return found
+end
+
+-- a top's highest point on a 1 m grid round it, and how many square metres of it lie within 0.8 m of that
+local function refine(p, box)
+	local best = { y = -1e9 }
+	local grid = {}
+	for dx = -6, 6 do
+		for dz = -6, 6 do
+			local y = top_at(p.x + dx, p.z + dz, box)
+			if y then
+				table.insert(grid, y)
+				if y > best.y then
+					best = { x = p.x + dx, y = y, z = p.z + dz }
+				end
+			end
+		end
+	end
+	local flat = 0
+	for _, y in ipairs(grid) do
+		if best.y - y < 0.8 then
+			flat = flat + 1
+		end
+	end
+	return v3(best.x, best.y, best.z), flat
+end
+
+local function view(tag, from, at)
+	level.cine_cam(from, vector():sub(at, from), 0)
+	wait(1500)
+	local dik = bind_to_dik(key_bindings.kSCREENSHOT) -- no "screenshot" console command in OGSR: the game's key
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+	trace("view %s from %s at %s", tag, vs(from), vs(at))
+	wait(700)
+end
+
+local function scout()
+	get_console():execute("g_god on") -- lab only: hours of the clock moved on, the level's own fights
+	pm_cinema.set_hour(14)
+	st.air = true
+	wait(1500)
+	local box = level.get_bounding_volume()
+	trace("level %s, box %s..%s, actor %s, %02d:%02d, weather %s", level.name(), vs(box.min), vs(box.max), vs(db.actor:position()),
+		level.get_time_hours(), level.get_time_minutes(), tostring(level.get_weather()))
+	census()
+	local h, nx, nz = scan(box)
+	local found = peaks(h, nx, nz, box)
+	local tops = {}
+	for k = 1, math.min(PEAKS, #found) do
+		local f = found[k]
+		local p, flat = refine(f, box)
+		local lv = level.vertex_id(v3(p.x, p.y, p.z))
+		local lvp = lv and lv < 4294967295 and level.vertex_position(lv)
+		trace("peak %2d %s rise %.0f m, steep %.0f m, flat %d m2, AI vertex %s", k, vs(p), f.rise, f.steep, flat, lvp and string.format("%.0f m off", lvp:distance_to(p)) or "none")
+		table.insert(tops, p)
+		coroutine.yield()
+	end
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	local c = v3((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2)
+	local ex, ez = (box.max.x - box.min.x) / 2, (box.max.z - box.min.z) / 2
+	for k, side in ipairs({ { 0, -1, "south" }, { 1, 0, "east" }, { 0, 1, "north" }, { -1, 0, "west" } }) do
+		view(side[3], v3(c.x + side[1] * ex * 0.55, box.max.y + 120, c.z + side[2] * ez * 0.55), v3(c.x, box.min.y, c.z))
+	end
+	for k, p in ipairs(tops) do
+		local out = v3(p.x - c.x, 0, p.z - c.z)
+		if out:magnitude() < 1 then
+			out = v3(0, 0, -1)
+		end
+		out:normalize()
+		view("peak " .. k, v3(p.x + out.x * 45, p.y + 18, p.z + out.z * 45), p)
+	end
+	level.cine_cam_off()
+	get_console():execute("hud_draw 1")
+	get_console():execute("hud_crosshair 1")
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	if not st then
+		st = { t = time_global() + 4000 }
+		portal_mod.trace("AUTOTEST armed (scout)")
+		return
+	end
+	if st.air then
+		pm_cinema.clear_air()
+	end
+	if st.done or time_global() < st.t then
+		return
+	end
+	st.co = st.co or coroutine.create(scout)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		if level.cine_cam_off then
+			level.cine_cam_off()
+		end
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT DONE (scout)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

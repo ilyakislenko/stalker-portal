@@ -1,0 +1,94 @@
+-- Per-frame export for the wallhack overlay drawn in post: the camera, and every live man near with his bones and
+-- which of them the camera sees (a ray through the static geometry). Off unless $app_data_root$/esp_on exists, so it
+-- costs nothing in a normal game. Appends to $app_data_root$/esp_frames.txt:
+--   L <level> <time_global>                               a level (re)loaded: the log restarts here
+--   F <time_global> <cam x y z> <dir x y z> <fov> <aspect> one line a frame, then for each man:
+--   N <id> <rel> <alive> <vis mask> <x y z> * #BONES      rel: 1 enemy of the actor, 0 not; vis bit k: bone k seen
+local BONES = { "bip01_head", "bip01_neck", "bip01_spine2", "bip01_spine1", "bip01_spine", "bip01_pelvis",
+	"bip01_l_upperarm", "bip01_l_forearm", "bip01_l_hand", "bip01_r_upperarm", "bip01_r_forearm", "bip01_r_hand",
+	"bip01_l_thigh", "bip01_l_calf", "bip01_l_foot", "bip01_r_thigh", "bip01_r_calf", "bip01_r_foot" }
+local RANGE = 90
+local RESCAN = 15                                       -- frames between looking round for men
+
+local st = nil                                          -- nil: not checked yet; false: off
+
+local function app_file(name)
+	return getFS():update_path("$app_data_root$", name)
+end
+
+local function rescan()
+	local ids = {}
+	local a = db.actor
+	level.iterate_nearest(a:position(), RANGE, function(o)
+		if o:id() ~= a:id() and IsStalker(o) and (o:alive() or st.dead[o:id()]) then
+			table.insert(ids, o:id())
+		end
+		return false
+	end)
+	st.ids = ids
+end
+
+local function man_line(o, cam)
+	local id = o:id()
+	local alive = o:alive()
+	if not alive then
+		st.dead[id] = st.dead[id] or time_global()
+		if time_global() - st.dead[id] > 4000 then
+			return nil                                  -- 4 s of a body for the fade, then no more
+		end
+	end
+	local rel = (o:relation(db.actor) == game_object.enemy) and 1 or 0
+	local out, mask = {}, 0
+	for k, b in ipairs(BONES) do
+		local p = o:bone_position(b)
+		out[k] = string.format("%.3f %.3f %.3f", p.x, p.y, p.z)
+		local d = vector():sub(p, cam)
+		local dist = d:magnitude()
+		if dist > 0.05 then
+			d:normalize()
+			local rq = level.ray_query(cam, d, dist - 0.05, rq_target.rqtStatic, db.actor)
+			if not rq.result then
+				mask = mask + 2 ^ (k - 1)
+			end
+		end
+	end
+	return string.format("N %d %d %d %d %s", id, rel, alive and 1 or 0, mask, table.concat(out, " "))
+end
+
+function update()
+	if st == false or not db.actor then
+		return
+	end
+	if st == nil then
+		local f = io.open(app_file("esp_on"), "r")
+		if not f then
+			st = false
+			return
+		end
+		f:close()
+		st = { f = io.open(app_file("esp_frames.txt"), "a"), buf = {}, n = 0, dead = {}, ids = {} }
+		st.f:write(string.format("L %s %d\n", level.name(), time_global()))
+	end
+	st.n = st.n + 1
+	if st.n % RESCAN == 1 then
+		rescan()
+	end
+	local dev = device()
+	local c, d = dev.cam_pos, dev.cam_dir
+	local cam = vector():set(c)
+	table.insert(st.buf, string.format("F %d %.4f %.4f %.4f %.5f %.5f %.5f %.3f %.5f", time_global(), c.x, c.y, c.z, d.x, d.y, d.z, dev.fov, dev.aspect_ratio))
+	for _, id in ipairs(st.ids) do
+		local o = level.object_by_id(id)
+		if o then
+			local line = man_line(o, cam)
+			if line then
+				table.insert(st.buf, line)
+			end
+		end
+	end
+	if #st.buf > 400 then
+		st.f:write(table.concat(st.buf, "\n"), "\n")
+		st.f:flush()
+		st.buf = {}
+	end
+end

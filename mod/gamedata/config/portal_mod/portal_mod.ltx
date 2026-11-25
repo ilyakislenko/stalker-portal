@@ -2,7 +2,7 @@
 ; Kept as UTF-8 in the repo; deploy.py writes it to the game as cp1251 (the game's text encoding).
 
 [portal_mod]
-dev             = true      ; F9: give long fall boots, F10: jump-test drop from 12 m, F8: give portal gun
+dev             = true      ; F9: give long fall boots, F10: jump-test drop from 12 m, F8: give portal gun, F5: an arsenal (RPG, RG-6, minigun, grenades)
 autotest        = none      ; lab scenario after a save loads: none | boots | gallery | portals | gun | bar | npc | walk | mods (tools\deploy.py --autotest X)
 autotest_quit   = false     ; quit the game when the scenario is done
 
@@ -116,3 +116,222 @@ telepatic_immunity      = 1.0
 chemical_burn_immunity  = 1.0
 explosion_immunity      = 1.0
 fire_wound_immunity     = 1.0
+
+;------------------------------------------------------------------------------------------------
+; Wolf's suit (the video gag "the robot takes Wolf's gear"): the stalker suit, worn it shows Wolf's own model in third
+; person (his NPC visual as the actor's). scripts\pm_wolf.script hands it over.
+[pm_wolf_outfit]:stalker_outfit
+$spawn                  = "outfit\pm_wolf_outfit"
+actor_visual            = actors\portal_mod\t800_neytral_balon_1.ogf
+
+; the same suit worn with the zombies' gait (part 2's Yantar disguise, 2026-11-23): tools\t800_zwalk.py's copy of the
+; model with actors\zombie_animation in its motion refs (pm_t800 t800:zwalk)
+[pm_t800_zwalk_outfit]:pm_wolf_outfit
+$spawn                  = "outfit\pm_t800_zwalk_outfit"
+actor_visual            = actors\portal_mod\t800_neytral_balon_1_zw.ogf
+
+; the NII show's commander (pm_t800 UL.agr_show, 2026-11-18): the base officers' beret (agr_soldier_commander1/2)
+[pm_show_chief]:stalker
+character_profile = agr_soldier_commander
+spec_rank = veteran
+community = military
+
+;------------------------------------------------------------------------------------------------
+; The Mi-24 wreck's nose gun torn off by the robot (part 2, Wild Territory; user 2026-11-23): the four-barrel
+; YakB-12.7 of the helicopter lying by Kruglov's scientists. tools\heli_gun.py cuts it out of the level's own mesh
+; (meshes\portal_mod\wpn_yakb.ogf, not shipped: the game's geometry; the same gun posed on the wreck is yakb_prop.ogf)
+; and makes the level's geometry without it (deploy.py --heli-nogun). The real gun fires 4000-4500 rounds a minute.
+; Held like a rifle in third person; the first-person view is still the AK's (the takes are filmed from outside).
+[wpn_yakb]:wpn_ak74
+$spawn                  = "weapons\wpn_yakb"
+description             = YakB-12.7: the Mi-24's four-barrel nose machine gun, torn off a wreck.
+inv_name                = YakB-12.7
+inv_name_short          = YakB-12.7
+inv_weight              = 8.0          ; (the real gun is ~45 kg; the robot's load stays under the overweight limit)
+cost                    = 0
+visual                  = portal_mod\wpn_yakb.ogf
+; the model's origin is the hand: 0.36 m behind it the back end, the muzzle 0.84 m ahead, the bore 0.13 m above it
+position                = -0.026, -0.172, 0
+orientation             = 0, 0, 0
+fire_point              = 0, 0.130, 0.839
+fire_point2             = 0, 0.130, 0.839
+shell_point             = 0, 0.130, -0.060
+ammo_class              = ammo_yakb
+ammo_mag_size           = 300
+ammo_limit              = 300
+ammo_current            = 300
+ammo_elapsed            = 300
+startup_ammo            = 300
+rpm                     = 4000
+hit_power               = 1.2, 1.2, 1.2, 1.2
+hit_impulse             = 260
+fire_distance           = 800
+bullet_speed            = 830
+fire_dispersion_base    = 0.35
+cam_dispersion          = 0.05
+cam_dispersion_inc      = 0.0
+flame_particles         = weapons\heli_weapon
+snd_shoot               = weapons\weapon_heli
+snd_shoot1              = weapons\weapon_heli1
+snd_shoot2              = weapons\weapon_heli
+snd_shoot3              = weapons\weapon_heli1
+grenade_class           = ammo_vog-25
+grenade_launcher_status = 0
+scope_status            = 0
+silencer_status         = 0
+
+[ammo_yakb]:ammo_7.62x54_7h1
+$spawn                  = "weapons\ammo\ammo_yakb"
+inv_name                = 12.7x108
+inv_name_short          = 12.7x108
+box_size                = 300
+k_hit                   = 1.0
+tracer                  = on
+
+;------------------------------------------------------------------------------------------------
+; The M134 minigun for the T-800 (user 2026-11-24: "the minigun from Povelitel Zony" - that mod is a cheat menu with
+; no weapons of its own; the real one is in S.T.A.L.K.E.R.: Cut Weapons Restored v1.1 by Jacob_MP, ModDB, whose model
+; folder olr\m_134 is Oblivion Lost Remake 2.5's by boredgunner; the M134 was planned for SoC and cut - its textures are
+; still in gamedata.db8). tools\minigun_import.py copies its meshes, textures and sounds into _gen (never committed).
+; The numbers from CWR's w_cwr_m134.ltx, except: the rate (2000 -> 3000 a minute: the real gun 2000-6000), the hit
+; (5.65 a bullet -> 1.0, fifty a second), the weight (24 kg -> 8: the robot's load stays under the overweight limit).
+[wpn_m134]:identity_immunities
+GroupControlSection     = spawn_group
+discovery_dependency    =
+$spawn                  = "weapons\wpn_m134"
+$npc                    = on
+$prefetch               = 8
+scheduled               = off
+cform                   = skeleton
+class                   = WP_LR300
+min_radius              = 0
+max_radius              = 50
+description             = M134 Minigun: a six-barrel 7.62x51 rotary machine gun.
+ef_main_weapon_type     = 2
+ef_weapon_type          = 6
+holder_range_modifier   = 1.0
+holder_fov_modifier     = 0.7
+cost                    = 0
+weapon_class            = assault_rifle
+ammo_class              = ammo_m134
+ammo_mag_size           = 500
+ammo_limit              = 500
+ammo_elapsed            = 500
+ammo_current            = 500
+startup_ammo            = 500
+fire_modes              = -1
+hand_dependence         = 1
+single_handed           = 0
+slot                    = 2
+animation_slot          = 10
+inv_name                = M134 Minigun
+inv_name_short          = M134
+inv_weight              = 8.0
+; (CWR draws it at 9,31 of its own icon atlas, which we do not take: the Gauss rifle's cell stands in)
+inv_grid_width          = 5
+inv_grid_height         = 2
+inv_grid_x              = 10
+inv_grid_y              = 6
+kill_msg_x              = 0
+kill_msg_y              = 123
+kill_msg_width          = 69
+kill_msg_height         = 30
+fire_dispersion_base    = 0.18
+control_inertion_factor = 1.24
+cam_relax_speed         = 2.0
+cam_dispersion          = 0.3
+cam_dispersion_inc      = 0.0
+cam_dispertion_frac     = 1.0
+cam_max_angle           = 5.0
+cam_max_angle_horz      = 1.0
+cam_step_angle_horz     = 1.85
+fire_dispersion_condition_factor = 5
+misfire_probability     = 0.0
+misfire_condition_k     = 0.05
+condition_shot_dec      = 0.0000001
+; the world model's muzzle (CWR's numbers; the mesh's box: x 0.16..0.41, y -0.34..-0.04, z 0.44..1.43)
+fire_point              = 0.251, -0.256, 1.6
+fire_point2             = 0.251, -0.256, 1.6
+flame_particles         = weapons\generic_weapon05
+smoke_particles         = weapons\generic_shoot_00
+grenade_flame_particles = weapons\generic_weapon01
+shell_point             = 0.00, 0.262, 0.189
+shell_particles         = weapons\generic_shells
+PDM_disp_base           = 2.8
+PDM_disp_vel_factor     = 4.7
+PDM_disp_accel_factor   = 4.5
+PDM_crouch              = 2.6
+PDM_crouch_no_acc       = 2.4
+hit_power               = 1.0, 1.0, 1.0, 1.0
+hit_impulse             = 120
+hit_type                = fire_wound
+fire_distance           = 800
+bullet_speed            = 850
+rpm                     = 3000
+sprint_allowed          = false
+use_aim_bullet          = false
+time_to_aim             = 1.0
+silencer_hit_power      = 0.74
+silencer_hit_impulse    = 120
+silencer_fire_distance  = 200
+silencer_bullet_speed   = 600
+hud                     = wpn_m134_hud
+; in the right hand (third person); CWR's numbers
+position                = -0.25, 0.095, -0.535
+orientation             = 0, 0, 0
+strap_position          = 0.00, 0.00, 0.00
+strap_orientation       = 0, 0, 0
+strap_bone0             = bip01_spine2
+strap_bone1             = bip01_spine1
+; the barrels spin while it fires (user 2026-11-24): CWR's rigid model re-skinned with spin cycles by
+; tools\minigun_spin_ogf.py, played by pm_minigun.script
+visual                  = portal_mod\m134\wpn_m134_spin.ogf
+light_color             = 0.6, 0.5, 0.3
+light_range             = 5
+light_var_color         = 0.05
+light_var_range         = 0.5
+light_time              = 0.2
+ph_mass                 = 7
+scope_status            = 0
+silencer_status         = 0
+grenade_launcher_status = 0
+zoom_enabled            = false
+scope_zoom_factor       = 55
+snd_draw                = portal_mod\m134\minigun_draw
+snd_holster             = portal_mod\m134\minigun_holster
+snd_shoot               = portal_mod\m134\minigun_shot
+snd_shoot1              = portal_mod\m134\minigun_shot
+snd_shoot2              = portal_mod\m134\minigun_shot
+snd_shoot3              = portal_mod\m134\minigun_shot
+snd_empty               = weapons\gen_empty, 0.5
+snd_reload              = portal_mod\m134\minigun_reload
+snd_switch              = weapons\groza_switch, 1.0, 0.5
+
+[wpn_m134_hud]
+shell_point             = -50.256, -50.12, -50.65
+shell_dir               = 0.0, -1.0, 0.0
+fire_point              = -0.08, -0.07, 0.45
+fire_bone               = fire
+orientation             = 0, 0.0, -1.5
+position                = -0.06, -0.07, 0.2
+visual                  = portal_mod\m134\wpn_m134_hud.ogf
+anim_idle               = nw_idle2
+anim_idle_aim           = nw_idle2
+anim_reload             = reload
+anim_draw               = nw_draw3
+anim_holster            = nw_sprint2
+anim_shoot              = nw_fire2
+anim_idle_sprint        = nw_idle2
+zoom_offset             = -0.15490, 0.0470, -0.1
+zoom_rotate_x           = 0.040
+zoom_rotate_y           = 0.035
+zoom_hide_crosshair     = true
+
+[ammo_m134]:ammo_7.62x54_7h1
+$spawn                  = "weapons\ammo\ammo_m134"
+visual                  = portal_mod\m134\ammo_m134.ogf
+inv_name                = 7.62x51 NATO
+inv_name_short          = 7.62x51
+box_size                = 500
+k_hit                   = 1.0
+tracer                  = on

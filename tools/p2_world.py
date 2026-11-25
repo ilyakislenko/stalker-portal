@@ -24,9 +24,10 @@ import owpg  # noqa: E402
 from p2_assets import PORTAL2  # noqa: E402
 from make_icons import write_dds_bgra  # noqa: E402
 from p2_gun_ogf import (OGF_HEADER, OGF_TEXTURE, OGF_VERTICES, OGF_INDICES, OGF_CHILDREN, OGF_S_BONE_NAMES,  # noqa: E402
-                        OGF_S_IKDATA, MT_SKELETON_GEOMDEF_ST, VF_3W, chunk, sz, header)
+                        OGF_S_IKDATA, MT_SKELETON_GEOMDEF_ST, chunk, sz, header)
 
 MT_SKELETON_RIGID = 10
+VF_1W = 0x12071980  # OGF_VERTEXFORMAT_FVF_1L: one bone a vertex, the stock world guns' format (with 3W the world model drew nothing)
 MDL = "models/weapons/w_portalgun"
 OWPG = ROOT / "_p2" / "w_portalgun.owpg"
 OUT = ROOT / "_gen" / "gamedata" / "meshes" / "portal_mod" / "wpn_portalgun.ogf"
@@ -103,9 +104,9 @@ def build(names):
         T = np.cross(Nu, [0.0, 1.0, 0.0]) + 1e-6
         T /= np.linalg.norm(T, axis=1, keepdims=True)
         B = np.cross(Nu, T)
-        verts = bytearray(struct.pack("<II", VF_3W, len(used)))
+        verts = bytearray(struct.pack("<II", VF_1W, len(used)))
         for v in range(len(used)):
-            verts += struct.pack("<3H12f2f2f", 0, 0, 0, *Pu[v], *Nu[v], *T[v], *B[v], 1.0, 0.0, UV[v][0], UV[v][1])
+            verts += struct.pack("<12f2fI", *Pu[v], *Nu[v], *T[v], *B[v], UV[v][0], UV[v][1], 0)
         idx = struct.pack("<I", t.size) + struct.pack(f"<{t.size}H", *t.reshape(-1).tolist())
         child = chunk(OGF_HEADER, header(MT_SKELETON_GEOMDEF_ST, Pu))
         child += chunk(OGF_TEXTURE, sz(names.get(tex.lower(), "portal_mod\\" + tex.lower())) + sz(SHADER))

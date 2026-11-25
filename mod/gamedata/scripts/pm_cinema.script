@@ -1,0 +1,3172 @@
+-- Lab scenario "cine": shots for the video, the player seen from outside through a scene's camera (engine E21,
+-- level.cine_cam). autotest = cine (the level's shots, LEVELS) or cine:loop,juggle (some of them). Any open level: a
+-- drone over it, the energy trampoline, its own creatures juggled and fired off, the dive from its highest top across
+-- it (places found by survey()). On Cordon (save "all"):
+--   intro   - the Marked One with the gun, the camera going round him; a blue portal on the ground in front
+--   loop    - orange over it facing down: an endless fall, faster each time; then orange turned up - a launch over Cordon
+--   juggle  - bandits in the endless fall, the player watching them; then launched
+--   drop    - a fall from 90 m in the long fall boots, slow motion at the ground
+--   tunnel  - two facing portals: an endless row of the player; then he walks round and round through them
+-- Each shot is a coroutine; the camera follows a function of the moment every frame. Logs "CINE" lines (shots, speeds);
+-- the takes are judged by eye.
+
+local H = pm_bar_test
+local UP = vector():set(0, 1, 0)
+local DOWN = vector():set(0, -1, 0)
+local SPOT = vector():set(-200.0, -20.0, -142.0) -- open ground on Cordon (pm_stutter_test)
+
+local st = nil
+local cam = {} -- fn() -> where the camera wants to be, what it looks at; k: smoothing (1/s, 0: locked); fov
+
+local function trace(fmt, ...)
+	portal_mod.trace("CINE " .. string.format(fmt, ...))
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function along(p, dir, k)
+	return vector():set(p):add(vector():set(dir):mul(k))
+end
+
+local function feet()
+	return db.actor:position()
+end
+
+local function body(h)
+	local p = feet()
+	return v3(p.x, p.y + (h or 1.3), p.z)
+end
+
+local function speed()
+	return level.actor_velocity():magnitude()
+end
+
+-- the ground right under p (a short ray: nil in the air)
+local function ground_near(p, reach)
+	local rq = level.ray_query(v3(p.x, p.y + 0.5, p.z), DOWN, 0.5 + reach, rq_target.rqtStatic, db.actor)
+	return rq.result and (p.y + 0.5 - rq.range) or nil
+end
+
+local function look_at(p)
+	local eye = pm_portals.eye_view()
+	H.look_dir(vector():sub(p, eye):normalize())
+end
+
+local function time_factor(k)
+	get_console():execute(string.format("time_factor %.2f", k))
+end
+
+---------------------------------------------------------------------------------------------------- the air
+-- The game's weathers end the view in fog at 230..350 m; a flight over a whole level wants it 1 km out. The two weather
+-- descriptors being blended this hour get the longer fog every frame (they are the cycle's own: the lab session only).
+local AIR = 1000
+
+function clear_air(far)
+	far = far or AIR
+	local env = level.environment and level.environment()
+	if not env then
+		return
+	end
+	for i = 0, 1 do
+		local d = env:getCurrentWeather(i)
+		if d and d.fog_distance < far then
+			d.fog_distance = far
+			d.far_plane = far + 100
+			d.fog_density = math.min(d.fog_density, 0.6)
+		end
+	end
+end
+
+-- the game's clock forward to hour h (a clear hour of the level's weather), the weather redone for it
+function set_hour(h)
+	local dh = (h - level.get_time_hours() + 24) % 24
+	local dm = (60 - level.get_time_minutes()) % 60
+	if dm > 0 then
+		dh = (dh + 23) % 24
+	end
+	level.advance_game_time((dh * 60 + dm) * 60000)
+	level.set_weather(level.get_weather(), true)
+	portal_mod.trace(string.format("CINE time %02d:%02d, weather %s", level.get_time_hours(), level.get_time_minutes(), level.get_weather()))
+end
+
+---------------------------------------------------------------------------------------------------- the camera
+local function cam_set(fn, k, fov)
+	cam.fn, cam.k, cam.fov, cam.cut = fn, k or 0, fov or 0, true
+end
+
+local function cam_update(dt)
+	if cam.fp then
+		cam.fp(dt)
+		return
+	end
+	if not cam.fn then
+		return
+	end
+	local want, target = cam.fn()
+	-- never under the ground: a camera beside a fast flight went into a hill and showed the level from inside
+	local rq = level.ray_query(v3(want.x, want.y + 25, want.z), DOWN, 25.4, rq_target.rqtStatic, db.actor)
+	if rq.result then
+		want.y = math.max(want.y, want.y + 25 - rq.range + 0.4)
+	end
+	-- nothing solid between it and what it looks at: it comes in front of a wall or a trunk in the way
+	local to = vector():sub(want, target)
+	local len = to:magnitude()
+	if len > 1.5 then
+		to:normalize()
+		rq = level.ray_query(target, to, len, rq_target.rqtStatic, db.actor)
+		if rq.result and rq.range > 1 then
+			want = along(target, to, rq.range - 0.8)
+		end
+	end
+	if cam.cut or not cam.p then
+		cam.p, cam.t, cam.cut = vector():set(want), vector():set(target), false
+	elseif cam.k > 0 then
+		cam.p:add(vector():sub(want, cam.p):mul(1 - math.exp(-dt * cam.k)))
+		cam.t:add(vector():sub(target, cam.t):mul(1 - math.exp(-dt * 4 * cam.k)))
+	else
+		cam.p:set(want)
+		cam.t:set(target)
+	end
+	level.cine_cam(cam.p, vector():sub(cam.t, cam.p), cam.fov)
+end
+
+-- round c at radius r, height h over c, from angle a0 to a1 (radians, 0 = +z) over ms; c may be a function
+local function orbit(c, r, h, a0, a1, ms, r1, h1)
+	local t0 = time_global()
+	return function()
+		local k = math.min(1, (time_global() - t0) / ms)
+		k = k * k * (3 - 2 * k)
+		local o = type(c) == "function" and c() or c
+		local a, rr, hh = a0 + (a1 - a0) * k, r + ((r1 or r) - r) * k, h + ((h1 or h) - h) * k
+		return v3(o.x + math.sin(a) * rr, o.y + hh, o.z + math.cos(a) * rr), o
+	end
+end
+
+local function angle_of(d)
+	return math.atan2(d.x, d.z)
+end
+
+---------------------------------------------------------------------------------------------------- the player
+local function walk(on)
+	if on and not st.walk_dik then
+		st.walk_dik = bind_to_dik(key_bindings.kFWD)
+		level.send_event_key_press(st.walk_dik)
+	elseif not on and st.walk_dik then
+		level.send_event_key_release(st.walk_dik)
+		st.walk_dik = nil
+	end
+end
+
+local function put(p, dir)
+	db.actor:set_actor_position(p, false)
+	if dir then
+		H.look_dir(dir)
+	end
+end
+
+local function to_slot(section, slot)
+	local a = db.actor
+	local item = a:object(section)
+	if not item then
+		return false
+	end
+	local held = a:item_in_slot(slot)
+	if held and held:id() ~= item:id() then
+		a:move_to_ruck(held)
+	end
+	a:move_to_slot(item, false)
+	a:activate_slot(slot)
+	return true
+end
+
+local function clear_portals()
+	pm_portals.remove(1)
+	pm_portals.remove(2)
+end
+
+-- the actor's travels through portals so far
+local function travels()
+	return pm_portals.travels or 0
+end
+
+-- open ground for the shots: nothing within clear m at head and 3.5 m height, open sky, on the AI graph, no
+-- living creature within guard m
+local function open_spot(p, clear, guard)
+	for _, hgt in ipairs({ 1.7, 3.5 }) do
+		local from = v3(p.x, p.y + hgt, p.z)
+		for k = 0, 11 do
+			local a = k * math.pi / 6
+			local d = v3(math.sin(a), 0, math.cos(a))
+			-- the level only: objects include the zones' shapes (Yantar's psy field, anomalies) - nothing one sees
+			local rq = level.ray_query(from, d, clear, rq_target.rqtStatic, db.actor)
+			if rq.result then
+				-- the ground rising (a hillside) is no obstacle: there the surface right over the hit is the hit
+				local hp = along(from, d, rq.range - 0.05)
+				local down = level.ray_query(v3(hp.x, hp.y + 2, hp.z), DOWN, 4, rq_target.rqtStatic, db.actor)
+				if not down.result or math.abs(hp.y + 2 - down.range - hp.y) > 0.6 then
+					return false, "crowded"
+				end
+			end
+		end
+	end
+	if level.ray_query(v3(p.x, p.y + 2, p.z), UP, 60, rq_target.rqtStatic, db.actor).result then
+		return false, "roofed"
+	end
+	local lv = level.vertex_id(p)
+	if lv == nil or lv >= 4294967295 or level.vertex_position(lv):distance_to(p) >= 3 then
+		return false, "off the AI graph"
+	end
+	-- nobody about: the level's people and mutants would fight the player through the shots
+	local busy = false
+	level.iterate_nearest(p, guard, function(o)
+		if (IsStalker(o) or IsMonster(o)) and o:id() ~= db.actor:id() and o:alive() then
+			busy = true
+		end
+		return busy
+	end)
+	if busy then
+		return false, "people about"
+	end
+	return true
+end
+
+local function find_spots_at(c, max, clear, guard, step)
+	local found = {}
+	st.why = { ground = 0, open = 0 }
+	for ring = step and 1 or 3, 14 do
+		local r = ring * (step or 25)
+		local n = math.floor(2 * math.pi * r / 25)
+		for k = 0, n - 1 do
+			local a = k * 2 * math.pi / n
+			local top = v3(c.x + math.sin(a) * r, c.y + 200, c.z + math.cos(a) * r)
+			local rq = level.ray_query(top, DOWN, 400, rq_target.rqtStatic, db.actor)
+			if rq.result then
+				local p = v3(top.x, top.y - rq.range, top.z)
+				st.why.ground = st.why.ground + 1
+				local ok, why = open_spot(p, clear, guard)
+				st.why[why or "open"] = (st.why[why or "open"] or 0) + 1
+				if ok then
+					table.insert(found, p)
+					if #found >= max then
+						return found
+					end
+				end
+			end
+			if k % 4 == 0 then
+				coroutine.yield()
+			end
+		end
+	end
+	return found
+end
+
+-- open spots in rings round c, 75..350 m out, nearest first: 22 m clear and nobody within 70 m, else 40 m, else
+-- anyone about; else 14 m clear, else 9 (trees by the camera spoil more than people far off)
+local function find_spots(c, max, only)
+	-- only: close round c alone, people about or not (a shot by a crowd)
+	for _, how in ipairs(only and { { 22, 0 }, { 14, 0 }, { 9, 0 } } or { { 22, 70 }, { 22, 40 }, { 22, 0 }, { 14, 40 }, { 9, 0 } }) do
+		local found = find_spots_at(c, max, how[1], how[2], only and 10)
+		if #found == 0 and not only then
+			found = find_spots_at(db.actor:position(), max, how[1], how[2])
+		end
+		local why = {}
+		for k, n in pairs(st.why) do
+			table.insert(why, k .. " " .. n)
+		end
+		trace("%d open spots %d m clear, nobody within %d m (%s)", #found, how[1], how[2], table.concat(why, ", "))
+		if #found > 0 then
+			return found
+		end
+	end
+	return {}
+end
+
+-- the way with the most open air from SPOT (a launch flies there): rays 25 m up, 16 ways round
+local function open_way(g)
+	local best, way = -1, v3(0, 0, 1)
+	for k = 0, 15 do
+		local a = k * math.pi / 8
+		local d = v3(math.sin(a), 0, math.cos(a))
+		local rq = level.ray_query(v3(g.x, g.y + 25, g.z), d, 300, rq_target.rqtStatic, db.actor)
+		local r = rq.result and rq.range or 300
+		if r > best then
+			best, way = r, d
+		end
+	end
+	trace("open way (%.2f, %.2f): %.0f m clear at 25 m up", way.x, way.z, best)
+	return way
+end
+
+---------------------------------------------------------------------------------------------------- the shots
+local shots = {}
+
+function shots.intro()
+	put(st.G, st.dir)
+	wait(1000)
+	local t0 = time_global()
+	cam_set(function()
+		local k = math.min(1, (time_global() - t0) / 9000)
+		k = k * k * (3 - 2 * k)
+		local far, near = along(along(st.G, st.dir, -40), UP, 20), along(along(st.G, st.dir, -4.5), UP, 1.9)
+		return along(far, vector():sub(near, far), k), body(1.3)
+	end, 0, 0)
+	wait(9500)
+	local a0 = angle_of(st.dir)
+	cam_set(orbit(function() return body(1.25) end, 3.6, 0.35, a0 + math.rad(165), a0 + math.rad(45), 11000, 3.0, 0.1), 0)
+	wait(6500)
+	local B = along(st.G, st.dir, 7)
+	B.y = H.ground_at(B)
+	look_at(B)
+	wait(900)
+	pm_portals.shoot(1)
+	wait(3500)
+	H.look_dir(st.dir)
+	wait(1500)
+end
+
+-- blue on the ground 7 m in front of SPOT, orange 11 m over it facing down
+local function column(g, dir, high)
+	if not pm_portals.portals[1] then
+		local B = along(g, dir, 7)
+		B.y = H.ground_at(B)
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, dir)
+	end
+	local B = pm_portals.portals[1].pos
+	local top = v3(B.x, B.y + high, B.z)
+	pm_portals.open_at(2, top, DOWN, dir)
+	return B, top
+end
+
+-- orange turned to face up and forward: whatever falls through blue flies out that way
+local function launch(top, dir, tilt)
+	local n = vector():set(dir):mul(math.cos(tilt)):add(vector():set(UP):mul(math.sin(tilt))):normalize()
+	local up = vector():set(UP):sub(vector():set(n):mul(n.y)):normalize()
+	pm_portals.open_at(2, top, n, up)
+end
+
+-- out of orange over blue: under its centre, straight down at the same speed - the next fall goes through blue's middle,
+-- not onto its rim (done the frame he comes out, nobody sees it; the exit velocity is set in the next physics step)
+local function recentre(top)
+	local p, s = feet(), (st.v_prev or speed()) + 0.8
+	trace("round: %.1f m/s", s)
+	local q = v3(top.x, p.y, top.z)
+	if level.portal_set_actor_position then
+		level.portal_set_actor_position(q)
+	else
+		db.actor:set_actor_position(q, false)
+	end
+	if level.portal_fly_actor then
+		level.portal_fly_actor(v3(0, -s, 0))
+	else
+		level.set_actor_velocity(v3(0, -s, 0))
+	end
+end
+
+function shots.loop()
+	put(st.G, st.dir)
+	local B, top = column(st.G, st.dir, 11)
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	local mid = v3(B.x, B.y + 5.2, B.z)
+	local seen = travels()
+	local function round()
+		if travels() > seen then
+			seen = travels()
+			recentre(top)
+		end
+	end
+	-- side on, the player walking in from the left
+	cam_set(function() return v3(mid.x + side.x * 11 - st.dir.x * 3, B.y + 3.5, mid.z + side.z * 11 - st.dir.z * 3), mid end, 0, 70)
+	wait(1500)
+	walk(true)
+	wait_for(function() return travels() > seen end, 8000)
+	walk(false)
+	seen = travels()
+	recentre(top)
+	local t0 = time_global()
+	wait_for(function()
+		round()
+		return (st.v_prev or 0) > 22 or time_global() - t0 > 6000
+	end, 7000)
+	-- close by the column, slow motion: him going round
+	time_factor(0.25)
+	cam_set(function() return v3(mid.x + side.x * 4.5 - st.dir.x * 1.5, mid.y - 1.0, mid.z + side.z * 4.5 - st.dir.z * 1.5), mid end, 0, 75)
+	wait_for(function() round() return false end, 1200)
+	time_factor(1)
+	wait_for(function()
+		round()
+		return (st.v_prev or 0) > 50 or time_global() - t0 > 12000
+	end, 9000)
+	trace("loop: %.1f m/s, %d rounds", st.v_prev or 0, travels() - seen)
+	-- from below: the column overhead
+	cam_set(function() return along(along(B, side, 3.0), st.dir, -2.5), mid end, 0, 0)
+	wait_for(function() round() return false end, 2000)
+	-- the launch: orange turns up; out of it at 60 m/s, slow motion as he comes out
+	local n1 = travels()
+	launch(top, st.dir, math.rad(38))
+	wait_for(function() return travels() > n1 end, 3000)
+	local O = pm_portals.portals[2]
+	level.portal_fly_actor(vector():set(O.n):mul(60))
+	trace("launch at 60 m/s")
+	time_factor(0.3)
+	-- the chase: behind and over him, close
+	cam_set(function()
+		local p = body(1.0)
+		local v = level.actor_velocity()
+		local h = v3(v.x, 0, v.z)
+		if h:magnitude() < 1 then
+			h = vector():set(st.dir)
+		end
+		h:normalize()
+		return along(along(p, h, -4.5), UP, 1.6), along(p, h, 6)
+	end, 12, 0)
+	wait(500)
+	time_factor(1)
+	-- down at the ground: slow motion for the landing
+	wait_for(function() return level.actor_velocity().y < -5 and ground_near(feet(), 12) ~= nil end, 15000)
+	time_factor(0.3)
+	wait_for(function() return ground_near(feet(), 0.15) ~= nil and math.abs(level.actor_velocity().y) < 1 end, 4000)
+	trace("landed %.0f m from the column", feet():distance_to(B))
+	wait(600)
+	time_factor(1)
+	wait(1500)
+	local a0 = angle_of(side)
+	cam_set(orbit(function() return body(1.1) end, 3.2, 0.1, a0, a0 + math.rad(70), 5000), 0)
+	wait(5000)
+	clear_portals()
+end
+
+local function spawn_bandit(p)
+	local lv = level.vertex_id(p)
+	if not lv or lv >= 4294967295 then
+		return nil
+	end
+	return alife():create("esc_bandit_respawn_1", p, lv, db.actor:game_vertex_id()).id
+end
+
+-- bandits stand still (script control, nothing to do) and are loners: no fight with the player or anyone
+local function hold_npcs()
+	for _, id in ipairs(st.npcs or {}) do
+		if not st.held[id] then
+			local o = level.object_by_id(id)
+			if o and o:alive() then
+				st.held[id] = true
+				pcall(function() o:set_character_community("stalker", 0, 0) end) -- monsters have none
+				pcall(function() o:script(true, "pm_cinema") end)
+			end
+		end
+	end
+end
+
+local function release_npcs()
+	for _, id in ipairs(st.npcs or {}) do
+		local se = alife():object(id)
+		if se then
+			alife():release(se, true)
+		end
+	end
+	st.npcs, st.held, st.cr_last, st.dropped = {}, {}, {}, {}
+end
+
+function shots.juggle()
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	local g = along(st.G, side, -12)
+	g.y = H.ground_at(g)
+	clear_portals()
+	put(g, st.dir)
+	local B = along(g, st.dir, 7)
+	B.y = H.ground_at(B)
+	local top = v3(B.x, B.y + 9, B.z)
+	local mid = v3(B.x, B.y + 4.5, B.z)
+	-- over the player's shoulder
+	cam_set(function()
+		local p = feet()
+		local c = along(along(p, st.dir, -2.4), side, -1.1)
+		return v3(c.x, p.y + 1.75, c.z), v3(mid.x, mid.y - 1.0, mid.z)
+	end, 2, 0)
+	look_at(v3(B.x, B.y + 0.3, B.z))
+	wait(1200)
+	pm_portals.shoot(1, (pm_portals.eye_view()), vector():sub(v3(B.x, B.y, B.z), (pm_portals.eye_view())):normalize())
+	wait(500)
+	pm_portals.open_at(2, top, DOWN, st.dir)
+	look_at(mid)
+	wait(600)
+	-- each bandit out of orange is put back over blue in its own lane, at rest: a 7 m fall a round, the same every time
+	-- (they drift sideways otherwise - pushing each other, their AI - and miss blue's middle after a few rounds)
+	local lanes, last_y, rounds, keeping = { -0.3, 0.3, 0 }, {}, {}, true
+	local C = pm_portals.portals[1] and pm_portals.portals[1].pos or B -- blue's middle (the fit moves it off the aim point)
+	local function keep()
+		for k, id in ipairs(st.npcs) do
+			local o = level.object_by_id(id)
+			if o and o:alive() then
+				local p = o:position()
+				if keeping and last_y[id] and p.y - last_y[id] > 4 then
+					o:set_npc_position(along(v3(C.x, p.y, C.z), st.dir, lanes[k] or 0), true)
+					rounds[k] = (rounds[k] or 0) + 1
+				end
+				last_y[id] = p.y
+			end
+		end
+		return false
+	end
+	st.npcs = {}
+	for k, off in ipairs(lanes) do
+		local id = spawn_bandit(along(v3(C.x, B.y + 0.05, C.z), st.dir, off))
+		if id then
+			table.insert(st.npcs, id)
+		end
+		trace("bandit %d: %s", k, tostring(id))
+		wait_for(keep, 1100)
+	end
+	wait_for(keep, 5000)
+	-- round the column, the player in the picture
+	local a0 = angle_of(vector():set(side):invert())
+	cam_set(orbit(mid, 11, -2.8, a0, a0 - math.rad(80), 8000), 0)
+	wait_for(keep, 8000)
+	trace("juggle rounds: %s, %s, %s", tostring(rounds[1]), tostring(rounds[2]), tostring(rounds[3]))
+	-- launched, one by one
+	local wide = along(along(mid, side, -16), st.dir, -6)
+	wide.y = B.y + 2
+	cam_set(function() return wide, along(mid, st.dir, 6) end, 0, 0)
+	look_at(along(mid, st.dir, 10))
+	keeping = false
+	launch(top, st.dir, math.rad(50))
+	wait(6000)
+	release_npcs()
+	clear_portals()
+end
+
+function shots.drop()
+	local g = along(st.G, st.dir, 15)
+	g.y = H.ground_at(g)
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	put(v3(g.x, g.y + 90, g.z), v3(st.dir.x, -1.2, st.dir.z):normalize())
+	-- falling with him, from the side and a little below: the ground coming up
+	cam_set(function()
+		local p = body(1.0)
+		return along(along(p, side, 4.5), UP, -1.2), p
+	end, 0, 0)
+	wait_for(function() return feet().y - g.y < 22 end, 9000)
+	trace("drop: %.1f m/s at %.0f m", speed(), feet().y - g.y)
+	-- on the ground where he lands, slow motion
+	time_factor(0.3)
+	local c = along(along(g, side, 12), st.dir, -3)
+	c.y = g.y + 2.5
+	cam_set(function() return c, body(1.0) end, 0, 0)
+	wait_for(function() return ground_near(feet(), 0.15) ~= nil end, 6000)
+	trace("drop: landed, health %.2f", db.actor.health)
+	wait(900)
+	time_factor(1)
+	local a0 = angle_of(side)
+	cam_set(orbit(function() return body(1.0) end, 2.8, -0.3, a0, a0 + math.rad(50), 5000, 3.4, 0.4), 0)
+	wait(5000)
+end
+
+function shots.tunnel()
+	local axis = vector():crossproduct(UP, st.dir):normalize()
+	local g = vector():set(st.G)
+	clear_portals()
+	put(g, vector():set(axis):invert())
+	local blue = v3(g.x - axis.x * 4, g.y + 1.1, g.z - axis.z * 4)
+	local t0 = time_global() + 1500
+	-- behind him, between him and orange, pushing in: him, and him again in blue, and again
+	cam_set(function()
+		local k = math.max(0, math.min(1, (time_global() - t0) / 7000))
+		local c = along(g, axis, 2.8 - 1.0 * k)
+		return v3(c.x + st.dir.x * 0.35, g.y + 1.7, c.z + st.dir.z * 0.35), blue
+	end, 0, 0)
+	wait(600)
+	pm_portals.open_at(1, v3(g.x - axis.x * 4, g.y + 1.05, g.z - axis.z * 4), axis, UP)
+	wait(500)
+	pm_portals.open_at(2, v3(g.x + axis.x * 4, g.y + 1.05, g.z + axis.z * 4), vector():set(axis):invert(), UP)
+	wait(7500)
+	-- side on: round and round
+	cam_set(function() return v3(g.x + st.dir.x * 7.5, g.y + 1.5, g.z + st.dir.z * 7.5), v3(g.x, g.y + 1.0, g.z) end, 0, 0)
+	wait(800)
+	local n0 = travels()
+	walk(true)
+	wait(12000)
+	walk(false)
+	trace("tunnel: %d travels, %.1f m/s", travels() - n0, speed())
+	wait(1500)
+	clear_portals()
+end
+
+-- a check, not a shot: the hands close up with an AK, then with the portal gun, then the portal gun dropped
+function shots.gun()
+	local a = db.actor
+	put(st.G, st.dir)
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	cam_set(function()
+		local p = body(1.2)
+		return along(along(p, st.dir, 1.6), side, 0.9), p
+	end, 0, 0)
+	portal_mod.give("wpn_ak74")
+	wait(800)
+	to_slot("wpn_ak74", 2)
+	wait(3000)
+	trace("gun check: AK in hands: %s", tostring(a:active_item() and a:active_item():section()))
+	to_slot(pm_portals.GUN, 2)
+	wait(3000)
+	trace("gun check: portal gun in hands: %s", tostring(a:active_item() and a:active_item():section()))
+	local gun = a:object(pm_portals.GUN)
+	a:drop_item(gun)
+	wait(1500)
+	local g = level.object_by_id(gun:id())
+	trace("gun check: dropped at %s", g and string.format("(%.1f, %.1f, %.1f)", g:position().x, g:position().y, g:position().z) or "?")
+	if g then
+		local q = g:position()
+		cam_set(function() return v3(q.x + side.x * 1.2, q.y + 0.8, q.z + side.z * 1.2), q end, 0, 0)
+	end
+	wait(3000)
+	a:transfer_item(g, a)
+	wait(500)
+end
+
+---------------------------------------------------------------------------------------------------- arcs
+-- X-Ray's physics world falls at ph_gravity (2 g by default)
+local function gravity()
+	local ok, g = pcall(function() return get_console():get_float("ph_gravity") end)
+	return (ok and g and g > 1) and g or 19.62
+end
+
+-- the speed for an arc from L to land on T, launched th (radians) over the horizontal; nil if it cannot get there
+local function arc_speed(L, T, th)
+	local d = math.sqrt((T.x - L.x) ^ 2 + (T.z - L.z) ^ 2)
+	local rise = d * math.tan(th) - (T.y - L.y)
+	if rise <= 0.5 then
+		return nil
+	end
+	return math.sqrt(gravity() * d * d / (2 * math.cos(th) ^ 2 * rise))
+end
+
+-- within m metres (across) of a level changer: a flight there would load the next level
+local function near_changer(p, m)
+	for _, c in ipairs(st.changers or {}) do
+		if (p.x - c.x) ^ 2 + (p.z - c.z) ^ 2 < m * m then
+			return true
+		end
+	end
+	return false
+end
+
+-- nothing in the way of a flight from L at velocity v (the level, wagons and the like) until it is within near (25) m of T, and
+-- no level changer under it
+local function arc_clear(L, v, T, near)
+	near = near or 25
+	local g = gravity()
+	local d = math.sqrt((T.x - L.x) ^ 2 + (T.z - L.z) ^ 2)
+	local hv = math.max(math.sqrt(v.x * v.x + v.z * v.z), 0.5)
+	local t_end, n = d / hv, 40
+	-- a body, not a line: the feet, the head and a shoulder each side (a ray past a wall's corner, the body into it)
+	local side = vector():crossproduct(UP, v3(v.x, 0, v.z)):normalize()
+	local offs = { v3(0, 0, 0), v3(0, 1.8, 0), vector():set(side):mul(0.6):add(v3(0, 0.9, 0)), vector():set(side):mul(-0.6):add(v3(0, 0.9, 0)) }
+	local prev = vector():set(L)
+	for k = 1, n do
+		local t = t_end * k / n
+		local p = v3(L.x + v.x * t, L.y + v.y * t - g * t * t / 2, L.z + v.z * t)
+		local seg = vector():sub(p, prev)
+		local len = seg:magnitude()
+		if near_changer(p, 60) then
+			return false
+		end
+		if p:distance_to(T) < near then
+			return true
+		end
+		if len > 0.01 then
+			seg:normalize()
+			for _, o in ipairs(offs) do
+				if level.ray_query(vector():set(prev):add(o), seg, len, rq_target.rqtBoth, db.actor).result then
+					return false
+				end
+			end
+		end
+		prev = p
+	end
+	return true
+end
+
+-- the first static surface under (x, z) from height y, 500 m down; nil if none
+local function ground_below(x, y, z)
+	local rq = level.ray_query(v3(x, y, z), DOWN, 500, rq_target.rqtStatic, db.actor)
+	return rq.result and (y - rq.range) or nil
+end
+
+-- the sharp edges round a top: ways where the surface goes from the top's level to 5 m under it within 0.5 m (a roof's
+-- edge, a wall - not a hill's slope); {dir, edge: m from the top}
+local function edges_of(top)
+	local ways = {}
+	for k = 0, 23 do
+		local a = k * math.pi / 12
+		local d = v3(math.sin(a), 0, math.cos(a))
+		local prev = top.y
+		for e = 0.5, 25, 0.5 do
+			local q = along(top, d, e)
+			local y = ground_below(q.x, top.y + 1, q.z) or -1e9
+			if y < top.y - 5 then
+				-- an outer edge, not a slot (a skylight's: the roof again a few metres on)
+				local slot = false
+				for f = e + 0.5, e + 6, 0.5 do
+					local q2 = along(top, d, f)
+					if (ground_below(q2.x, top.y + 1, q2.z) or -1e9) > top.y - 1.5 then
+						slot = true
+						break
+					end
+				end
+				if prev > top.y - 1.5 and not slot then
+					table.insert(ways, { dir = d, edge = e })
+				end
+				break
+			end
+			prev = y
+		end
+	end
+	return ways
+end
+
+local function walkable(p)
+	local lv = level.vertex_id(p)
+	return lv ~= nil and lv < 4294967295 and level.vertex_position(lv):distance_to(p) < 3
+end
+
+-- a launch out of a portal at L along the ways round: the farthest walkable landing (dmin..dmax m) an arc reaches clear
+-- of the level at th over the horizontal and at most vmax; {dir, T, v, d, th} or nil. The ways tried: ways, or 24 round
+local function plan_flight(L, th, dmin, dmax, vmax, ways)
+	if not ways then
+		ways = {}
+		for k = 0, 23 do
+			local a = k * math.pi / 12
+			table.insert(ways, v3(math.sin(a), 0, math.cos(a)))
+		end
+	end
+	local best
+	for _, dir in ipairs(ways) do
+		for d = dmax, dmin, -25 do
+			if best and d <= best.d then
+				break
+			end
+			local T = along(L, dir, d)
+			T.y = ground_below(T.x, L.y + 150, T.z) or L.y
+			if walkable(T) and not near_changer(T, 70) then
+				local v = arc_speed(L, T, th)
+				if v and v <= vmax then
+					local vel = vector():set(dir):mul(v * math.cos(th)):add(v3(0, v * math.sin(th), 0))
+					if arc_clear(L, vel, T, 6) then
+						best = { dir = dir, T = T, v = v, d = d, th = th }
+						break
+					end
+				end
+			end
+		end
+		coroutine.yield()
+	end
+	if best then
+		trace("flight from (%.0f, %.0f, %.0f): %.0f m to (%.0f, %.0f, %.0f) at %.0f m/s", L.x, L.y, L.z, best.d, best.T.x, best.T.y, best.T.z, best.v)
+	end
+	return best
+end
+
+-- an angled portal at c facing along dir, th over the horizontal
+local function open_angled(i, c, dir, th)
+	local n = vector():set(dir):mul(math.cos(th)):add(vector():set(UP):mul(math.sin(th))):normalize()
+	local up = vector():set(UP):sub(vector():set(n):mul(n.y)):normalize()
+	pm_portals.open_at(i, c, n, up)
+	return n
+end
+
+-- the way round c with the most open air for a camera far out: rays 3, 8 and 15 m up, reach m out, 16 ways
+local function clear_bearing(c, reach)
+	reach = reach or 60
+	local best, way = -1, v3(0, 0, 1)
+	for k = 0, 15 do
+		local a = k * math.pi / 8
+		local d = v3(math.sin(a), 0, math.cos(a))
+		local sum = 0
+		for _, hgt in ipairs({ 3, 8, 15 }) do
+			local rq = level.ray_query(v3(c.x, c.y + hgt, c.z), d, reach, rq_target.rqtBoth, db.actor)
+			sum = sum + (rq.result and rq.range or reach)
+		end
+		if sum > best then
+			best, way = sum, d
+		end
+	end
+	return way
+end
+
+-- the camera keeping him in the picture through a flight: behind and over him, looking where he goes
+local function chase(back, over, ahead)
+	return function()
+		local p = body(1.0)
+		local v = level.actor_velocity()
+		local h = v3(v.x, 0, v.z)
+		if h:magnitude() < 1 then
+			h = vector():set(st.dir)
+		end
+		h:normalize()
+		return along(along(p, h, -back), UP, over), along(p, h, ahead)
+	end
+end
+
+-- from beside a flight far out: the level going by under a small figure
+local function track(side, far, over)
+	return function()
+		local p = body(1.0)
+		return v3(p.x + side.x * far, p.y + over, p.z + side.z * far), p
+	end
+end
+
+-- down at the ground in slow motion, a look round him after
+local function landing(side, tf)
+	-- the ground under him or ahead of him (a hillside taken at 100 m/s: he went through it), 0.45 s out
+	wait_for(function()
+		local v = level.actor_velocity()
+		local sp = v:magnitude()
+		if sp > 1 and level.ray_query(body(1.0), vector():set(v):mul(1 / sp), sp * 0.45 + 2, rq_target.rqtStatic, db.actor).result then
+			return true
+		end
+		return v.y < -3 and ground_near(feet(), 14) ~= nil
+	end, 20000)
+	time_factor(tf or 0.3)
+	local gnd = vector():set(feet())
+	gnd.y = ground_near(feet(), 20) or feet().y - 10
+	local c = along(gnd, clear_bearing(gnd, 12), 9) -- the open side of where he comes down
+	c.y = gnd.y + 2.2
+	cam_set(function() return c, body(1.0) end, 0, 0)
+	wait_for(function() return ground_near(feet(), 0.15) ~= nil and math.abs(level.actor_velocity().y) < 1 end, 5000)
+	trace("landed at (%.0f, %.0f, %.0f), %.0f m/s", feet().x, feet().y, feet().z, speed())
+	wait(500)
+	time_factor(1)
+	wait(1200)
+	local a0 = angle_of(side)
+	cam_set(orbit(function() return body(1.1) end, 3.2, 0.1, a0, a0 + math.rad(70), 5500), 0)
+	wait(5500)
+end
+
+-- the portal he comes out of: the one his feet are nearer to
+local function nearest_portal()
+	local p, best, bi = feet(), 1e9, nil
+	for i = 1, 2 do
+		local P = pm_portals.portals[i]
+		if P and P.pos:distance_to(p) < best then
+			best, bi = P.pos:distance_to(p), i
+		end
+	end
+	return bi
+end
+
+---------------------------------------------------------------------------------------------------- shots anywhere
+-- The energy trampoline: two floor portals, in one and out of the other going up - and each time faster (the gun breaks
+-- the law of energy), higher and higher until the level is under him; then both close and he comes down in the boots.
+function shots.trampoline(P)
+	local g = P.g or st.G
+	local dir = P.dir or vector():set(clear_bearing(g)):invert() -- the camera stands back along -dir
+	local side = vector():crossproduct(UP, dir):normalize()
+	local GAIN, VMAX = P.gain or 1.35, P.vmax or 66
+	clear_portals()
+	local A, B = along(g, side, -4), along(g, side, 4)
+	A.y, B.y = H.ground_at(A), H.ground_at(B)
+	put(along(A, side, -5), side)
+	-- side on, wide: he and both portals; the camera backs off and tilts up as he climbs
+	cam_set(function()
+		local f = feet()
+		local hgt = math.max(0, f.y - g.y)
+		local look = v3(g.x, g.y + 1.2 + hgt * 0.5, g.z)
+		return along(v3(g.x, g.y + 6 + hgt * 0.3, g.z), dir, -(20 + hgt * 0.7)), look
+	end, 2.5, 0)
+	wait(1500)
+	for i, at in ipairs({ A, B }) do
+		look_at(at)
+		wait(500)
+		local e = (pm_portals.eye_view())
+		if not pm_portals.shoot(i, e, vector():sub(at, e):normalize()) then
+			pm_portals.open_at(i, v3(at.x, at.y + 0.01, at.z), UP, dir)
+		end
+		wait(700)
+	end
+	H.look_dir(side)
+	wait(500)
+	local seen, bounces, v = travels(), 0, 0
+	walk(true)
+	wait_for(function() return travels() > seen end, 8000)
+	walk(false)
+	local function bounce()
+		if travels() <= seen then
+			return false
+		end
+		seen = travels()
+		local E = pm_portals.portals[nearest_portal() or 1].pos
+		v = math.min(math.max((st.v_prev or speed()) * GAIN, 9), VMAX)
+		bounces = bounces + 1
+		trace("bounce %d: %.1f m/s, %.0f m up", bounces, v, v * v / (2 * gravity()))
+		level.portal_set_actor_position(v3(E.x, feet().y, E.z))
+		level.portal_fly_actor(v3(0, v, 0))
+		return v >= VMAX
+	end
+	bounce()
+	wait_for(bounce, 60000)
+	-- the last climb: up with him, the level under him; both portals gone behind him
+	wait_for(function() return feet().y - g.y > 12 end, 4000)
+	pm_portals.close_all()
+	cam_set(function()
+		local p = body(1.0)
+		return v3(p.x + side.x * 6 - dir.x * 5, p.y + 3, p.z + side.z * 6 - dir.z * 5), v3(p.x, p.y - 2.5, p.z)
+	end, 0, 0)
+	wait_for(function() return level.actor_velocity().y < 4 end, 8000)
+	time_factor(0.35)
+	trace("trampoline top: %.0f m over the ground, %d bounces", feet().y - g.y, bounces)
+	wait(900)
+	time_factor(1)
+	wait_for(function() return level.actor_velocity().y < -12 end, 5000)
+	cam_set(chase(5, 3, 8), 4, 0)
+	landing(side)
+end
+
+-- The dive: off the top of the level's highest place, a blue portal shot under him as he falls, out of an angled orange
+-- at the bottom - and across the whole level, down in the long fall boots far away.
+local LEAP = 7.5 -- m/s up, the leap off a roof: over a railing
+
+-- the ways off a top: a sharp edge within 25 m, then the farthest flight from the bottom there; plan, way or nil
+local function dive_plan(top, TH, P)
+	local ways = edges_of(top)
+	local plan, way
+	for _, w in ipairs(ways) do
+		for e = w.edge + 1, w.edge + 15 do
+			local q = along(top, w.dir, e)
+			local y = ground_below(q.x, top.y - 1, q.z)
+			-- outside: nothing over it up to the top (Dark Valley: a skylight's slot in the roof, the floor in there)
+			if y and top.y - y >= 8 and (P.any_base or walkable(v3(q.x, y, q.z)))
+				and not level.ray_query(v3(q.x, y + 1, q.z), UP, top.y - y + 4, rq_target.rqtStatic, db.actor).result then
+				-- the leap from 1.8 m short of the edge down to it, clear all the way (Dark Valley: over a skylight's
+				-- frame he fell into the hall)
+				local S = along(top, w.dir, math.max(0, w.edge - 1.8))
+				S.y = ground_below(S.x, top.y + 1, S.z) or top.y
+				local base, g = v3(q.x, y, q.z), gravity()
+				local t = (LEAP + math.sqrt(LEAP * LEAP + 2 * g * (S.y - base.y))) / g
+				local lv = v3((base.x - S.x) / t, LEAP, (base.z - S.z) / t)
+				if arc_clear(v3(S.x, S.y + 0.15, S.z), lv, base, 1.5) then
+					w.base, w.start, w.leap = base, S, lv
+				end
+				break
+			end
+		end
+		if w.base then
+			local L = v3(w.base.x + w.dir.x * 3.5, w.base.y + 1.4, w.base.z + w.dir.z * 3.5)
+			local f = plan_flight(L, TH, P.dmin or 80, P.dmax or 650, 140, { w.dir })
+				or plan_flight(L, math.rad(55), P.dmin or 80, P.dmax or 650, 140, { w.dir })
+			if f and (not plan or f.d > plan.d) then
+				plan, way = f, w
+			end
+		end
+	end
+	trace("dive: top (%.0f, %.0f, %.0f): %d edges, %s", top.x, top.y, top.z, #ways, plan and string.format("%.0f m flight", plan.d) or "no flight")
+	return plan, way
+end
+
+function shots.dive(P)
+	local TH = math.rad(P.tilt or 40)
+	clear_portals()
+	local top, plan, way
+	for _, t in ipairs(P.top and { { p = P.top } } or st.tops or {}) do
+		plan, way = dive_plan(t.p, TH, P)
+		if plan then
+			top = t.p
+			break
+		end
+	end
+	if not plan then
+		trace("dive: no top to dive from")
+		return
+	end
+	local dir = plan.dir
+	st.dir = dir
+	local side = vector():crossproduct(UP, dir):normalize()
+	put(way.start, dir)
+	wait(800)
+	-- far out: how high he stands; then close round him on the top
+	local base = way.base
+	local drop = top.y - base.y
+	local t0 = time_global()
+	cam_set(function()
+		local k = math.min(1, (time_global() - t0) / 6000)
+		k = k * k * (3 - 2 * k)
+		local from = v3(top.x + side.x * (drop * 1.3 + 30) + dir.x * 25, base.y + drop * 0.35, top.z + side.z * (drop * 1.3 + 30) + dir.z * 25)
+		local to = v3(top.x + side.x * 9 + dir.x * 4, top.y + 2.5, top.z + side.z * 9 + dir.z * 4)
+		return along(from, vector():sub(to, from), k), body(1.2)
+	end, 0, 0)
+	wait(6500)
+	local a0 = angle_of(side)
+	cam_set(orbit(function() return body(1.2) end, 3.4, 0.4, a0, a0 + math.rad(120), 6000, 3.0, 0.9), 0)
+	wait(4500)
+	-- over his shoulder: the drop in front of him; off he goes
+	cam_set(function()
+		local p = body(1.6)
+		return along(along(p, dir, -2.6), side, 0.8), along(along(p, dir, 6), UP, -9)
+	end, 3, 0)
+	H.look_dir(v3(dir.x, -0.35, dir.z):normalize())
+	wait(1200)
+	local seen = travels()
+	-- the leap planned: over the railing a roof's edge often has, down on the bottom
+	local hit = way.base
+	level.portal_fly_actor(way.leap)
+	wait_for(function() return feet().y < way.start.y - 0.6 end, 4000)
+	-- falling: beside and under him, the ground coming up; blue shot where he will come down
+	cam_set(function()
+		local q = body(1.0)
+		return along(along(q, side, 4.5), UP, -1.5), along(q, UP, -4)
+	end, 0, 0)
+	wait(350)
+	local e = (pm_portals.eye_view())
+	H.look_dir(vector():sub(hit, e):normalize())
+	if not pm_portals.shoot(1, e, vector():sub(hit, e):normalize()) then
+		pm_portals.open_at(1, v3(hit.x, hit.y + 0.01, hit.z), UP, dir)
+	end
+	local B = pm_portals.portals[1].pos
+	-- orange where blue really is (the shot fits it off the aim): the flight planned again from there, up to 60 deg off
+	-- the way he jumped if that one is blocked now (Garbage: orange came next to a wagon and the flight hit it)
+	local L = v3(B.x + dir.x * 3.5, H.ground_at(along(B, dir, 3.5)) + 1.4, B.z + dir.z * 3.5)
+	local fan = {}
+	for k = -4, 4 do
+		local a = angle_of(dir) + k * math.pi / 12
+		table.insert(fan, v3(math.sin(a), 0, math.cos(a)))
+	end
+	local again = plan_flight(L, plan.th, P.dmin or 80, P.dmax or 650, 140, { dir }) or plan_flight(L, plan.th, P.dmin or 80, P.dmax or 650, 140, fan)
+	if again then
+		plan = again -- from this very L: orange stays put and faces the way planned
+	end
+	local n = open_angled(2, L, plan.dir, plan.th)
+	local v = arc_speed(L, plan.T, plan.th) or plan.v
+	-- at the bottom: blue and the angled orange; he goes in and comes out flying
+	local cb = along(B, clear_bearing(B, 25), 12)
+	cb.y = B.y + 2.5
+	cam_set(function() return cb, along(L, UP, 1) end, 0, 0)
+	if not wait_for(function() return travels() > seen end, 8000) then
+		trace("dive: he never went into blue")
+		clear_portals()
+		return
+	end
+	level.portal_fly_actor(vector():set(n):mul(v))
+	trace("dive: %.0f m drop, out at %.0f m/s for %.0f m, feet (%.1f, %.1f, %.1f), orange (%.1f, %.1f, %.1f)", drop, v, plan.d,
+		feet().x, feet().y, feet().z, L.x, L.y, L.z)
+	time_factor(0.3)
+	for _ = 1, 4 do
+		wait(170)
+		local u = level.actor_velocity()
+		trace("dive: flying (%.1f, %.1f, %.1f) m/s at (%.1f, %.1f, %.1f)", u.x, u.y, u.z, feet().x, feet().y, feet().z)
+	end
+	time_factor(1)
+	cam_set(chase(6, 2.2, 10), 5, 0)
+	wait(1800)
+	pm_portals.close_all()
+	cam_set(track(side, 45, 12), 2, 0)
+	wait_for(function() return level.actor_velocity().y < -8 end, 15000)
+	wait(1200)
+	cam_set(chase(6, 2.5, 10), 3, 0)
+	landing(side)
+	trace("dive: landed %.0f m from the target", feet():distance_to(plan.T))
+end
+
+-- A drone over the level: along a line through c at alt m over the highest ground under it, looking ahead and down
+function shots.flyover(P)
+	local c, dir = P.c, P.dir
+	local len, alt, ms = P.len or 420, P.alt or 45, P.ms or 16000
+	local from = along(c, dir, -len / 2)
+	local prof = {}
+	for k = 0, 40 do
+		local q = along(from, dir, len * k / 40)
+		prof[k] = ground_below(q.x, c.y + 250, q.z) or c.y
+	end
+	local function height_at(k)
+		local m = -1e9
+		for j = math.max(0, k - 4), math.min(40, k + 4) do
+			m = math.max(m, prof[j])
+		end
+		return m + alt
+	end
+	local t0 = time_global()
+	cam_set(function()
+		local k = math.min(1, (time_global() - t0) / ms)
+		local q = along(from, dir, len * k)
+		q.y = height_at(math.floor(k * 40 + 0.5))
+		return q, v3(q.x + dir.x * 70, q.y - 35, q.z + dir.z * 70)
+	end, 1.5, P.fov or 0)
+	wait(ms)
+end
+
+-- He walks with the gun; the camera goes round him slowly, low
+function shots.stroll(P)
+	local g, dir = P.g or st.G, P.dir or st.dir
+	put(g, dir)
+	local a0 = angle_of(dir)
+	cam_set(orbit(function() return body(1.2) end, 4.2, 0.2, a0 + math.rad(40), a0 - math.rad(60), 9000, 3.4, 0.5), 0)
+	wait(500)
+	walk(true)
+	wait(8500)
+	walk(false)
+	wait(800)
+end
+
+---------------------------------------------------------------------------------------------------- a place's own
+-- a tower's top: the highest point within 8 m of p on a 1 m grid
+local function top_near(p)
+	local best
+	for dx = -8, 8 do
+		for dz = -8, 8 do
+			local y = ground_below(p.x + dx, p.y + 20, p.z + dz)
+			if y and (not best or y > best.y) then
+				best = v3(p.x + dx, y, p.z + dz)
+			end
+		end
+	end
+	return best
+end
+
+-- a pad for the trampoline by a tower: flat open ground 15..60 m from its top, 25 m under it at least, the sky open
+-- over it and nothing between the air over it and the top; the pad and the way from it to the tower
+local function pad_near(top)
+	for r = 15, 60, 5 do
+		for k = 0, 23 do
+			local a = k * math.pi / 12
+			local x, z = top.x + math.sin(a) * r, top.z + math.cos(a) * r
+			local y = ground_below(x, top.y - 3, z)
+			if y and top.y - y > 25 then
+				local p = v3(x, y, z)
+				local ok = true
+				for j = 0, 7 do
+					local q = along(p, v3(math.sin(j * math.pi / 4), 0, math.cos(j * math.pi / 4)), 5)
+					local yq = ground_below(q.x, y + 3, q.z)
+					if not yq or math.abs(yq - y) > 0.5 then
+						ok = false
+						break
+					end
+				end
+				if ok and level.ray_query(v3(x, y + 1, z), UP, top.y - y + 8, rq_target.rqtStatic, db.actor).result then
+					ok = false
+				end
+				local over = v3(x, top.y + 6, z)
+				local to = vector():sub(top, over)
+				local len = to:magnitude()
+				if ok and level.ray_query(over, to:normalize(), len - 1.5, rq_target.rqtStatic, db.actor).result then
+					ok = false
+				end
+				if ok then
+					trace("stack: pad (%.0f, %.0f, %.0f), %.0f m from the top, %.0f m under it", x, y, z, r, top.y - y)
+					return p, v3(top.x - x, 0, top.z - z):normalize()
+				end
+			end
+		end
+		coroutine.yield()
+	end
+end
+
+-- ChNPP: up the stack on the energy trampoline - the last bounce lands him on its top; the station round him from the
+-- air; then the dive off it, across the station
+function shots.stack(P)
+	local top = top_near(P.top)
+	local pad, to = pad_near(top)
+	if not pad then
+		trace("stack: no pad by the top (%.0f, %.0f, %.0f)", top.x, top.y, top.z)
+		return
+	end
+	local side = vector():crossproduct(UP, to):normalize()
+	local GAIN, g = 1.35, gravity()
+	clear_portals()
+	local A, B = along(pad, side, -4), along(pad, side, 4)
+	A.y, B.y = ground_below(A.x, pad.y + 3, A.z), ground_below(B.x, pad.y + 3, B.z)
+	put(along(A, side, -5), side)
+	-- from the far side of the pad: him, the portals and the stack over them; up with him as he climbs
+	cam_set(function()
+		local hgt = math.max(0, feet().y - pad.y)
+		local c = along(pad, to, -(13 + hgt * 0.35))
+		return v3(c.x, pad.y + 3 + hgt * 0.6, c.z), v3(pad.x, pad.y + 1.5 + hgt * 0.85, pad.z)
+	end, 3, 0)
+	wait(1500)
+	for i, at in ipairs({ A, B }) do
+		look_at(at)
+		wait(500)
+		local e = (pm_portals.eye_view())
+		if not pm_portals.shoot(i, e, vector():sub(at, e):normalize()) then
+			pm_portals.open_at(i, v3(at.x, at.y + 0.01, at.z), UP, to)
+		end
+		wait(700)
+	end
+	H.look_dir(side)
+	wait(500)
+	local seen, v, final = travels(), 0, false
+	walk(true)
+	wait_for(function() return travels() > seen end, 8000)
+	walk(false)
+	local function bounce()
+		if travels() <= seen then
+			return false
+		end
+		seen = travels()
+		local E = pm_portals.portals[nearest_portal() or 1].pos
+		local out = v3(E.x, feet().y, E.z)
+		level.portal_set_actor_position(out)
+		v = math.max((st.v_prev or speed()) * GAIN, 9)
+		local need = math.sqrt(2 * g * (top.y + 6 - out.y))
+		if v < need then
+			trace("stack: bounce %.1f m/s", v)
+			level.portal_fly_actor(v3(0, v, 0))
+			return false
+		end
+		-- the last one: up past the top and down onto it
+		local t = (need + math.sqrt(math.max(0, need * need - 2 * g * (top.y + 0.3 - out.y)))) / g
+		level.portal_fly_actor(v3((top.x - out.x) / t, need, (top.z - out.z) / t))
+		trace("stack: the hop onto the top, %.1f m/s up, %.1f s", need, t)
+		return true
+	end
+	wait_for(bounce, 60000)
+	wait_for(function() return feet().y - pad.y > 12 end, 4000)
+	pm_portals.close_all()
+	-- beside him on the way up, the station falling away under him
+	cam_set(function()
+		local p = body(1.0)
+		return v3(p.x - to.x * 7 + side.x * 5, p.y + 1.5, p.z - to.z * 7 + side.z * 5), v3(p.x + to.x * 4, p.y - 1, p.z + to.z * 4)
+	end, 0, 0)
+	wait_for(function() return level.actor_velocity().y < 0 and feet().y - top.y < 6 end, 12000)
+	-- down onto it in slow motion, from out in the air
+	time_factor(0.35)
+	local c = v3(top.x - to.x * 12 + side.x * 6, top.y + 4, top.z - to.z * 12 + side.z * 6)
+	cam_set(function() return c, body(1.0) end, 0, 0)
+	wait_for(function() return ground_near(feet(), 0.15) ~= nil and math.abs(level.actor_velocity().y) < 1 end, 4000)
+	time_factor(1)
+	local on = feet().y > top.y - 2
+	trace("stack: %s at (%.0f, %.0f, %.0f)", on and "on the top" or "missed the top", feet().x, feet().y, feet().z)
+	if not on then
+		return
+	end
+	-- the station round him from the air: going round and away
+	H.look_dir(vector():set(to):invert())
+	local a0 = angle_of(vector():set(to):invert())
+	cam_set(orbit(function() return body(1.3) end, 5, 1.0, a0, a0 + math.rad(200), 14000, 34, 12), 0)
+	wait(14000)
+	-- off it: the deepest way down, outwards past the tower's frame; the long fall boots at the bottom
+	local out, low = to, 1e9
+	for k = 0, 15 do
+		local d = v3(math.sin(k * math.pi / 8), 0, math.cos(k * math.pi / 8))
+		local q = along(top, d, 14)
+		local y = ground_below(q.x, top.y - 2, q.z)
+		if y and y < low then
+			out, low = d, y
+		end
+	end
+	local oside = vector():crossproduct(UP, out):normalize()
+	H.look_dir(v3(out.x, -0.6, out.z):normalize())
+	-- out in the air in front of him: he steps off towards it (behind him the tower's frame filled the picture)
+	local front = v3(top.x + out.x * 11 + oside.x * 3, top.y - 2.5, top.z + out.z * 11 + oside.z * 3)
+	cam_set(function() return front, body(1.2) end, 0, 0)
+	wait(2200)
+	level.portal_fly_actor(v3(out.x * 9, 5, out.z * 9))
+	trace("stack: off the top, %.0f m down", top.y - low)
+	cam_set(function()
+		local p = body(1.0)
+		return along(along(p, oside, 5), UP, -1.2), along(p, UP, -7)
+	end, 0, 0)
+	landing(oside)
+end
+
+-- Radar: blue at his feet, orange far up in the sky facing down - out of it, a fall over the whole level, the camera
+-- falling with him; the long fall boots at the bottom
+function shots.skydive(P)
+	local g, dir = P.g or st.G, st.dir
+	local side = vector():crossproduct(UP, dir):normalize()
+	local HIGH = P.high or 350
+	clear_portals()
+	put(g, dir)
+	local B = along(g, dir, 3.5)
+	B.y = H.ground_at(B)
+	cam_set(function()
+		local p = feet()
+		return along(along(v3(p.x, p.y + 1.8, p.z), dir, -3), side, -1.2), along(B, UP, 0.5)
+	end, 2, 0)
+	look_at(B)
+	wait(1200)
+	local e = (pm_portals.eye_view())
+	if not pm_portals.shoot(1, e, vector():sub(B, e):normalize()) then
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, dir)
+	end
+	wait(600)
+	H.look_dir(v3(dir.x, 0.9, dir.z):normalize())
+	wait(400)
+	local O = v3(B.x, B.y + HIGH, B.z)
+	e = (pm_portals.eye_view())
+	if not pm_portals.shoot(2, e, vector():sub(O, e):normalize()) then
+		pm_portals.open_at(2, O, DOWN, dir)
+	end
+	wait(900)
+	H.look_dir(dir)
+	local seen = travels()
+	walk(true)
+	wait_for(function() return travels() > seen end, 6000)
+	walk(false)
+	trace("skydive: out %.0f m up", feet().y - g.y)
+	-- over him looking down past him: the level coming up
+	cam_set(function()
+		local p = body(1.0)
+		return along(v3(p.x, p.y + 4, p.z), side, 2), v3(p.x, p.y - 40, p.z)
+	end, 0, 0)
+	wait_for(function() return feet().y < g.y + HIGH - 25 end, 4000)
+	pm_portals.close_all()
+	wait_for(function() return feet().y < g.y + HIGH * 0.55 end, 8000)
+	-- from beside: how far there is still to go
+	cam_set(function()
+		local p = body(1.0)
+		return along(v3(p.x, p.y - 6, p.z), side, 14), p
+	end, 0, 0)
+	wait_for(function() return feet().y < g.y + 60 end, 8000)
+	cam_set(chase(4, 4, 2), 0, 0)
+	landing(side)
+end
+
+-- Dark Valley: two portals facing each other 3 m up in the air - he flies through them round and round, faster each
+-- time (the energy gag), a blur; then orange tips up and fires him off across the valley. In the air: on the ground
+-- the friction after a portal (E20) stopped him before the other one
+function shots.carousel(P)
+	local g = P.g or st.G
+	local axis = st.dir
+	local side = vector():crossproduct(UP, axis):normalize()
+	local GAP, GAIN, VTOP = 3.5, 1.25, P.vmax or 80
+	clear_portals()
+	local A, B = along(g, axis, GAP), along(g, axis, -GAP)
+	A.y, B.y = H.ground_at(A) + 3, H.ground_at(B) + 3
+	put(along(g, axis, -2), axis)
+	cam_set(function() return v3(g.x + side.x * 9, g.y + 3, g.z + side.z * 9), v3(g.x, g.y + 2.6, g.z) end, 0, 0)
+	pm_portals.open_at(1, A, vector():set(axis):invert(), UP)
+	wait(500)
+	pm_portals.open_at(2, B, axis, UP)
+	wait(1200)
+	-- out of orange he comes, flying at blue
+	local seen, v, passes = travels(), 14, 0
+	-- each crossing a flat arc that comes to the other portal at the height it left (it fell under it straight)
+	local function hop(n, speed)
+		return vector():set(n):mul(speed):add(v3(0, gravity() * (2 * GAP / speed) / 2, 0))
+	end
+	level.portal_set_actor_position(v3(B.x + axis.x * 0.4, B.y - 0.9, B.z + axis.z * 0.4))
+	level.portal_fly_actor(hop(axis, v))
+	-- the flight off planned from orange: the farthest landing along the axis, 30 deg up
+	local TH = math.rad(30)
+	local plan = plan_flight(B, TH, 80, 500, 140, { axis })
+	local launched = false
+	local function pass()
+		if travels() <= seen then
+			return false
+		end
+		seen = travels()
+		if launched then
+			return true
+		end
+		local Q = pm_portals.portals[nearest_portal() or 2]
+		v = math.min(v * GAIN, VTOP)
+		passes = passes + 1
+		level.portal_set_actor_position(v3(Q.pos.x + Q.n.x * 0.4, Q.pos.y - 0.9, Q.pos.z + Q.n.z * 0.4)) -- level again
+		level.portal_fly_actor(hop(Q.n, v))
+		if v >= VTOP and plan then
+			-- the last time round: orange tips up while he crosses to blue
+			open_angled(2, B, axis, TH)
+			launched = true
+		end
+		return false
+	end
+	-- side on, then between the portals looking along him: the blur
+	local t0 = time_global()
+	wait_for(function()
+		pass()
+		if time_global() - t0 > 3500 and not cam.mid then
+			cam.mid = true
+			cam_set(function() return v3(g.x + side.x * 2.5, g.y + 2.4, g.z + side.z * 2.5), v3(g.x - side.x, g.y + 2.9, g.z - side.z) end, 0, 0)
+		end
+		return launched
+	end, 30000)
+	cam.mid = nil
+	trace("carousel: %d passes, %.0f m/s", passes, v)
+	if not launched then
+		clear_portals()
+		return
+	end
+	wait_for(pass, 3000)
+	local O = pm_portals.portals[2]
+	local vel = vector():set(O.n):mul(arc_speed(O.pos, plan.T, TH) or plan.v)
+	level.portal_fly_actor(vel)
+	trace("carousel: fired off at %.0f m/s for %.0f m", vel:magnitude(), plan.d)
+	time_factor(0.3)
+	cam_set(chase(5, 1.8, 10), 0, 0)
+	wait(600)
+	time_factor(1)
+	wait(1200)
+	pm_portals.close_all()
+	cam_set(track(side, 40, 10), 2, 0)
+	wait_for(function() return level.actor_velocity().y < -8 end, 12000)
+	wait(800)
+	cam_set(chase(6, 2.5, 10), 3, 0)
+	landing(side)
+end
+
+-- Yantar: blue on the ground, orange tipped up a way off facing it - out of orange he arcs over into blue and comes out
+-- of orange again: a rainbow, each one higher (the energy gag); the last one flies him off
+function shots.rainbow(P)
+	local g, dir = P.g or st.G, st.dir
+	local side = vector():crossproduct(UP, dir):normalize()
+	local SPAN = P.span or 16
+	clear_portals()
+	local B = along(g, dir, 4)
+	B.y = H.ground_at(B)
+	local O = along(B, dir, SPAN)
+	O.y = H.ground_at(O) + 1.3
+	put(along(B, dir, -3), dir)
+	local mid = v3((B.x + O.x) / 2, B.y, (B.z + O.z) / 2)
+	cam_set(function()
+		local hgt = math.max(0, feet().y - B.y)
+		return v3(mid.x + side.x * (20 + hgt * 0.8), mid.y + 3 + hgt * 0.4, mid.z + side.z * (20 + hgt * 0.8)), v3(mid.x, mid.y + 2 + hgt * 0.5, mid.z)
+	end, 2.5, 0)
+	pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, dir)
+	wait(400)
+	local back = vector():set(dir):invert()
+	open_angled(2, O, back, math.rad(55))
+	wait(1200)
+	local seen, k, th = travels(), 0, 55
+	walk(true)
+	wait_for(function() return travels() > seen end, 6000)
+	walk(false)
+	local function arc()
+		if travels() <= seen then
+			return false
+		end
+		seen = travels()
+		k = k + 1
+		th = math.min(55 + k * 4, 82)
+		local Q = pm_portals.portals[2]
+		local n = open_angled(2, Q.pos, back, math.rad(th))
+		local v = arc_speed(Q.pos, pm_portals.portals[1].pos, math.rad(th)) or 15
+		level.portal_set_actor_position(v3(Q.pos.x, feet().y, Q.pos.z))
+		level.portal_fly_actor(vector():set(n):mul(v))
+		trace("rainbow %d: %d deg, %.1f m/s, %.0f m up", k, th, v, (v * math.sin(math.rad(th))) ^ 2 / (2 * gravity()))
+		return th >= 82
+	end
+	wait_for(arc, 60000)
+	-- the last: off over the level
+	wait_for(function() return travels() > seen end, 12000)
+	local Q = pm_portals.portals[2]
+	local fan = {}
+	for j = -4, 4 do
+		local a = angle_of(back) + j * math.pi / 12
+		table.insert(fan, v3(math.sin(a), 0, math.cos(a)))
+	end
+	local plan = plan_flight(Q.pos, math.rad(45), 60, 400, 140, fan)
+	if plan then
+		local n = open_angled(2, Q.pos, plan.dir, math.rad(45))
+		level.portal_fly_actor(vector():set(n):mul(plan.v))
+		trace("rainbow: off for %.0f m", plan.d)
+	end
+	wait(1500)
+	pm_portals.close_all()
+	cam_set(chase(6, 2.5, 10), 3, 0)
+	landing(side)
+end
+
+-- what is where on this level: the level changers, the smart terrains and anything named like P.like, and him
+function shots.whereis(P)
+	local lid = game_graph():vertex(db.actor:game_vertex_id()):level_id()
+	local a = db.actor:position()
+	trace("whereis: him at (%.0f, %.1f, %.0f)", a.x, a.y, a.z)
+	for _, se in alife():objects() do
+		if game_graph():vertex(se.m_game_vertex_id):level_id() == lid then
+			local nm, sec = se:name(), se:section_name()
+			if sec == "level_changer" or sec == "smart_terrain" or string.find(nm, P.like or "stad") or (P.east and se.position.x > P.east) then
+				trace("whereis: %s %s (%.0f, %.1f, %.0f)", sec, nm, se.position.x, se.position.y, se.position.z)
+			end
+		end
+	end
+end
+
+-- Army warehouses: a fling chain over the whole level - out of orange, down into blue where he comes down, out of the
+-- orange by it and off again, never stopping (Portal's flings one after another). The hop off the ground is only the
+-- first: after a landing the second hop went straight up, nothing sideways (takes Q, S)
+-- P.from, P.to: from a place to a place (Pripyat end to end), leg after leg till he comes down within 45 m of P.to;
+-- P.fp: in his own eyes, looking where he flies (the cine camera off)
+function shots.speedrun(P)
+	local TO = P.to and v3(P.to[1], P.to[2], P.to[3])
+	local start = st.G
+	if P.from then
+		start = v3(P.from[1], P.from[2], P.from[3])
+		start.y = H.ground_at(start)
+	end
+	local way = TO and v3(TO.x - start.x, 0, TO.z - start.z):normalize() or vector():set(st.dir)
+	local HOPS, TH = P.hops or (TO and 8 or 4), math.rad(P.th or 50)
+	local function flat_to(a)
+		return math.sqrt((a.x - TO.x) ^ 2 + (a.z - TO.z) ^ 2)
+	end
+	clear_portals()
+	if P.hour then
+		set_hour(P.hour)
+	end
+	if P.weather then
+		-- overcast: the sun high ahead all the way west at the station bleached his view (at 9 and at 14 alike; a jump
+		-- of the clock fails the emission task there and its line comes up)
+		level.set_weather(P.weather, true)
+		trace("weather %s", level.get_weather())
+	end
+	put(start, way)
+	local side = vector():crossproduct(UP, way):normalize()
+	local look
+	if P.fp then
+		-- his eyes along his flight, the climb and the dive taken at 0.65 of the slope; heading kept when he falls
+		-- straight; turned smoothly (out of orange his way turns at once)
+		cam.fn = nil
+		level.cine_cam_off()
+		-- the gun in his hands, none of the rest (the map, the bars, the task line)
+		get_console():execute("hud_draw 0")
+		get_console():execute("hud_weapon 1")
+		look = vector():set(way)
+		cam.fp = function(dt)
+			local v = level.actor_velocity()
+			if v:magnitude() < 4 then
+				return
+			end
+			local h = math.sqrt(v.x * v.x + v.z * v.z)
+			local hx, hz = look.x, look.z
+			if h > 2 then
+				hx, hz = v.x / h, v.z / h
+			else
+				local hl = math.max(0.01, math.sqrt(hx * hx + hz * hz))
+				hx, hz = hx / hl, hz / hl
+			end
+			-- up hardly at all (the sun high ahead filled the frame), down more (blue coming at him)
+			local pitch = math.atan2(v.y, math.max(h, 0.01)) * (v.y > 0 and (P.up or 0.15) or 0.7)
+			local want = v3(hx * math.cos(pitch), math.sin(pitch), hz * math.cos(pitch))
+			look:add(vector():sub(want, look):mul(1 - math.exp(-dt * 5))):normalize()
+			H.look_dir(look)
+		end
+	else
+		cam_set(chase(5, 2.2, 8), 3, 0)
+	end
+	wait(1500)
+	local function fan_of(w, from)
+		local fan = {}
+		if TO and from then
+			-- at the goal, and a little either side of it
+			w = v3(TO.x - from.x, 0, TO.z - from.z):normalize()
+			for _, j in ipairs({ 0, -1, 1, -2, 2, -3, 3, -5, 5 }) do
+				local a = angle_of(w) + j * math.pi / 12
+				table.insert(fan, v3(math.sin(a), 0, math.cos(a)))
+			end
+			return fan
+		end
+		for _, j in ipairs({ 0, -1, 1, -2, 2, -3, 3, -4, 4 }) do -- straight on first, never back
+			local a = angle_of(w) + j * math.pi / 8.5
+			table.insert(fan, v3(math.sin(a), 0, math.cos(a)))
+		end
+		return fan
+	end
+	local function reach(from) -- the longest leg: no farther than the goal
+		if not TO then
+			return 60, 260
+		end
+		local d = math.max(30, math.min(P.dmax or 240, flat_to(from)))
+		return math.min(60, d - 10), d
+	end
+	-- a leg from orange at Lx: at the goal at TH; else steeper (over the blocks of flats); else any way round
+	local function leg(Lx)
+		local a, b = reach(Lx)
+		local pl = plan_flight(Lx, TH, a, b, 140, fan_of(way, Lx))
+		if not pl and TO then
+			pl = plan_flight(Lx, math.rad(65), a, b, 170, fan_of(way, Lx)) or plan_flight(Lx, math.rad(65), 30, b, 170)
+		end
+		return pl
+	end
+	local function orange_by(B, w) -- orange 3.5 m on from blue, 1.3 m up
+		local L = along(B, w, 3.5)
+		L.y = H.ground_at(L) + 1.3
+		return L
+	end
+	-- the first: blue on level ground by him, a hop up and down into it
+	local p = feet()
+	local B
+	for _, d in ipairs({ 3.5, 3, 4.5, 2.5, 6 }) do
+		for _, j in ipairs({ 0, -1, 1, -2, 2, -3, 3, 4 }) do
+			local a = angle_of(way) + j * math.pi / 4
+			local q = along(p, v3(math.sin(a), 0, math.cos(a)), d)
+			q.y = H.ground_at(q)
+			local flat = math.abs(q.y - p.y) < 3
+			for k = 0, 3 do
+				local r = along(q, v3(math.sin(k * math.pi / 2), 0, math.cos(k * math.pi / 2)), 1.2)
+				if math.abs(H.ground_at(r) - q.y) > 0.25 then
+					flat = false
+				end
+			end
+			if flat then
+				B = q
+				break
+			end
+		end
+		if B then
+			break
+		end
+	end
+	B = B or v3(p.x + way.x * 4, H.ground_at(along(p, way, 4)), p.z + way.z * 4)
+	local L = orange_by(B, way)
+	local plan = leg(L)
+	if not plan then
+		trace("speedrun: no first leg from (%.0f, %.0f, %.0f)", p.x, p.y, p.z)
+		return
+	end
+	H.look_dir(way)
+	look_at(B)
+	wait(250)
+	local e = (pm_portals.eye_view())
+	local shot = pm_portals.shoot(1, e, vector():sub(B, e):normalize())
+	if not shot or pm_portals.portals[1].n.y < 0.98 then
+		pm_portals.place(1, v3(B.x, B.y + 0.01, B.z), UP, way)
+	end
+	local n = open_angled(2, L, plan.dir, plan.th or TH)
+	H.look_dir(way)
+	local seen = travels()
+	local q, g, C = feet(), gravity(), pm_portals.portals[1].pos
+	local apex = math.max(q.y, C.y) + 2.5 -- up 2.5 m over the higher of the two, then down into it nearly upright
+	local vy = math.sqrt(2 * g * (apex - q.y))
+	local t = (vy + math.sqrt(2 * g * (apex - C.y))) / g
+	level.portal_fly_actor(v3((C.x - q.x) / t, vy, (C.z - q.z) / t))
+	if not wait_for(function() return travels() > seen end, 4000) then
+		trace("speedrun: the hop, he never went in")
+		return
+	end
+	for h = 1, HOPS do
+		local v = arc_speed(L, plan.T, plan.th or TH) or plan.v
+		level.portal_fly_actor(vector():set(n):mul(v))
+		trace("speedrun: leg %d, %.0f m at %.0f m/s", h, plan.d, v)
+		wait(h > 1 and 300 or 700) -- game time: out of orange in the slow motion 1.2 s
+		time_factor(1)
+		clear_portals()
+		way = plan.dir
+		side = vector():crossproduct(UP, way):normalize()
+		if P.fp then
+			-- in his eyes all the way
+		elseif h % 2 == 0 then
+			cam_set(track(side, 35, 10), 2, 0) -- from aside: how far each one goes
+		else
+			cam_set(chase(6, 2.5, 10), 4, 0)
+		end
+		if h == HOPS or (TO and flat_to(plan.T) < 45) then
+			break
+		end
+		-- the next leg, from where this one comes down
+		local nxt = leg(orange_by(plan.T, way))
+		if not nxt then
+			trace("speedrun: no leg %d from (%.0f, %.0f, %.0f)", h + 1, plan.T.x, plan.T.y, plan.T.z)
+			break
+		end
+		-- coming down: 0.8 s before he hits, blue where he will hit (worked out from how he flies), orange by it
+		local hit
+		wait_for(function()
+			local f, vel = feet(), level.actor_velocity()
+			if vel.y > 0 then
+				return false
+			end
+			local at, tt = vector():set(f), 0
+			for _ = 1, 3 do
+				local gy = ground_below(at.x, f.y, at.z) or (f.y - 30)
+				tt = (vel.y + math.sqrt(math.max(0, vel.y * vel.y + 2 * g * (f.y - gy)))) / g
+				at = v3(f.x + vel.x * tt, gy, f.z + vel.z * tt)
+			end
+			hit = at
+			return tt < 0.8
+		end, 20000)
+		if not hit then
+			break
+		end
+		local shot = pm_portals.shoot(1, v3(hit.x, hit.y + 3, hit.z), DOWN)
+		if not shot then
+			pm_portals.place(1, v3(hit.x, hit.y + 0.01, hit.z), UP, way)
+		end
+		local Bp = pm_portals.portals[1] and pm_portals.portals[1].pos
+		trace("speedrun: blue %s at %s, the hit (%.0f, %.0f, %.0f)", shot and "shot" or "placed",
+			Bp and string.format("(%.0f, %.0f, %.0f)", Bp.x, Bp.y, Bp.z) or "nowhere", hit.x, hit.y, hit.z)
+		L = orange_by(hit, nxt.dir)
+		n = open_angled(2, L, nxt.dir, nxt.th or TH)
+		plan = nxt
+		-- in front of orange (a portal has no back to see), looking back at the two: him plunging into blue and out of
+		-- orange at the camera, in slow motion
+		local cside = vector():crossproduct(UP, nxt.dir):normalize()
+		local cp = along(along(hit, cside, 6), nxt.dir, 13)
+		cp.y = math.max(hit.y, H.ground_at(cp)) + 2.5
+		local mid = along(v3((hit.x + L.x) / 2, hit.y + 4.5, (hit.z + L.z) / 2), way, -2) -- up: the last of his fall in
+		if not P.fp then
+			cam_set(function() return cp, mid end, 0, 0)
+		end
+		time_factor(P.fp and (P.slow or 0.6) or 0.25)
+		seen = travels()
+		local by_hand = false
+		local went = wait_for(function()
+			if travels() > seen then
+				return true
+			end
+			local f, vel = feet(), level.actor_velocity()
+			local dx, dz = f.x - hit.x, f.z - hit.z
+			if f.y < hit.y + math.max(1.0, -vel.y * 0.04) and dx * dx + dz * dz < 16 then
+				-- at blue's plane and no trip (slanting in at speed the rim stops him): through it by hand, this frame
+				level.portal_set_actor_position(v3(L.x, L.y - 0.9, L.z))
+				by_hand = true
+				return true
+			end
+			return false
+		end, 3000)
+		trace("speedrun: into blue at (%.0f, %.0f, %.0f) %s", hit.x, hit.y, hit.z, went and (by_hand and "by hand" or "through") or "missed")
+		if not went then
+			break
+		end
+	end
+	if not P.fp then
+		landing(side)
+		return
+	end
+	-- down at the goal in his eyes, then a look round it
+	wait_for(function() return ground_near(feet(), 0.3) ~= nil and math.abs(level.actor_velocity().y) < 1 end, 20000)
+	cam.fp = nil
+	local f = feet()
+	trace("landed at (%.0f, %.0f, %.0f)%s", f.x, f.y, f.z, TO and string.format(", %.0f m from the goal", flat_to(f)) or "")
+	-- round to P.look (the stadium's stand), the shorter way; else 100 deg on
+	local a0 = angle_of(v3(look.x, 0, look.z))
+	local a1 = a0 + math.rad(100)
+	if P.look then
+		a1 = angle_of(v3(P.look[1] - f.x, 0, P.look[3] - f.z))
+		a1 = a0 + ((a1 - a0 + math.pi) % (2 * math.pi) - math.pi)
+	end
+	local t0 = time_global()
+	wait_for(function()
+		local k = math.min(1, (time_global() - t0) / 4000)
+		local a = a0 + (a1 - a0) * k * k * (3 - 2 * k)
+		H.look_dir(v3(math.sin(a) * 0.99, 0.12, math.cos(a) * 0.99))
+		return k >= 1
+	end, 5000)
+	wait(2000)
+end
+
+---------------------------------------------------------------------------------------------------- creatures
+-- NPCs and mutants at hand: spawned, held still by script (no fight, no walking off), released at the end of the shot
+local function spawn_kind(section, p)
+	local lv = level.vertex_id(p)
+	if not lv or lv >= 4294967295 then
+		return nil
+	end
+	local se = alife():create(section, p, lv, db.actor:game_vertex_id())
+	if se then
+		-- flown 160 m off it went offline mid-air whatever the switch distance (golf): never offline
+		alife():set_switch_offline(se.id, false)
+		alife():set_switch_online(se.id, true)
+	end
+	return se and se.id
+end
+
+-- a creature put 1.5 m over p falling at 4 m/s, the first time it is about (it comes out on its level vertex, off p)
+local function drop_onto(id, p)
+	st.dropped = st.dropped or {}
+	if st.dropped[id] then
+		return true
+	end
+	local o = level.object_by_id(id)
+	if o and level.portal_move_npc then
+		st.dropped[id] = true
+		level.portal_move_npc(id, v3(p.x, p.y + 1.5, p.z), v3(0, -4, 0))
+		return true
+	end
+	return false
+end
+
+-- the creatures' trips through the portals: a jump of more than 3 m in a frame. fn(k, id, o, portal it came out of)
+local function watch_creatures(fn)
+	st.cr_last = st.cr_last or {}
+	for k, id in ipairs(st.npcs) do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			local p = o:position()
+			local last = st.cr_last[id]
+			if last and last:distance_to(p) > 3 then
+				local bi, best = nil, 1e9
+				for i = 1, 2 do
+					local Q = pm_portals.portals[i]
+					if Q and Q.pos:distance_to(p) < best then
+						bi, best = i, Q.pos:distance_to(p)
+					end
+				end
+				fn(k, id, o, bi)
+			end
+			st.cr_last[id] = vector():set(p)
+		end
+	end
+end
+
+-- Creatures in an endless fall (blue on the ground, orange over it facing down), each put back over blue in its lane;
+-- the player watching; then orange turns and shoots them off - at a place (P.target) if one is given.
+function shots.juggle_kind(P)
+	local kinds, n = P.kinds, P.n or 3
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	local g = vector():set(st.G)
+	clear_portals()
+	put(g, st.dir)
+	local B = along(g, st.dir, 7)
+	B.y = H.ground_at(B)
+	local high = P.high or 9
+	local top = v3(B.x, B.y + high, B.z)
+	local mid = v3(B.x, B.y + high / 2, B.z)
+	cam_set(function()
+		local p = feet()
+		local c = along(along(p, st.dir, -2.4), side, -1.1)
+		return v3(c.x, p.y + 1.75, c.z), v3(mid.x, mid.y - 1.0, mid.z)
+	end, 2, 0)
+	look_at(v3(B.x, B.y + 0.3, B.z))
+	wait(1200)
+	pm_portals.shoot(1, (pm_portals.eye_view()), vector():sub(v3(B.x, B.y, B.z), (pm_portals.eye_view())):normalize())
+	wait(500)
+	if not pm_portals.portals[1] then
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, st.dir)
+	end
+	pm_portals.open_at(2, top, DOWN, st.dir)
+	look_at(mid)
+	wait(600)
+	local C = pm_portals.portals[1].pos
+	local lanes = { 0, -0.3, 0.3, -0.15, 0.15 }
+	local rounds, keeping = {}, true
+	local function keep()
+		for k, id in ipairs(st.npcs) do
+			drop_onto(id, along(v3(C.x, C.y, C.z), st.dir, lanes[k] or 0))
+		end
+		watch_creatures(function(k, id, o, bi)
+			if keeping and bi == 2 then
+				o:set_npc_position(along(v3(C.x, o:position().y, C.z), st.dir, lanes[k] or 0), true)
+				rounds[k] = (rounds[k] or 0) + 1
+			end
+		end)
+		return false
+	end
+	st.npcs = {}
+	for k = 1, n do
+		local id = spawn_kind(kinds[(k - 1) % #kinds + 1], along(v3(C.x, B.y + 0.05, C.z), st.dir, lanes[k] or 0))
+		if id then
+			table.insert(st.npcs, id)
+		end
+		trace("%s %d: %s", kinds[(k - 1) % #kinds + 1], k, tostring(id))
+		wait_for(keep, 1100)
+	end
+	wait_for(keep, 5000)
+	local a0 = angle_of(vector():set(side):invert())
+	cam_set(orbit(mid, 11 + high * 0.2, -high * 0.3, a0, a0 - math.rad(80), 8000), 0)
+	wait_for(keep, 8000)
+	local tally = {}
+	for k = 1, n do
+		tally[k] = tostring(rounds[k] or 0)
+	end
+	trace("juggle rounds: %s", table.concat(tally, ", "))
+	-- the cannon: orange turns; out of it each one flies off to a landing 50..110 m out (or P.target)
+	local TH = math.rad(P.tilt or 45)
+	if not P.target then
+		local f = plan_flight(top, TH, 50, 110, 60)
+		P.target = f and f.T
+	end
+	local way = P.target and v3(P.target.x - top.x, 0, P.target.z - top.z):normalize() or st.dir
+	local wide = along(along(mid, side, -18), way, -8)
+	wide.y = B.y + 2.5
+	cam_set(function() return wide, along(mid, way, 8) end, 0, 0)
+	look_at(along(mid, way, 12))
+	keeping = false
+	local n_out = open_angled(2, top, way, TH)
+	local v = P.target and arc_speed(top, P.target, TH)
+	local fired = {}
+	wait_for(function()
+		watch_creatures(function(k, id, o, bi)
+			if bi == 2 and not fired[id] then
+				fired[id] = true
+				if v and level.portal_move_npc then
+					level.portal_move_npc(id, o:position(), vector():set(n_out):mul(v))
+				end
+			end
+		end)
+		return false
+	end, P.target and 3500 or 6000)
+	if P.target then
+		-- where they come down
+		local T = P.target
+		local ct = along(along(T, side, -16), way, -10)
+		ct.y = H.ground_at(ct) + 4
+		cam_set(function() return ct, v3(T.x, T.y + 2, T.z) end, 0, 0)
+		wait(4500)
+	end
+	release_npcs()
+	clear_portals()
+end
+
+-- Bar: the Bar's own fountain - vodka, sausage and bread dropped over blue on the ground go round through orange over it,
+-- faster each time; the player watching; then orange tips over and showers the lot across the yard
+function shots.fountain(P)
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	local g = vector():set(st.G)
+	clear_portals()
+	put(g, st.dir)
+	local B = along(g, st.dir, 4)
+	B.y = H.ground_at(B)
+	local high = P.high or 7
+	local top = v3(B.x, B.y + high, B.z)
+	local mid = v3(B.x, B.y + high / 2, B.z)
+	cam_set(function()
+		local p = feet()
+		local c = along(along(p, st.dir, -1.8), side, -0.9)
+		return v3(c.x, p.y + 1.7, c.z), v3(mid.x, mid.y - 0.5, mid.z)
+	end, 2, 0)
+	look_at(v3(B.x, B.y + 0.3, B.z))
+	wait(1200)
+	pm_portals.shoot(1, (pm_portals.eye_view()), vector():sub(B, (pm_portals.eye_view())):normalize())
+	wait(500)
+	if not pm_portals.portals[1] then
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, st.dir)
+	end
+	pm_portals.open_at(2, top, DOWN, st.dir)
+	look_at(mid)
+	wait(600)
+	local C = pm_portals.portals[1].pos
+	local items = P.items or { "vodka", "vodka", "kolbasa", "vodka", "wpn_ak74", "vodka", "bread", "vodka", "conserva" }
+	local made = 0
+	for k = 1, P.n or 28 do
+		local q = v3(C.x + math.random(-25, 25) / 100, C.y + 2.5, C.z + math.random(-25, 25) / 100)
+		-- the actor's own level vertex: blue's middle is often off the AI graph (an item does not walk on it anyway)
+		local ok, se = pcall(alife().create, alife(), items[(k - 1) % #items + 1], q, db.actor:level_vertex_id(), db.actor:game_vertex_id())
+		if ok and se then
+			made = made + 1
+		elseif k == 1 then
+			trace("fountain: %s not made: %s", items[1], tostring(se))
+		end
+		wait(160)
+	end
+	trace("fountain: %d things", made)
+	wait(1500)
+	-- round the column, close: the bottles going by
+	local a0 = angle_of(vector():set(side):invert())
+	cam_set(orbit(mid, 5, -0.8, a0, a0 - math.rad(120), 8000, 4, -1.5), 0)
+	wait(8000)
+	-- the shower: orange tips over towards the yard; from aside, the lot coming out and down
+	local way = vector():set(st.dir)
+	local wide = along(along(mid, side, -14), way, 4)
+	wide.y = math.max(B.y, H.ground_at(wide)) + 3
+	cam_set(function() return wide, along(v3(mid.x, B.y + 3, mid.z), way, 7) end, 0, 0)
+	look_at(along(mid, way, 12))
+	wait(800)
+	open_angled(2, top, way, math.rad(P.tilt or 35))
+	wait(6000)
+	clear_portals()
+end
+
+-- Wild Territory: the killers' ambush - mercenaries lined up in front of him; blue opens under one after another and
+-- they drop out of the sky behind him, out of orange 30 m up
+function shots.trapdoor(P)
+	local kinds, n = P.kinds, P.n or 3
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	local g = vector():set(st.G)
+	clear_portals()
+	put(g, st.dir)
+	local spots = {}
+	for k = 1, n do
+		local q = along(along(g, st.dir, 9), side, (k - (n + 1) / 2) * 2.6)
+		q.y = H.ground_at(q)
+		spots[k] = q
+	end
+	local O = along(along(g, st.dir, -5), side, 2)
+	O.y = H.ground_at(O) + (P.high or 16)
+	local O_ground = v3(O.x, H.ground_at(O), O.z)
+	-- over his shoulder: the line of them
+	local mid = v3(g.x + st.dir.x * 9, g.y + 1.2, g.z + st.dir.z * 9)
+	local over = function()
+		local p = feet()
+		local c = along(along(p, st.dir, -3.4), side, -1.3)
+		return v3(c.x, p.y + 2.7, c.z), mid -- over the bushes
+	end
+	cam_set(over, 2, 0)
+	st.npcs = {}
+	for k = 1, n do
+		local id = spawn_kind(kinds[(k - 1) % #kinds + 1], spots[k])
+		if id then
+			table.insert(st.npcs, id)
+		end
+		wait_for(function() return id and drop_onto(id, spots[k]) end, 900)
+	end
+	look_at(mid)
+	wait(2500)
+	pm_portals.open_at(2, O, DOWN, st.dir)
+	-- from aside, all of it: the line, him, orange over him and where they come down
+	local look = along(v3(g.x, g.y + 5, g.z), st.dir, 1.5)
+	local cb = along(look, side, -24)
+	cb.y = math.max(g.y, H.ground_at(cb)) + 4
+	local looking_up = function() return cb, look end
+	local fell = 0
+	for k, id in ipairs(st.npcs) do
+		cam_set(over, 0, 0)
+		look_at(spots[k])
+		wait(700)
+		local e = (pm_portals.eye_view())
+		if not pm_portals.shoot(1, e, vector():sub(spots[k], e):normalize()) or pm_portals.portals[1].pos:distance_to(spots[k]) > 1.5 then
+			pm_portals.open_at(1, v3(spots[k].x, spots[k].y + 0.01, spots[k].z), UP, st.dir)
+		end
+		local C = pm_portals.portals[1].pos
+		wait(350)
+		if level.portal_move_npc then
+			level.portal_move_npc(id, v3(C.x, C.y + 0.4, C.z), v3(0, -3, 0))
+		end
+		local o = level.object_by_id(id)
+		local y0 = o and o:position().y or C.y
+		local out = wait_for(function()
+			local q = level.object_by_id(id)
+			return q and q:position().y > y0 + 10
+		end, 2500)
+		if out then
+			fell = fell + 1
+			cam_set(looking_up, 0, 0)
+			wait_for(function()
+				local q = level.object_by_id(id)
+				return not q or q:position().y < O_ground.y + 1.5
+			end, 4000)
+			wait(900)
+		end
+	end
+	trace("trapdoor: %d of %d dropped out of the sky", fell, #st.npcs)
+	-- all of them behind him, him looking back: over them at him
+	H.look_dir(vector():set(st.dir):invert())
+	local a0 = angle_of(vector():set(side):invert())
+	cam_set(orbit(function() return v3(O_ground.x, O_ground.y + 0.5, O_ground.z) end, 7, 4.5, a0, a0 - math.rad(70), 6000, 6, 3), 0)
+	wait(6000)
+	release_npcs()
+	clear_portals()
+end
+
+-- Indoors (X-18): blue on the floor in front of him, orange on the ceiling over it facing down - a creature in an
+-- endless fall floor to ceiling, round and round, where the room is highest; the player watching it go round
+function shots.juggle_room(P)
+	local kinds, n = P.kinds or { "gigant_strong" }, P.n or 1
+	local g = feet()
+	-- the floor 4..9 m from him with the most room over it (a gigant is 3 m tall)
+	local B, top, best = nil, nil, 0
+	for k = 0, 15 do
+		local a = k * math.pi / 8
+		local d = vector():set(math.sin(a), 0, math.cos(a))
+		for r = 4, 9 do
+			local q = along(g, d, r)
+			local fy = ground_below(q.x, g.y + 2, q.z)
+			if fy and math.abs(fy - g.y) < 1.5 and not level.ray_query(v3(g.x, g.y + 1, g.z), d, r, rq_target.rqtStatic, db.actor).result then
+				local rq = level.ray_query(v3(q.x, fy + 0.5, q.z), UP, 40, rq_target.rqtStatic, db.actor)
+				local h = rq.result and rq.range + 0.5 or 0
+				-- room round it too: no wall within 2.5 m at waist height
+				local wide = true
+				for j = 0, 3 do
+					local w = v3(math.sin(j * math.pi / 2), 0, math.cos(j * math.pi / 2))
+					if level.ray_query(v3(q.x, fy + 1.2, q.z), w, 2.5, rq_target.rqtStatic, db.actor).result then
+						wide = false
+					end
+				end
+				if wide and h > best and h < 40 then
+					B, top, best = v3(q.x, fy, q.z), v3(q.x, fy + h - 0.15, q.z), h
+				end
+			end
+		end
+		coroutine.yield()
+	end
+	if not B or best < 5 then
+		trace("juggle_room: no room high enough round (%.0f, %.0f, %.0f), best %.1f m", g.x, g.y, g.z, best)
+		return
+	end
+	trace("juggle_room: floor (%.1f, %.1f, %.1f), %.1f m to the ceiling", B.x, B.y, B.z, best)
+	local dir = v3(B.x - g.x, 0, B.z - g.z):normalize()
+	local side = vector():crossproduct(UP, dir):normalize()
+	clear_portals()
+	put(g, dir)
+	local mid = v3(B.x, B.y + best / 2, B.z)
+	cam_set(function()
+		local p = feet()
+		local c = along(along(p, dir, -1.6), side, -0.8)
+		return v3(c.x, p.y + 1.7, c.z), v3(mid.x, mid.y - 0.5, mid.z)
+	end, 2, 0)
+	look_at(v3(B.x, B.y + 0.3, B.z))
+	wait(1200)
+	local e = (pm_portals.eye_view())
+	if not pm_portals.shoot(1, e, vector():sub(B, e):normalize()) or pm_portals.portals[1].pos:distance_to(B) > 1.5 then
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, dir)
+	end
+	wait(400)
+	look_at(top)
+	wait(500)
+	e = (pm_portals.eye_view())
+	if not pm_portals.shoot(2, e, vector():sub(top, e):normalize()) or pm_portals.portals[2].n.y > -0.9 then
+		pm_portals.open_at(2, top, DOWN, dir)
+	end
+	look_at(mid)
+	wait(600)
+	local C = pm_portals.portals[1].pos
+	local rounds = 0
+	local function keep()
+		for _, id in ipairs(st.npcs) do
+			drop_onto(id, C)
+		end
+		watch_creatures(function(k, id, o, bi)
+			if bi == 2 then
+				o:set_npc_position(v3(C.x, o:position().y, C.z), true)
+				rounds = rounds + 1
+			end
+		end)
+		return false
+	end
+	st.npcs = {}
+	for k = 1, n do
+		local id = spawn_kind(kinds[(k - 1) % #kinds + 1], v3(C.x, B.y + 0.05, C.z))
+		if id then
+			table.insert(st.npcs, id)
+		end
+		trace("%s %d: %s", kinds[(k - 1) % #kinds + 1], k, tostring(id))
+		wait_for(keep, 1500)
+	end
+	wait_for(keep, 4000)
+	-- round it, close: the gigant going by
+	local a0 = angle_of(vector():set(side):invert())
+	cam_set(orbit(mid, 4.5, -0.6, a0, a0 - math.rad(140), 10000, 3.8, best * 0.3), 0)
+	wait_for(keep, 10000)
+	-- from the floor by blue, looking up the column: it coming down at the camera
+	cam_set(function() return along(v3(B.x, B.y + 0.4, B.z), side, 2.2), v3(B.x, B.y + best * 0.8, B.z) end, 0, 0)
+	wait_for(keep, 4000)
+	-- in slow motion, side on
+	time_factor(0.3)
+	cam_set(function() return along(along(mid, side, 5), dir, -1), mid end, 0, 0)
+	wait_for(keep, 1800)
+	time_factor(1)
+	trace("juggle_room: %d rounds", rounds)
+	-- orange shut: down it comes, at speed
+	pm_portals.remove(2)
+	cam_set(function()
+		local p = feet()
+		local c = along(along(p, dir, -1.6), side, -0.8)
+		return v3(c.x, p.y + 1.7, c.z), v3(B.x, B.y + 1.2, B.z)
+	end, 0, 0)
+	wait(3500)
+	release_npcs()
+	clear_portals()
+end
+
+-- a bridge: the biggest stretch of walkable deck with 5 m and more of air under it; its middle, its axis and its
+-- length, or nil. A ray down from 2 m under the deck finds the ground below a bridge (and nothing inside a hill)
+local function find_bridge()
+	local box = level.get_bounding_volume()
+	local lo, hi = st.walk.lo, st.walk.hi
+	local S = 4
+	local nx, nz = math.floor((hi.x - lo.x) / S), math.floor((hi.z - lo.z) / S)
+	local deck = {}
+	for i = 0, nx do
+		deck[i] = {}
+		for j = 0, nz do
+			local x, z = lo.x + i * S, lo.z + j * S
+			local rq = level.ray_query(v3(x, box.max.y + 2, z), DOWN, box.max.y - box.min.y + 4, rq_target.rqtStatic, db.actor)
+			if rq.result then
+				local y = box.max.y + 2 - rq.range
+				local p = v3(x, y, z)
+				if walkable(p) then
+					local under = level.ray_query(v3(x, y - 2, z), DOWN, 80, rq_target.rqtStatic, db.actor)
+					if under.result and under.range > 3 then
+						deck[i][j] = y
+					end
+				end
+			end
+		end
+		if i % 3 == 0 then
+			coroutine.yield()
+		end
+	end
+	-- the biggest piece of deck (cells next to each other within 1.5 m of height)
+	local seen, best = {}, nil
+	for i = 0, nx do
+		for j = 0, nz do
+			if deck[i][j] and not (seen[i] and seen[i][j]) then
+				local cells, stack = {}, { { i, j } }
+				seen[i] = seen[i] or {}
+				seen[i][j] = true
+				while #stack > 0 do
+					local c = table.remove(stack)
+					table.insert(cells, c)
+					for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+						local a, b = c[1] + d[1], c[2] + d[2]
+						if deck[a] and deck[a][b] and math.abs(deck[a][b] - deck[c[1]][c[2]]) < 1.5 and not (seen[a] and seen[a][b]) then
+							seen[a] = seen[a] or {}
+							seen[a][b] = true
+							table.insert(stack, { a, b })
+						end
+					end
+				end
+				if not best or #cells > #best then
+					best = cells
+				end
+			end
+		end
+	end
+	if not best or #best < 5 then
+		return nil
+	end
+	-- its middle and long axis
+	local mx, mz, my = 0, 0, 0
+	for _, c in ipairs(best) do
+		mx, mz, my = mx + lo.x + c[1] * S, mz + lo.z + c[2] * S, my + deck[c[1]][c[2]]
+	end
+	mx, mz, my = mx / #best, mz / #best, my / #best
+	local sxx, szz, sxz = 0, 0, 0
+	for _, c in ipairs(best) do
+		local dx, dz = lo.x + c[1] * S - mx, lo.z + c[2] * S - mz
+		sxx, szz, sxz = sxx + dx * dx, szz + dz * dz, sxz + dx * dz
+	end
+	local ang = 0.5 * math.atan2(2 * sxz, sxx - szz)
+	local u = v3(math.cos(ang), 0, math.sin(ang))
+	local a0, a1 = 1e9, -1e9
+	for _, c in ipairs(best) do
+		local t = (lo.x + c[1] * S - mx) * u.x + (lo.z + c[2] * S - mz) * u.z
+		a0, a1 = math.min(a0, t), math.max(a1, t)
+	end
+	local m = v3(mx, my, mz)
+	trace("bridge: %d cells of deck round (%.0f, %.0f, %.0f), %.0f m long along (%.2f, %.2f)", #best, mx, my, mz, a1 - a0 + S, u.x, u.z)
+	return { m = m, u = u, a0 = a0, a1 = a1 }
+end
+
+-- Bowling on the ChNPP bridge: nine Monolith men stood as nine-pins (a diamond, 1-2-3-2-1) at the far end of the deck;
+-- a pseudogiant spun up in an endless fall between blue on the deck and orange over it, faster every time round; then
+-- orange stands up at the head of the lane and out it comes, down the bridge, into the pins
+function shots.bowling(P)
+	local pin_kind, ball_kind = P.pins or "rad_monolith_respawn_1", P.ball or "gigant_strong"
+	local br = find_bridge()
+	local u, m, len
+	if br then
+		u, m, len = br.u, br.m, br.a1 - br.a0
+		m = along(m, u, (br.a0 + br.a1) / 2)
+		m.y = H.ground_at(m)
+	else
+		trace("bowling: no bridge, the open spot")
+		u, m, len = vector():set(st.dir), vector():set(st.G), 60
+	end
+	local LANE = math.max(18, math.min(len - 10, P.lane or 45))
+	local side = vector():crossproduct(UP, u):normalize()
+	-- the head of the lane (blue, the loop over it) and the pins' head pin LANE m on
+	local B = along(m, u, -LANE / 2)
+	B.y = H.ground_at(B)
+	local head = along(B, u, LANE)
+	head.y = H.ground_at(head)
+	local pins = {}
+	for r, count in ipairs({ 1, 2, 3, 2, 1 }) do
+		for j = 1, count do
+			local q = along(along(head, u, (r - 1) * 1.3), side, (j - (count + 1) / 2) * 1.5)
+			q.y = H.ground_at(q)
+			table.insert(pins, q)
+		end
+	end
+	trace("bowling: lane %.0f m, head (%.0f, %.0f, %.0f)", LANE, head.x, head.y, head.z)
+	clear_portals()
+	local g = along(along(B, u, -3), side, 3)
+	g.y = H.ground_at(g)
+	put(g, u)
+	-- down the lane from behind the head of it: the pins far off, a bowling alley
+	local lane_cam = function() return along(v3(B.x, B.y + 1.6, B.z), u, -6), v3(head.x, head.y + 1.2, head.z) end
+	cam_set(lane_cam, 0, 0)
+	-- the pins set up
+	st.npcs = {}
+	local pin_ids = {}
+	for k, q in ipairs(pins) do
+		local id = spawn_kind(pin_kind, q)
+		if id then
+			table.insert(st.npcs, id)
+			pin_ids[id] = k
+		end
+	end
+	local all_down = function()
+		local ok = true
+		for id, k in pairs(pin_ids) do
+			if not drop_onto(id, pins[k]) then
+				ok = false
+			end
+		end
+		return ok
+	end
+	wait_for(all_down, 4000)
+	wait(1500)
+	-- in front of the pins, low: nine of them
+	local pc = along(v3(head.x, head.y + 1.3, head.z), u, -7)
+	cam_set(function() return pc, along(v3(head.x, head.y + 1.1, head.z), u, 2.6) end, 0, 0)
+	wait(2500)
+	-- the loop: blue on the deck, orange 14 m over it facing down
+	local HIGH = P.high or 14
+	local top = v3(B.x, B.y + HIGH, B.z)
+	cam_set(function()
+		local p = feet()
+		local c = along(along(p, u, -2), side, 1)
+		return v3(c.x, p.y + 1.7, c.z), v3(B.x, B.y + HIGH * 0.45, B.z)
+	end, 0, 0)
+	look_at(v3(B.x, B.y + 0.2, B.z))
+	wait(900)
+	local e = (pm_portals.eye_view())
+	if not pm_portals.shoot(1, e, vector():sub(B, e):normalize()) or pm_portals.portals[1].pos:distance_to(B) > 1.5 then
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, u)
+	end
+	wait(400)
+	pm_portals.open_at(2, top, DOWN, u)
+	look_at(v3(B.x, B.y + HIGH / 2, B.z))
+	wait(700)
+	local C = pm_portals.portals[1].pos
+	local ball = spawn_kind(ball_kind, v3(C.x, B.y + 0.05, C.z))
+	if not ball then
+		trace("bowling: no %s", ball_kind)
+		return
+	end
+	table.insert(st.npcs, ball)
+	-- faster each time round (a fall of HIGH m more each time), kept on blue's middle
+	local g2 = gravity()
+	local D = head:distance_to(along(B, u, 3))
+	local VTOP = math.max(P.vtop or 42, math.sqrt(g2 * D / math.sin(math.rad(30))))
+	local v, rounds, mouth, fired, n_out = 0, 0, nil, false, nil
+	local function spin()
+		drop_onto(ball, C)
+		watch_creatures(function(k, id, o, bi)
+			if id ~= ball or bi ~= 2 then
+				return
+			end
+			if mouth then
+				-- out of the orange at the head of the lane: down the bridge
+				local th = 0.5 * math.asin(math.min(1, g2 * D / (v * v)))
+				level.portal_move_npc(ball, o:position(), vector():set(n_out):mul(v))
+				fired = true
+				trace("bowling: bowled at %.0f m/s, %.1f deg up, %d times round", v, math.deg(th), rounds)
+				return
+			end
+			rounds = rounds + 1
+			v = math.sqrt(v * v + 2 * g2 * HIGH)
+			level.portal_move_npc(ball, v3(C.x, o:position().y, C.z), v3(0, -v, 0))
+		end)
+		return fired
+	end
+	-- round the column from the side, rising
+	local mid = v3(B.x, B.y + HIGH / 2, B.z)
+	local a0 = angle_of(side)
+	cam_set(orbit(mid, 9, -HIGH * 0.35, a0, a0 + math.rad(100), 9000, 7, 0), 0)
+	wait_for(function()
+		spin()
+		return v >= VTOP
+	end, 15000)
+	-- the last time round orange stands up at the head of the lane, tipped up so he comes down on the pins
+	local th = 0.5 * math.asin(math.min(1, g2 * D / (v * v)))
+	local M = along(v3(C.x, B.y + 1.15, C.z), u, 3)
+	n_out = open_angled(2, M, u, th)
+	mouth = M
+	trace("bowling: %.0f m/s after %d rounds, orange at the head of the lane", v, rounds)
+	-- behind the mouth, low: the ball going away down the lane at the pins
+	cam_set(function() return along(v3(M.x, M.y + 0.8, M.z), u, -5), v3(head.x, head.y + 1.2, head.z) end, 0, 0)
+	wait_for(spin, 6000)
+	if not fired then
+		trace("bowling: the ball never came out at the head of the lane")
+	end
+	-- the pins from the side, slow motion as it gets there
+	local sc = along(along(v3(head.x, head.y + 2.2, head.z), side, 10), u, 1)
+	local hit_ids, struck = {}, 0
+	local function knock(id, dir, power)
+		local o = level.object_by_id(id)
+		if not o or not o:alive() or hit_ids[id] then
+			return
+		end
+		hit_ids[id] = time_global()
+		struck = struck + 1
+		local h = hit()
+		h.type = hit.strike
+		h.power = 10
+		h.impulse = power
+		h.direction = dir
+		h.draftsman = level.object_by_id(ball) or db.actor
+		h:bone("bip01_spine")
+		o:hit(h)
+		if o:alive() then
+			o:kill(h.draftsman)
+		end
+	end
+	local slowed = false
+	wait_for(function()
+		local b = level.object_by_id(ball)
+		if not b then
+			return true
+		end
+		local bp = b:position()
+		local bc = v3(bp.x, bp.y + 1.3, bp.z)
+		if not slowed and bc:distance_to(head) < 16 then
+			slowed = true
+			time_factor(0.3)
+			cam_set(function() return sc, along(v3(head.x, head.y + 1, head.z), u, 1.5) end, 0, 0)
+		end
+		for id, k in pairs(pin_ids) do
+			local q = pins[k]
+			if v3(q.x, q.y + 1, q.z):distance_to(bc) < 2.4 then
+				local d = v3(q.x - bp.x, 0, q.z - bp.z):normalize()
+				knock(id, v3(u.x + d.x * 0.6, 0.55, u.z + d.z * 0.6):normalize(), 900)
+			end
+		end
+		-- a pin knocks the ones by it over a moment later
+		for id, t in pairs(hit_ids) do
+			if time_global() - t > 90 then
+				local q = pins[pin_ids[id]]
+				for id2, k2 in pairs(pin_ids) do
+					local q2 = pins[k2]
+					if not hit_ids[id2] and q:distance_to(q2) < 1.9 then
+						local d = v3(q2.x - q.x, 0, q2.z - q.z):normalize()
+						knock(id2, v3(d.x + u.x * 0.5, 0.45, d.z + u.z * 0.5):normalize(), 500)
+					end
+				end
+			end
+		end
+		return slowed and struck >= #pins
+	end, 9000)
+	wait(1200)
+	time_factor(1)
+	trace("bowling: %d of %d pins down%s", struck, #pins, struck == #pins and " - a strike" or "")
+	-- the lane after it: from behind the head, then the hero
+	cam_set(function() return along(v3(head.x, head.y + 4, head.z), u, -9), along(head, u, 4) end, 2, 0)
+	wait(4000)
+	release_npcs()
+	clear_portals()
+end
+
+---------------------------------------------------------------------------------------------------- the Zone's sports
+local function pos_of(id)
+	local o = id and level.object_by_id(id)
+	return o and o:position()
+end
+
+-- a camera after a creature: back m behind it along way, over m up, aside m to the side; looking at it, ahead of it
+local function follow(id, way, back, over, aside)
+	local side = vector():crossproduct(UP, way):normalize()
+	local last = pos_of(id) or feet()
+	return function()
+		local p = pos_of(id) or last
+		last = p
+		local c = along(along(v3(p.x, p.y + over, p.z), way, -back), side, aside or 0)
+		return c, along(v3(p.x, p.y + 0.8, p.z), way, aside and 2 or 6)
+	end
+end
+
+-- a creature through blue and out of orange (n) at speed v: nudged onto blue's middle, sent off when it is out
+local function send_through(id, n, v)
+	st.dropped[id] = nil
+	local C = pm_portals.portals[1].pos
+	drop_onto(id, v3(C.x, C.y - 1.1, C.z))
+	return wait_for(function()
+		local out
+		watch_creatures(function(_, i, o, bi)
+			if i == id and bi == 2 then
+				out = o
+			end
+		end)
+		if out then
+			level.portal_move_npc(id, out:position(), vector():set(n):mul(v))
+			return true
+		end
+		return false
+	end, 3000)
+end
+
+-- where a creature flying at vel from p comes down
+local function comes_down(p, vel)
+	local g = gravity()
+	local at, tt = vector():set(p), 0
+	for _ = 1, 3 do
+		local gy = ground_below(at.x, p.y, at.z) or (p.y - 30)
+		tt = (vel.y + math.sqrt(math.max(0, vel.y * vel.y + 2 * g * (p.y - gy)))) / g
+		at = v3(p.x + vel.x * tt, gy, p.z + vel.z * tt)
+	end
+	return at, tt
+end
+
+-- Garbage: golf - a blind dog on the tee; blue opens under it and out of the orange tipped up past the tee it is
+-- driven 150..260 m over the dump; the hole is blue, moved to where it comes down; out of orange at the golfer's feet
+-- it pops: a hole in one
+function shots.golf(P)
+	local kind = P.ball or "dog_weak"
+	local g, way = vector():set(st.G), vector():set(st.dir)
+	clear_portals()
+	local B = along(g, way, 3)
+	B.y = H.ground_at(B)
+	local L = along(B, way, 3.5)
+	L.y = H.ground_at(L) + 1.3
+	local TH = math.rad(P.th or 40)
+	local fan = {}
+	for _, j in ipairs({ 0, -1, 1, -2, 2, -3, 3 }) do
+		local a = angle_of(way) + j * math.pi / 12
+		table.insert(fan, v3(math.sin(a), 0, math.cos(a)))
+	end
+	local plan = plan_flight(L, TH, P.dmin or 140, P.dmax or 260, 120, fan)
+	if not plan then
+		trace("golf: no fairway from (%.0f, %.0f, %.0f)", L.x, L.y, L.z)
+		return
+	end
+	way = plan.dir
+	local side = vector():crossproduct(UP, way):normalize()
+	local stand = along(along(B, side, -1.8), way, -0.4)
+	stand.y = H.ground_at(stand)
+	put(stand, side)
+	local ball = spawn_kind(kind, B)
+	if not ball then
+		trace("golf: no %s", kind)
+		return
+	end
+	st.npcs = { ball }
+	wait_for(function() return drop_onto(ball, v3(B.x, B.y - 1.3, B.z)) end, 3000)
+	-- the TV view from down the fairway and aside, looking back at the tee: orange tipped up faces it (from behind
+	-- a portal is not there at all), the golfer behind the ball, the ball coming out at the camera and past it
+	local tv = along(along(B, way, 9), side, 4.5)
+	tv.y = math.max(B.y, H.ground_at(tv)) + 1.8
+	cam_set(function() return tv, along(v3(B.x, B.y + 0.8, B.z), way, 1.8) end, 0, 0)
+	wait(2500)
+	local n = open_angled(2, L, way, TH)
+	wait(600)
+	look_at(B)
+	wait(500)
+	local e = (pm_portals.eye_view())
+	if not pm_portals.shoot(1, e, vector():sub(B, e):normalize()) or pm_portals.portals[1].pos:distance_to(B) > 1.5 then
+		pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, way)
+	end
+	local v = arc_speed(L, plan.T, TH) or plan.v
+	time_factor(0.3)
+	if not send_through(ball, n, v) then
+		time_factor(1)
+		trace("golf: the ball never went in")
+		release_npcs()
+		clear_portals()
+		return
+	end
+	trace("golf: driven at %.0f m/s for %.0f m", v, plan.d)
+	-- out of orange and past the TV camera in slow motion, then after it
+	wait(450)
+	time_factor(1)
+	cam_set(follow(ball, way, 7, 2.2), 3, 0)
+	wait(700)
+	clear_portals()
+	-- the hole where it is planned to come down, orange at the golfer's feet
+	local hole = vector():set(plan.T)
+	pm_portals.open_at(1, v3(hole.x, hole.y + 0.01, hole.z), UP, way)
+	local O = along(stand, side, 1.3)
+	O.y = H.ground_at(O)
+	pm_portals.open_at(2, v3(O.x, O.y + 0.01, O.z), UP, way)
+	local Opos = pm_portals.portals[2].pos
+	local prev, tprev, vel = pos_of(ball), time_global(), nil
+	local moved, by_hand, slowed, top_y = false, false, false, nil
+	local box, tlog = level.get_bounding_volume(), 0
+	trace("golf: the level's box y %.0f..%.0f", box.min.y, box.max.y)
+	local went = wait_for(function()
+		local p = pos_of(ball)
+		if not p then
+			local se = alife():object(ball)
+			trace("golf: the ball gone: server object %s, online %s, last at (%.0f, %.0f, %.0f)", tostring(se ~= nil),
+				tostring(se and se.online), prev.x, prev.y, prev.z)
+			return true
+		end
+		if time_global() > tlog then
+			tlog = time_global() + 1000
+			trace("golf: ball at (%.0f, %.0f, %.0f), %.0f m off him", p.x, p.y, p.z, p:distance_to(db.actor:position()))
+		end
+		local now = time_global()
+		if now > tprev then
+			vel = vector():set(p):sub(prev):mul(1000 / (now - tprev))
+		end
+		prev, tprev = vector():set(p), now
+		-- the hole stays where it was planned (an NPC's position moves in jumps at its own updates: a speed worked out
+		-- from them put the hole 13 m off; the plan was 2 m off)
+		top_y = math.max(top_y or -1e9, p.y)
+		local hx, hz = p.x - hole.x, p.z - hole.z
+		if not moved and p.y < top_y - 2 and hx * hx + hz * hz < 50 * 50 then
+			moved = true
+			local cp = along(along(hole, way, 9), side, 4)
+			cp.y = math.max(hole.y, H.ground_at(cp)) + 1.6
+			cam_set(function() return cp, along(v3(hole.x, hole.y + 2.5, hole.z), way, -3) end, 0, 0)
+			time_factor(0.35)
+			slowed = true
+		end
+		if p:distance_to(Opos) < 3 then
+			-- out at his feet: the hole shut (else back up into it and round again), a hop off the ring
+			pm_portals.remove(1)
+			level.portal_move_npc(ball, p, vector():set(side):mul(-2.2):add(v3(0, 5, 0)))
+			return true
+		end
+		local dx, dz = p.x - hole.x, p.z - hole.z
+		-- a dog's middle is half a metre up and its position comes in jumps: within 6 m and coming down it is put
+		-- over the hole and drops in
+		if moved and not by_hand and p.y < hole.y + 6 and dx * dx + dz * dz < 36 then
+			by_hand = true
+			trace("golf: into the hole %.1f m off it", math.sqrt(dx * dx + dz * dz))
+			level.portal_move_npc(ball, v3(hole.x, hole.y + 1.2, hole.z), v3(0, -12, 0))
+		end
+		return false
+	end, 15000)
+	local p = pos_of(ball)
+	trace("golf: %s, %.0f m from the tee", went and "a hole in one" or "missed the hole", p and p:distance_to(B) or -1)
+	-- the golfer and the ball back at his feet
+	local a0 = angle_of(vector():set(side):invert())
+	cam_set(orbit(function() return v3(O.x, O.y + 0.8, O.z) end, 4, 0.8, a0 + math.rad(40), a0 - math.rad(30), 5000), 0)
+	wait(400)
+	time_factor(1)
+	clear_portals()
+	wait(4000)
+	release_npcs()
+end
+
+-- a camera on the ground past T, looking back up the way a flyer comes in along dir: the first spot round with nothing
+-- static between it and T, and between it and the sky the flyer comes down from
+local function landing_cam(T, dir, r)
+	local a0 = angle_of(dir)
+	for _, j in ipairs({ 0.6, -0.6, 0.3, -0.3, 1.0, -1.0, 0, 1.4, -1.4 }) do
+		local w = v3(math.sin(a0 + j), 0, math.cos(a0 + j))
+		local c = along(T, w, r or 12)
+		c.y = math.max(T.y, H.ground_at(c)) + 1.8
+		local function clear(q)
+			local d = vector():sub(q, c)
+			local len = d:magnitude()
+			return not level.ray_query(c, d:normalize(), len, rq_target.rqtStatic, db.actor).result
+		end
+		local inc = along(v3(T.x, T.y + 9, T.z), dir, -16)
+		if clear(v3(T.x, T.y + 1, T.z)) and clear(inc) then
+			return c, along(v3(T.x, T.y + 1.5, T.z), dir, -4)
+		end
+	end
+	local c = along(v3(T.x, T.y + 3, T.z), dir, 12)
+	return c, along(v3(T.x, T.y + 1.5, T.z), dir, -4)
+end
+
+-- Army warehouses: the Zone Olympics, ski jumping - one of each lot falls into blue at the start gate and flies off the
+-- orange ramp tipped up 30 deg, each farther than the one before; the hero judging by the ramp; the distances in the log
+function shots.skijump(P)
+	local list = P.jumpers or { { "esc_soldier_respawn_1", "army" }, { "val_bandit_respawn_1", "bandits" },
+		{ "mil_freedom_respawn_1", "Freedom" }, { "bar_dolg_respawn_1", "Duty" }, { "rad_monolith_respawn_1", "Monolith" } }
+	local dists = P.dists or { 85, 110, 135, 165, 205 }
+	local g, way = vector():set(st.G), vector():set(st.dir)
+	clear_portals()
+	local B = along(g, way, 3)
+	B.y = H.ground_at(B)
+	local L = along(B, way, 3.5)
+	L.y = H.ground_at(L) + 1.3
+	local TH = math.rad(P.th or 30)
+	local fan = {}
+	for _, j in ipairs({ 0, -1, 1, -2, 2, -3, 3 }) do
+		local a = angle_of(way) + j * math.pi / 18
+		table.insert(fan, v3(math.sin(a), 0, math.cos(a)))
+	end
+	local plans = {}
+	for k, d in ipairs(dists) do
+		plans[k] = plan_flight(L, TH, d, d + 15, 140, fan)
+		if not plans[k] then
+			trace("skijump: no landing %d m on", d)
+		end
+	end
+	local side = vector():crossproduct(UP, way):normalize()
+	local judge = along(along(L, side, 6), way, 1)
+	judge.y = H.ground_at(judge)
+	put(judge, way)
+	pm_portals.open_at(1, v3(B.x, B.y + 0.01, B.z), UP, way)
+	st.npcs = {}
+	local results = {}
+	for k, j in ipairs(list) do
+		local plan = plans[k]
+		if plan then
+			local dir = plan.dir
+			local sd = vector():crossproduct(UP, dir):normalize()
+			local n = open_angled(2, L, dir, TH)
+			-- the start gate: behind and over the ramp
+			cam_set(function() return along(v3(B.x, B.y + 3.2, B.z), dir, -7), along(v3(L.x, L.y + 2, L.z), dir, 12) end, 0, 0)
+			local gate = along(B, dir, -2.5)
+			gate.y = H.ground_at(gate)
+			local id = spawn_kind(j[1], gate)
+			if id then
+				table.insert(st.npcs, id)
+				wait_for(function() return drop_onto(id, v3(gate.x, gate.y - 1.3, gate.z)) end, 3000)
+				wait(1000)
+				local v = arc_speed(L, plan.T, TH) or plan.v
+				if send_through(id, n, v) then
+					-- beside it in the air
+					cam_set(follow(id, dir, 2, 1.5, -10), 2, 0)
+					local landed, slowed, top = false, false, -1e9
+					wait_for(function()
+						local q = pos_of(id)
+						if not q then
+							return true
+						end
+						top = math.max(top, q.y)
+						local dx, dz = q.x - plan.T.x, q.z - plan.T.z
+						if not slowed and top > L.y + 3 and dx * dx + dz * dz < 30 * 30 then
+							slowed = true
+							-- down at the landing, looking back at it coming in and touching down in front
+							local cp, ct = landing_cam(plan.T, dir, 12)
+							cam_set(function() return cp, ct end, 0, 0)
+							time_factor(0.4)
+						end
+						landed = slowed and (ground_near(q, 0.6) ~= nil)
+						return landed
+					end, 12000)
+					wait(1500)
+					time_factor(1)
+					local q = pos_of(id) or plan.T
+					local d = math.sqrt((q.x - L.x) ^ 2 + (q.z - L.z) ^ 2)
+					trace("skijump: %d %s %.1f m (at %.0f m/s)", k, j[2], d, v)
+					table.insert(results, string.format("%s %.0f", j[2], d))
+				else
+					trace("skijump: %s never went in", j[2])
+				end
+			end
+		end
+	end
+	trace("skijump: %s", table.concat(results, ", "))
+	-- the hill after it: from over the ramp, all of them down it
+	local far = plans[#plans] and plans[#plans].T or along(L, way, 150)
+	cam_set(function() return along(v3(L.x, L.y + 14, L.z), way, -10), along(v3(far.x, far.y, far.z), way, -40) end, 2, 0)
+	wait(4500)
+	release_npcs()
+	clear_portals()
+end
+
+-- Creatures on the energy trampoline: two floor portals, each one in and out higher every time, the player between
+function shots.trampoline_kind(P)
+	local kinds, n = P.kinds, P.n or 3
+	local side = vector():crossproduct(UP, st.dir):normalize()
+	local GAIN, VMAX = P.gain or 1.3, P.vmax or 40
+	local g = vector():set(st.G)
+	clear_portals()
+	local A, B = along(g, side, -4.5), along(g, side, 4.5)
+	A.y, B.y = H.ground_at(A), H.ground_at(B)
+	put(along(g, st.dir, -3), st.dir)
+	pm_portals.open_at(1, v3(A.x, A.y + 0.01, A.z), UP, st.dir)
+	pm_portals.open_at(2, v3(B.x, B.y + 0.01, B.z), UP, st.dir)
+	cam_set(function()
+		local top = g.y
+		for _, id in ipairs(st.npcs) do
+			local o = level.object_by_id(id)
+			if o then
+				top = math.max(top, o:position().y)
+			end
+		end
+		local hgt = math.min(top - g.y, 60)
+		return along(v3(g.x, g.y + 2 + hgt * 0.25, g.z), st.dir, -(15 + hgt * 0.7)), v3(g.x, g.y + 1.5 + hgt * 0.45, g.z)
+	end, 2, 0)
+	wait(800)
+	local speeds, at = {}, {}
+	st.npcs = {}
+	for k = 1, n do
+		at[k] = k % 2 == 1 and A or B
+		local id = spawn_kind(kinds[(k - 1) % #kinds + 1], v3(at[k].x, at[k].y + 0.05, at[k].z))
+		if id then
+			table.insert(st.npcs, id)
+		end
+		wait_for(function() return id and drop_onto(id, at[k]) end, 900)
+	end
+	wait_for(function()
+		for k, id in ipairs(st.npcs) do
+			drop_onto(id, at[k])
+		end
+		watch_creatures(function(k, id, o, bi)
+			if not bi then
+				return
+			end
+			local E = pm_portals.portals[bi].pos
+			speeds[id] = math.min(math.max((speeds[id] or 6) * GAIN, 8), VMAX)
+			if level.portal_move_npc then
+				level.portal_move_npc(id, v3(E.x, o:position().y, E.z), v3(0, speeds[id], 0))
+			end
+		end)
+		return false
+	end, P.ms or 22000)
+	local tally = {}
+	for _, id in ipairs(st.npcs) do
+		table.insert(tally, string.format("%.0f", speeds[id] or 0))
+	end
+	trace("trampoline creatures: speeds %s", table.concat(tally, ", "))
+	release_npcs()
+	clear_portals()
+end
+
+---------------------------------------------------------------------------------------------------- the level
+-- What the level offers, read off it at the start of a take: where one walks (its middle, its long way) and the tops
+-- one can stand on that rise over walkable ground with sharp edges and a flat top (roofs, towers - not hills, not
+-- the crowns of trees)
+local function survey()
+	local box = level.get_bounding_volume()
+	local here = game_graph():vertex(db.actor:game_vertex_id()):level_id()
+	st.changers = {}
+	for _, se in alife():objects() do
+		if se:clsid() == clsid.level_changer and game_graph():vertex(se.m_game_vertex_id):level_id() == here then
+			table.insert(st.changers, vector():set(se.position))
+		end
+	end
+	trace("survey: %d level changers", #st.changers)
+	local S = 5
+	local nx, nz = math.floor((box.max.x - box.min.x) / S), math.floor((box.max.z - box.min.z) / S)
+	local h, w = {}, {}
+	local lo, hi, n = v3(1e9, 0, 1e9), v3(-1e9, 0, -1e9), 0
+	for i = 0, nx do
+		h[i], w[i] = {}, {}
+		for j = 0, nz do
+			local from = v3(box.min.x + i * S, box.max.y + 2, box.min.z + j * S)
+			local rq = level.ray_query(from, DOWN, box.max.y - box.min.y + 4, rq_target.rqtStatic, db.actor)
+			if rq.result then
+				local p = v3(from.x, from.y - rq.range, from.z)
+				h[i][j] = p.y
+				if walkable(p) then
+					w[i][j] = true
+					n = n + 1
+					lo.x, lo.z, hi.x, hi.z = math.min(lo.x, p.x), math.min(lo.z, p.z), math.max(hi.x, p.x), math.max(hi.z, p.z)
+				end
+			end
+		end
+		if i % 2 == 0 then
+			coroutine.yield()
+		end
+	end
+	st.walk = { lo = lo, hi = hi, c = v3((lo.x + hi.x) / 2, 0, (lo.z + hi.z) / 2) }
+	st.walk.c.y = H.ground_at(v3(st.walk.c.x, box.max.y, st.walk.c.z))
+	trace("survey: %d walkable cells, x %.0f..%.0f, z %.0f..%.0f", n, lo.x, hi.x, lo.z, hi.z)
+	local found = {}
+	for i = 0, nx do
+		for j = 0, nz do
+			local c = h[i][j]
+			if c then
+				local top, near, base = true, c, nil
+				for di = -6, 6 do
+					for dj = -6, 6 do
+						local o = h[i + di] and h[i + di][j + dj]
+						if o then
+							if math.abs(di) <= 3 and math.abs(dj) <= 3 and (o > c or (o == c and (di < 0 or (di == 0 and dj < 0)))) then
+								top = false
+							end
+							if math.abs(di) <= 2 and math.abs(dj) <= 2 then
+								near = math.min(near, o)
+							end
+							if w[i + di][j + dj] and o < c - 10 then
+								base = math.min(base or o, o)
+							end
+						end
+					end
+				end
+				if top and base and c - near > 12 then
+					table.insert(found, { p = v3(box.min.x + i * S, c, box.min.z + j * S), drop = c - base })
+				end
+			end
+		end
+		if i % 8 == 0 then
+			coroutine.yield()
+		end
+	end
+	table.sort(found, function(a, b) return a.drop > b.drop end)
+	st.tops = {}
+	local tried = 0
+	for _, f in ipairs(found) do
+		-- its highest point on a 1 m grid, and room to stand there (4 m2 within 0.6 m of it)
+		local best, ys = nil, {}
+		for dx = -6, 6 do
+			for dz = -6, 6 do
+				local from = v3(f.p.x + dx, f.p.y + 3, f.p.z + dz)
+				local rq = level.ray_query(from, DOWN, 40, rq_target.rqtStatic, db.actor)
+				if rq.result then
+					local y = from.y - rq.range
+					table.insert(ys, y)
+					if not best or y > best.y then
+						best = v3(from.x, y, from.z)
+					end
+				end
+			end
+		end
+		local flat = 0
+		for _, y in ipairs(ys) do
+			if best and best.y - y < 0.6 then
+				flat = flat + 1
+			end
+		end
+		local core = 0
+		for dx = -1, 1 do
+			for dz = -1, 1 do
+				local y = best and ground_below(best.x + dx, best.y + 1, best.z + dz)
+				if y and best.y - y < 0.6 then
+					core = core + 1
+				end
+			end
+		end
+		local edges = (flat >= 16 and core >= 8) and #edges_of(best) or 0
+		if edges >= 2 then
+			table.insert(st.tops, { p = best, drop = f.drop, flat = flat })
+			trace("top %d: (%.0f, %.0f, %.0f), %.0f m over walkable ground, %d m2, %d edges", #st.tops, best.x, best.y, best.z, f.drop, flat, edges)
+			if #st.tops >= 8 then
+				break
+			end
+		end
+		tried = tried + 1
+		if tried >= 150 then
+			break
+		end
+		coroutine.yield()
+	end
+end
+
+-- Each level's shots, { shot, params }. The places come from the survey; the creatures are the level's own kind.
+local LEVELS = {
+	l01_escape = { hour = 18, centre = SPOT, shots = { { "intro" }, { "loop" }, { "juggle" }, { "drop" }, { "tunnel" } } },
+	l02_garbage = { hour = 14, shots = {
+		{ "flyover" },
+		{ "trampoline" },
+		{ "juggle_kind", kinds = { "dog_weak" }, n = 4, high = 10 },
+		{ "golf" },
+		{ "dive" },
+	} },
+	l03_agroprom = { hour = 14, shots = {
+		{ "flyover" },
+		{ "stroll" },
+		{ "juggle_kind", kinds = { "esc_soldier_respawn_1" }, n = 3, high = 25, near = "crowd" }, -- soldiers raining down
+		{ "trampoline_kind", kinds = { "bloodsucker_normal", "boar_normal" }, n = 2 },
+		{ "dive" },
+	} },
+	l04_darkvalley = { hour = 14, weather = "default", shots = {
+		{ "flyover" },
+		{ "carousel" },
+		{ "trampoline_kind", kinds = { "flesh_normal" }, n = 3 },
+		{ "juggle_kind", kinds = { "val_bandit_respawn_1" }, n = 3 },
+	} },
+	l04u_labx18 = { shots = {
+		{ "juggle_room", kinds = { "gigant_strong" }, n = 1 },
+	} },
+	l05_bar = { hour = 14, shots = {
+		{ "flyover" },
+		{ "juggle_kind", kinds = { "bar_dolg_respawn_1" }, n = 3 },
+		{ "trampoline" },
+		{ "fountain", near = "crowd" },
+	} },
+	l06_rostok = { hour = 14, shots = {
+		{ "flyover" },
+		{ "trampoline_kind", kinds = { "snork_normal" }, n = 3 },
+		{ "juggle_kind", kinds = { "ros_killer_respawn_1" }, n = 3 },
+		{ "trapdoor", kinds = { "ros_killer_respawn_1" }, n = 3, near = "crowd" },
+		{ "dive" },
+	} },
+	l07_military = { hour = 14, shots = {
+		{ "flyover" },
+		{ "speedrun", hops = 4 },
+		{ "skijump" },
+		{ "trampoline_kind", kinds = { "pseudodog_normal" }, n = 2 },
+		{ "juggle_kind", kinds = { "mil_freedom_respawn_1" }, n = 3 },
+		{ "dive" },
+	} },
+	l08_yantar = { hour = 14, shots = {
+		{ "flyover" },
+		{ "rainbow" },
+		{ "trampoline_kind", kinds = { "snork_weak" }, n = 3 },
+		{ "juggle_kind", kinds = { "yan_zombied_respawn_1", "yan_zombied_respawn_2" }, n = 4 },
+		{ "dive" },
+	} },
+	l10_radar = { hour = 14, shots = {
+		{ "flyover" },
+		{ "skydive" },
+		{ "trampoline_kind", kinds = { "snork_jumper" }, n = 3 },
+		{ "juggle_kind", kinds = { "rad_monolith_respawn_1" }, n = 3 },
+		{ "dive" },
+	} },
+	l11_pripyat = { hour = 14, shots = {
+		-- end to end in his eyes: from the way in from the Radar to the stadium (70 m in: no flight within 60 m of a
+		-- level changer, it would take him off the level)
+		{ "speedrun", fp = true, from = { 12, -2.4, -225 }, to = { 30, 1.5, 380 }, look = { 31, 8, 421 } },
+		{ "flyover" },
+		{ "trampoline_kind", kinds = { "gigant_strong" }, n = 1, vmax = 30 },
+		{ "juggle_kind", kinds = { "pri_monolith_respawn_1", "m_controller_normal" }, n = 3 },
+		{ "dive" },
+	} },
+	l12_stancia = { hour = 14, weather = "default", shots = {
+		-- end to end in his eyes: from where he comes in (the east end, by the emission timer) to the sarcophagus - down
+		-- 80 m short of its door (a level changer: no flight within 60 m of it)
+		{ "speedrun", fp = true, from = { 1040, 0, -160 }, to = { 385, 0, -45 }, look = { 368, 25, 37 }, weather = "pripyat" },
+		{ "bowling" },
+		{ "flyover" },
+		{ "stack", top = v3(176, 149, 105) }, -- the vent stack by the 4th block
+	} },
+}
+
+-- a drone's line over where one walks: through its middle along its longer side
+local function flyover_line(P)
+	local W = st.walk
+	local ex, ez = W.hi.x - W.lo.x, W.hi.z - W.lo.z
+	local len = math.min(0.85 * math.max(ex, ez), 700)
+	return { "flyover", c = W.c, dir = ex > ez and v3(1, 0, 0) or v3(0, 0, 1), len = len, ms = len / 28 * 1000 }
+end
+
+---------------------------------------------------------------------------------------------------- the take
+local function take()
+	local a = db.actor
+	H.clear_monsters()
+	get_console():execute("g_god on") -- lab only
+	portal_mod.give(pm_portals.GUN)
+	portal_mod.give(pm_boots.SECTION)
+	wait(1500)
+	local b = a:object(pm_boots.SECTION)
+	if b and not a:is_on_belt(b) then
+		a:move_to_belt(b)
+	end
+	local function held()
+		local it = a:active_item()
+		return string.format("slot %s item %s, has gun %s", tostring(a:active_slot()), it and it:section() or "-", tostring(a:object(pm_portals.GUN) ~= nil))
+	end
+	if st.cfg.weather then
+		level.set_weather(st.cfg.weather, true)
+	end
+	set_hour(st.cfg.hour or 14)
+	-- creatures flown 150 m and more off went offline mid-air (golf, ski jumps): the switch distance out to 800 m
+	local ok, sw = pcall(function() return alife():switch_distance() end)
+	if ok then
+		alife():switch_distance(800)
+		trace("switch distance %.0f -> 800 m", sw)
+	end
+	st.air = true
+	survey()
+	-- the rookies' village keeps weapons in their slots (a no-weapon zone): an open field where the gun comes out
+	local spots = find_spots(st.cfg.centre or st.walk.c, 6)
+	for k, g in ipairs(spots) do
+		put(g)
+		wait(1200)
+		to_slot(pm_portals.GUN, 2)
+		wait(1800)
+		trace("spot %d (%.0f, %.0f, %.0f): %s", k, g.x, g.y, g.z, held())
+		local it = a:active_item()
+		if it and it:section() == pm_portals.GUN then
+			st.G = g
+			break
+		end
+	end
+	if not st.G then
+		error("no open spot where the gun comes out")
+	end
+	st.dir = open_way(st.G)
+	get_console():execute("hud_crosshair 0")
+	get_console():execute("hud_draw 0")
+	for _, spec in ipairs(st.list) do
+		local name = spec[1]
+		if shots[name] then
+			local G0, dir0 = st.G, st.dir
+			if spec.near then
+				local here = game_graph():vertex(db.actor:game_vertex_id()):level_id()
+				local folk = {}
+				for _, se in alife():objects() do
+					if se:clsid() == clsid.script_stalker and se:alive() and game_graph():vertex(se.m_game_vertex_id):level_id() == here then
+						table.insert(folk, se)
+					end
+				end
+				if spec.near == "crowd" then
+					-- where the most people are: the Bar's yard, a base
+					local best, bn = nil, 0
+					for _, a in ipairs(folk) do
+						local n = 0
+						for _, b in ipairs(folk) do
+							if a.position:distance_to(b.position) < 30 then
+								n = n + 1
+							end
+						end
+						if n > bn then
+							best, bn = a, n
+						end
+					end
+					spec.near = best and best:name() or "-"
+					trace("crowd: %d people round %s", bn, spec.near)
+				end
+				for _, se in alife():objects() do
+					if se:name() == spec.near and game_graph():vertex(se.m_game_vertex_id):level_id() == here then
+						local found = find_spots(vector():set(se.position), 1, true)
+						if found[1] then
+							st.G = found[1]
+							put(st.G)
+							st.dir = open_way(st.G)
+							trace("shot %s by %s: (%.0f, %.0f, %.0f), %.0f m off it", name, se:name(), st.G.x, st.G.y, st.G.z, st.G:distance_to(se.position))
+						end
+						break
+					end
+				end
+			end
+			trace("shot %s start t=%d", name, time_global())
+			local P = spec
+			if name == "flyover" and not spec.c then
+				P = flyover_line(spec)
+			end
+			H.clear_monsters()
+			shots[name](P)
+			st.G, st.dir = G0, dir0
+			trace("shot %s end t=%d", name, time_global())
+			time_factor(1)
+			walk(false)
+			wait(1000)
+		else
+			trace("no shot %s", name)
+		end
+	end
+end
+
+function update()
+	local a = db.actor
+	if not a then
+		return
+	end
+	local now = time_global()
+	if not st then
+		local which = (portal_mod.setting("autotest") or ""):match(":(.+)$")
+		st = { list = {}, held = {}, npcs = {}, prev = now, t = now + 4000, cfg = LEVELS[level.name()] or LEVELS.l01_escape }
+		local names = {}
+		for _, spec in ipairs(st.cfg.shots) do
+			if not which or ("," .. which .. ","):find("," .. spec[1] .. ",", 1, true) then
+				table.insert(st.list, spec)
+				table.insert(names, spec[1])
+			end
+		end
+		portal_mod.trace("AUTOTEST armed (cine) level " .. level.name() .. " shots=" .. table.concat(names, ",") .. " cine_cam=" .. tostring(level.cine_cam ~= nil) .. " t=" .. now)
+		return
+	end
+	local dt = (now - st.prev) / 1000
+	st.prev = now
+	if st.walk_dik then
+		level.send_event_key_hold(st.walk_dik)
+	end
+	hold_npcs()
+	if st.air then
+		clear_air()
+	end
+	cam_update(dt)
+	if st.done or now < st.t then
+		return
+	end
+	if not level.cine_cam then
+		st.done = true
+		portal_mod.trace("AUTOTEST RESULT ERROR no level.cine_cam (needs engine E21)")
+		return portal_mod.finish_autotest()
+	end
+	st.co = st.co or coroutine.create(take)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	st.v_prev = speed()
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		cam.fn, cam.fp = nil, nil
+		level.cine_cam_off()
+		time_factor(1)
+		release_npcs()
+		get_console():execute("hud_draw 1")
+		get_console():execute("hud_crosshair 1")
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT DONE (cine)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

@@ -1,0 +1,342 @@
+-- T-800 doors (user 2026-11-16: "locked doors that need a key: always kick them out, or rip them out if they open
+-- towards you, not away"). The robot never looks for a key: Use (F) on a locked door within reach (a ph_door whose
+-- logic has locked = true: Sidorovich's bunker, the X18 key door, ...) takes the leaf off its hinge (engine E25
+-- physics_joint:deactivate) and
+--   KICK - the door opens away from the robot: the leaf flies out along the look, a jolt of the camera, a metal bang
+--   RIP  - it opens towards the robot: the leaf comes out of the frame towards it and is flung to the side
+-- A breached door stays breached: the names go into the actor's pstor, and when such a door comes online again (a
+-- loaded save, a level revisited) its leaf is let go of its hinge once more (it drops in the doorway).
+-- My Mods switch "t800_armor" (the T-800 entry: armour, doors). Logs "DOORS" lines.
+
+REACH = 2.6               -- m from the eye to the leaf's middle
+local THROW = 700         -- force per kg on the leaf, frame by frame until the speed is reached (pm_kick's numbers)
+local KICK_SPEED = 9.0    -- m/s along the look
+local KICK_LIFT = 0.2     -- x THROW up
+local RIP_PULL = 3.0      -- m/s towards the robot
+local RIP_SIDE = 7.0      -- m/s to the side (towards the leaf's free edge)
+local RIP_UP = 2.5        -- m/s up
+local RIP_OUT = 0.45      -- m straight out of the doorway before the throw aside
+local PUSH_MAX = 0.18     -- s of pushing at most
+local STEP = 0.02         -- s: a physics step (a force acts for one)
+local CLEAR = 0.9         -- m out of the doorway: the leaf collides with the world from there (or after 0.6 s)
+local PSTOR = "t800_doors"
+
+local open_sign = -1      -- opening turns the leaf negatively round the joint's axis (see opening_dir)
+local job = nil           -- the breach in progress
+local broken = nil        -- names of the doors breached (the pstor's list)
+local next_scan = 0
+local snd = {}
+
+local function trace(fmt, ...)
+	portal_mod.trace("DOORS " .. string.format(fmt, ...))
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+local function enabled()
+	return not mod_manager or mod_manager.enabled("t800_armor")
+end
+
+local function load_broken()
+	if broken then
+		return broken
+	end
+	broken = {}
+	if db.actor and db.storage[db.actor:id()] then
+		local s = xr_logic.pstor_retrieve(db.actor, PSTOR, "")
+		for n in string.gmatch(s, "[^;]+") do
+			broken[n] = true
+		end
+	end
+	return broken
+end
+
+local function save_broken()
+	local t = {}
+	for n in pairs(broken) do
+		t[#t + 1] = n
+	end
+	xr_logic.pstor_store(db.actor, PSTOR, table.concat(t, ";"))
+end
+
+local function play(path, p)
+	snd[path] = snd[path] or sound_object(path)
+	pcall(function() snd[path]:play_at_pos(db.actor, p, 0, sound_object.s3d) end)
+end
+
+-- the door's scheme out of the way: it must not drive the joint or show "locked" again
+local function free_from_logic(door)
+	local s = db.storage[door:id()]
+	if s then
+		s.active_scheme = nil
+		s.active_section = nil
+	end
+	door:set_tip_text("")
+	pcall(function() door:set_fastcall(function() return true end, nil) end)
+end
+
+local function door_parts(o)
+	-- (the element lookup by a bone the visual lacks is a fatal engine error, not a Lua one: a box crashed the game -
+	-- so the bone first, and the element only for a shell with a "door" joint)
+	local ok, bid = pcall(function() return o:get_bone_id("door") end)
+	if not ok or not bid or bid >= 65535 then
+		return
+	end
+	local sh = o:get_physics_shell()
+	local j = sh and sh:get_joint_by_bone_name("door")
+	local leaf = j and sh:get_element_by_bone_name("door")
+	if j and leaf then
+		return sh, j, leaf
+	end
+end
+
+-- a locked ph_door's leaf in front of the eye within reach (or nil)
+-- the robot's eyes: the render camera - unless a take's fixed cine camera is on (the camera is then across the room):
+-- the take sets eye_from to a function giving the eyes' position and look
+eye_from = nil
+
+local function eye()
+	if eye_from then
+		return eye_from()
+	end
+	return device().cam_pos, device().cam_dir
+end
+
+function locked_door_ahead()
+	local cam, dir = eye()
+	local best, bd
+	level.iterate_nearest(cam, REACH + 2, function(o)
+		local sh, j, leaf = door_parts(o)
+		if leaf and j:is_active() then
+			local c = leaf:global_transform().c
+			local to = vector():sub(c, cam)
+			local d = to:magnitude()
+			to:normalize()
+			local s = db.storage[o:id()]
+			local st = s and s.ph_door
+			local locked = st and st.locked and s.active_scheme == "ph_door"
+			if d < REACH + 0.6 and to:dotproduct(dir) > 0.7 and locked and (not best or d < bd) then
+				best, bd = o, d
+			end
+		end
+		return false
+	end)
+	return best
+end
+
+-- which way the leaf goes when it opens. The leaf element's transform sits on the hinge (its origin = the joint's
+-- anchor), so the leaf's middle is the door object's centre (the doorway's). Measured on Sidorovich's door (lab
+-- t800:door_in, ph_door's own open motor): opening turns the leaf NEGATIVELY about get_axis_dir (the motor's -3), so
+-- the middle starts off along -(axis x r)
+-- A sliding gate (a slider joint: two axes, both the rail; the Garbage's Duty gates, take dolg_03) has no anchor - the
+-- engine's get_anchor on it is a fatal assert, not a Lua error: nil for it, and the breach knocks it off its rail
+-- straight away from the robot (a kick)
+local function is_slider(j)
+	if j:get_axes_number() ~= 2 then
+		return false
+	end
+	local a0, a1 = vector(), vector()
+	j:get_axis_dir(0, a0)
+	j:get_axis_dir(1, a1)
+	return math.abs(a0:dotproduct(a1)) > 0.999
+end
+
+local function opening_dir(door, j)
+	local an, ax = vector(), vector()
+	if is_slider(j) then
+		return nil
+	end
+	j:get_anchor(an)
+	j:get_axis_dir(0, ax)
+	local r = vector():sub(door:center(), an)
+	r.y = 0
+	local t = vector():crossproduct(ax, r)
+	t.y = 0
+	t:normalize()
+	return t:mul(open_sign), an
+end
+
+-- mode: nil - by the way the leaf opens (away: kick, towards: rip); "rip" / "kick" - that one whatever the hinge
+-- (user 2026-11-17 on X-18: "the other doors - ripped out towards itself")
+function breach(door, mode)
+	local sh, j, leaf = door_parts(door)
+	local cam = eye()
+	local c = door:center()
+	local open, an = opening_dir(door, j)
+	local look = vector():sub(c, cam)
+	look.y = 0
+	look:normalize()
+	if not open then
+		open, an = vector():set(look), vector():set(leaf:global_transform().c)
+		trace("slider joint: off its rail")
+	end
+	local kick = open:dotproduct(look) > 0
+	if mode == "rip" then
+		kick = false
+	elseif mode == "kick" then
+		kick = true
+	end
+	local free = vector():sub(c, an)          -- from the hinge to the leaf's middle: the free edge's side
+	free.y = 0
+	free:normalize()
+	free_from_logic(door)
+	j:deactivate()
+	local phases
+	if kick then
+		local w = vector():set(look):mul(KICK_SPEED)
+		w.y = KICK_SPEED * KICK_LIFT
+		phases = { { want = w, ms = PUSH_MAX * 1000 } }
+		pcall(function() level.add_cam_effector("camera_effects\\hit_front.anm", 9301, false, "") end)
+		play("material\\metal_box\\collide\\big_metal_1", c)
+		play("material\\large_metal_trash\\collide\\large_metal_trash_1", c)
+	else
+		-- straight out of the doorway towards the robot first (a sideways throw in the frame hit the jamb: rip_01),
+		-- then flung where there is room (a narrow stairwell sent it into the wall and it stood before the lens:
+		-- door_out_01): either side, or back past the robot's shoulder on either side, the longest free ray wins
+		local from = vector():set(c):add(vector():set(look):mul(-RIP_OUT))
+		local side = vector():set(look.z, 0, -look.x)
+		local best, br
+		for _, d in ipairs({ free, vector():set(free):mul(-1),
+			vector():set(side):mul(0.7):add(vector():set(look):mul(-0.7)),
+			vector():set(side):mul(-0.7):add(vector():set(look):mul(-0.7)) }) do
+			local rq = level.ray_query(from, d, 8, rq_target.rqtStatic, db.actor)
+			local r = rq.result and rq.range or 8
+			if d:dotproduct(free) > 0.5 then
+				r = r + 0.3                       -- (the free edge's side by a little: the natural swing)
+			end
+			if not br or r > br then
+				best, br = d, r
+			end
+		end
+		trace("rip throw %s, %.1f m free", vs(best), br)
+		local w2 = vector():set(best):mul(RIP_SIDE)
+		w2.y = RIP_UP
+		phases = { { want = vector():set(look):mul(-RIP_PULL), moved = RIP_OUT, ms = 250 },
+			{ want = w2, ms = PUSH_MAX * 1000, world = true } }
+		pcall(function() level.add_cam_effector("camera_effects\\hit_back.anm", 9302, false, "") end)
+		play("material\\large_metal_trash\\collide\\large_metal_trash_2", c)
+		play("material\\metal_box\\collide\\big_metal_2", c)
+	end
+	job = { door = door, sh = sh, leaf = leaf, phases = phases, k = 1, tk = time_global(), p0 = vector():set(leaf:global_transform().c),
+		t0 = time_global(), on = false, kick = kick }
+	load_broken()[door:name()] = true
+	save_broken()
+	trace("%s %s at %s (opens %s, look %s)", kick and "KICK" or "RIP", door:name(), vs(c), vs(open), vs(look))
+	return kick and "kick" or "rip"
+end
+
+local function world_on(J, why)
+	if not J.on then
+		J.sh:unfreeze()
+		J.sh:get_element_by_order(0):fix()
+		J.on = true
+		trace("world on (%s) after %d ms, leaf at %s", why, time_global() - J.t0, vs(J.leaf:global_transform().c))
+	end
+end
+
+-- the push, frame by frame: the force that brings the leaf's velocity to the phase's in one physics step (capped),
+-- the engine turning a force into a velocity change per step (one big shove overshot to 12 m/s: rip_01)
+local function step()
+	local J = job
+	local now = time_global()
+	local P = J.phases[J.k]
+	local moved = vector():sub(J.leaf:global_transform().c, J.p0)
+	moved.y = 0
+	if P then
+		if P.world then
+			world_on(J, "phase")
+		end
+		local vel = vector()
+		J.leaf:get_linear_vel(vel)
+		local m = J.leaf:get_mass()
+		local f = vector():sub(P.want, vel):mul(m / STEP)
+		local fm = f:magnitude()
+		if fm > THROW * m then
+			f:mul(THROW * m / fm)
+		end
+		J.leaf:apply_force(f.x, f.y + 9.8 * m, f.z)
+		if now - J.tk > P.ms or (P.moved and moved:magnitude() > P.moved) then
+			trace("phase %d done after %d ms, moved %.2f m, vel %s", J.k, now - J.tk, moved:magnitude(), vs(vel))
+			J.k, J.tk = J.k + 1, now
+		end
+	end
+	if J.kick and (moved:magnitude() > CLEAR or now - J.t0 > 600) then
+		world_on(J, "clear")
+	end
+	if not P and now - J.t0 > 1500 then
+		world_on(J, "late")
+		job = nil
+	end
+end
+
+-- doors breached before (a loaded save, a level revisited): off their hinges again as they come online
+local function rebreak()
+	if not next(load_broken()) then
+		return
+	end
+	level.iterate_nearest(db.actor:position(), 60, function(o)
+		if broken[o:name()] then
+			local sh, j = door_parts(o)
+			if j and j:is_active() then
+				free_from_logic(o)
+				j:deactivate()
+				sh:unfreeze()
+				sh:get_element_by_order(0):fix()
+				trace("re-broken %s", o:name())
+			end
+		end
+		return false
+	end)
+end
+
+key_ok = false            -- (a scene that opens a door with its key: Use passes through - pm_t800 val_x18)
+function on_key_press(dik, bind)
+	if bind ~= key_bindings.kUSE or job or key_ok or not enabled() or not db.actor or not db.actor:alive() then
+		return
+	end
+	local door = locked_door_ahead()
+	if door then
+		breach(door)
+	end
+end
+
+function update()
+	if job then
+		local ok, err = pcall(step)
+		if not ok then
+			trace("step failed: %s", tostring(err))
+			job = nil
+		end
+	end
+	local now = time_global()
+	if now >= next_scan and db.actor and db.storage[db.actor:id()] then
+		next_scan = now + 2000
+		if enabled() then
+			rebreak()
+		end
+	end
+end
+
+-- a new game or a loaded save: the list is read again from that save's actor
+function reset()
+	broken, job, eye_from = nil, nil, nil
+end
+
+-- (lab) which way round the joint's axis a ph_door opens: its own open motor for a moment, the leaf's move measured
+function probe(door)
+	local sh, j, leaf = door_parts(door)
+	local c0 = vector():set(leaf:global_transform().c)
+	local an, ax = vector(), vector()
+	j:get_anchor(an)
+	j:get_axis_dir(0, ax)
+	local t = vector():crossproduct(ax, vector():sub(c0, an))
+	t.y = 0
+	t:normalize()
+	return c0, t, function()
+		local d = vector():sub(leaf:global_transform().c, c0)
+		d.y = 0
+		return d, t:dotproduct(d)
+	end, j
+end

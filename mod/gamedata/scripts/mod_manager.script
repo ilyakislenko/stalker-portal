@@ -7,6 +7,8 @@ MODS = {
 	  text = "Aperture Science Handheld Portal Device: portals, walking and shooting through them. Off: the portals close and the gun does nothing." },
 	{ id = "long_fall_boots", title = "Long Fall Boots",
 	  text = "No fall damage while the boots are on the belt. Off: just an artefact." },
+	{ id = "t800_armor", title = "T-800",
+	  text = "Bullets, blades and claws barely scratch it (not Gauss, blasts, anomalies, the pseudogiant). The suit takes the wear, the endoskeleton barely a scratch. Use on a locked door kicks it out. Two guns of one kind: one in each hand, the magazine doubled - pistols fire in turn, rifles both at once (double damage)." },
 	{ id = "ai_bot", title = "AI Bot", needs = "bot_core",
 	  text = "The bot_core script (A* pathfinding bot). Off: it is not updated." },
 }
