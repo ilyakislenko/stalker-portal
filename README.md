@@ -32,8 +32,10 @@ Portal 2's mechanics into the Zone.
   speedometer with a digital readout, the tachometer with the trip meter, the fuel gauge, the gear (N, R, 1-4) and
   lamps for the hand brake, the headlights (L), the ignition and damage; the bike's plate is rusty with cracked glass.
   For the first 10 s in the seat the keys are shown above it. It hides with the HUD.
-- **Destruction** (engine patches E54, E54b, E54c, E54d, E54e): large calibres chip real fragments off stone, concrete, brick and wood
-  anywhere; rounds into a thin wall add up until a hole opens through it, and bullets fly through the hole. The
+- **Destruction** (engine patches E54, E54b, E54c, E54d, E54e, E56): rounds chip real fragments off stone, concrete,
+  brick and wood anywhere and dig dents into any wall that grow with every hit (an assault rifle's after two or three
+  rounds at a spot, an SVD's at once); a grenade or a rocket knocks a crater out of the wall it goes off at, on any
+  level; rounds into a thin wall add up until a hole opens through it, and bullets fly through the hole. The
   construction site on Wild Territory is a destructible building: bullets knock its pieces out, an RPG blows them out,
   and whatever loses its supports breaks off and falls - slabs, columns, whole floors - breaking up as it lands;
   columns left bare topple over; what falls on people kills them. One call blows the ground floor's supports and
@@ -219,13 +221,28 @@ world model; the rain falls, the grass sways and water and fire shaders move as 
 with the replay. Not recorded: the player camera's own post effects (hit, explosion flash). Scripts keep running while
 a replay is open, and keys a script sends go to the replay.
 
-### Destruction (engine E54, E54b, E54c, E54d, E54e)
+### Destruction (engine E54, E54b, E54c, E54d, E54e, E56)
 
-**Chips.** Every heavy round into stone, concrete, brick or wood throws real fragments off the spot - flakes, chunks and
+**Chips.** Every round into stone, concrete, brick or wood throws real fragments off the spot - flakes, chunks and
 splinters in the material's own texture that fly, bounce, roll, come to rest and after a while sink into the ground -
-with dust: the 12.7 heavy machine gun the most, then the Gauss rifle, the 7.62x54 (SVD, PKM), the minigun's 7.62x51
-and the 12-gauge slug; small calibres only raise dust. How much each round does is `[pm_destruct_ammo]` in
-`config/portal_mod/pm_destruct.ltx`.
+with dust. A pistol knocks off a crumb or two; an assault rifle's 5.45, 5.56 or 9x39 and buckshot a fragment and a puff
+of dust; the 7.62x54 (SVD, PKM), the minigun's 7.62x51 and the 12-gauge slug big chunks; the 12.7 heavy machine gun and
+the Gauss rifle the most. How much each round does is `[pm_destruct_ammo]` in `config/portal_mod/pm_destruct.ltx`.
+(Before E56 only one fragment of each of the 48 shapes was drawn at a time - the engine draws a model once a pass and
+the fragments share them; now every one is.)
+
+**Dents in any wall (E56)**, on every level, whatever its thickness. Rounds into a face of stone, concrete, brick,
+asphalt, tile or wood add up at a spot (within 10 cm); past 5 damage there is a dent: the face is cut away inside a
+ragged edge and a bowl of broken stone in the material's own texture shows behind it, lighter at the top and darker
+deeper, with a thin dark lip and fresh dust round the edge. Every round after makes it wider and deeper (5 cm in radius
+at 5 damage, growing as the square root of the damage up to 32 cm; brick 15% and wood 30% wider). On the bar's level
+(`destruct:here`, the long concrete wall 100 m from the bar): an AK-74 opens one from the second or third round at a
+spot, 9-11 cm in radius by the eighth; one SVD round makes 8 cm at once, three 12-15 cm. A grenade, an RPG rocket or a VOG dents
+every face round it - an F1 0.7 m from the wall leaves a crater 0.45 m in radius with soot round it and throws chunks out
+of it - anywhere, not only at the construction site. At 8 m they show plainly at an ordinary field of view. On a thin
+wall the dent is where its hole opens later (the hole takes the dent away). The 48 nearest dents within 70 m are drawn
+(`dent_draw`, `dent_draw_dist`), 400 kept per level (`max_dents`); the bowls cast no shadows. 38 dents in sight cost
+about 1 ms a frame (7.6 -> 8.4-8.8 ms at the bar's wall); without the grouping below it was 4.5 ms.
 
 **Holes in thin walls**, anywhere on a level. A wall up to 45 cm thick (concrete fences, brick sheds, plank walls;
 the thickness is measured to its far face) takes rounds into a spot until their damage passes what its thickness and
@@ -287,15 +304,23 @@ boxes against the level and its neighbours - 10-30 ms of collision a frame; such
 merged on a grid (2090 boxes into 183: `body_merge_boxes`). The pieces' sun shadows were 5800 draw calls in the three
 cascades; a piece under 0.6 m (and the chips) casts none in the second cascade, under 1.2 m none in the third
 (`shadow_min_radius`) - 3800 with twice as many pieces in sight. The demolition's worst frame went from 56 to 39 ms;
-the field of rubble after it runs at 9.4 ms a frame (about 105 fps on an RTX 3060 laptop at 1920x1080).
+the field of rubble after it runs at 9.4 ms a frame (about 105 fps on an RTX 3060 laptop at 1920x1080). E56: with every
+fragment drawn the 600 of the demolition cost 3 ms more; a fragment under 10 cm casts no shadow and one farther than
+45 m is not drawn (`chip_shadow_min`, `chip_draw_dist`): the field of rubble now 11-12 ms with all of them in sight,
+the demolition 14.0 ms a frame on average (its worst frames, 50-75 ms, are the moment 100 bodies land - the physics).
+The dents go to the shaders in groups of eight close ones with a sphere round each group: a pixel outside a group's
+sphere skips its dents, and the grass, particles, far LODs and the HUD never test them.
 
 **Saved with the game.** What was destroyed on each level - pieces gone and worn down, the fallen pieces where they
-lie, holes in walls - is written beside the save as `<save>.sav.destruct` and kept across level changes: loading a save
+lie, holes in walls, dents (E56) - is written beside the save as `<save>.sav.destruct` and kept across level changes: loading a save
 puts the building back as it was then (on the same level it is first made whole again), a new game starts with all of
 it standing.
 
 Not yet: light does not come through holes (their shadows stay), NPCs do not see through them and nobody fits through
-one. The pieces' broken edges are stepped (a 10 cm grid), the inside of the building is as light as the outside once it
+one. A dent does not change the level's collision (a bullet or a grenade stops at the wall's face, not in the dent), its
+bowl is lit as a small object (darker than the lightmapped wall in deep shade) and the level's baked shadows stay on
+the wall round it; trees, grass and dynamic objects take no dents. Only the construction site on Wild Territory falls
+apart; every other building only takes dents, chips and holes. The pieces' broken edges are stepped (a 10 cm grid), the inside of the building is as light as the outside once it
 is pieces, and a window's thin brick infill is gone with the cut. The strength, the toppling, the explosions, the holes
 and the light are tuned in `pm_destruct.ltx`.
 
@@ -352,4 +377,8 @@ one part), `destruct:scene` (engine E54e: five bandits on the construction site'
 them, the supports blown with `level.destruct_demolish` - the five must die under what comes down, the immune one
 live, the building's mean height drop to 60% or less), `destruct:rocket` (engine E54e: one RPG rocket where the
 first of `destruct` goes, the side the closing shot looks at filmed before it - no more than 40% of the pieces may come
-down; `solve_debug = true` in `pm_destruct.ltx` logs each pass of the solver: which way the bonds broke, what went).
+down; `solve_debug = true` in `pm_destruct.ltx` logs each pass of the solver: which way the bonds broke, what went),
+`destruct:here` (engine E56, any level from where its save stands - on the bar's level 100 m off at the long concrete
+wall: the AK-74 eight rounds at one spot (a dent within five), the SVD three at another (a dent from the first), an F1
+before the wall (a crater of 0.15 m or more), filmed as the player sees them and close; then the SVD over a 9 x 4 grid
+of the wall and the frame profiled at the same view before and after).

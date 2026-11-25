@@ -103,6 +103,39 @@ hole_radius_min         = 0.06
 hole_radius_k           = 0.0028
 hole_radius_max         = 0.33
 max_holes               = 64
+; dents in any face (engine E56): a round of at least dent_min_damage into stone, concrete, brick, asphalt, tile or wood
+; - any thickness, one face or two - adds up with the rounds before it within the dent's radius + dent_merge (m) on the
+; same face; past dent_need it is a dent: the face cut away inside a ragged edge with a thin dark lip, fresh dust round it
+; dent_band x its radius (a blast's soot dent_band_blast), a bowl behind it. Its radius dent_radius_min x dent_scale_<material> x sqrt(damage /
+; dent_need), up to dent_radius_max (a blast's dent_radius_max_blast) and as small as the face round it holds (an edge, a
+; corner); as deep as dent_depth x the radius, at most 0.6 of the wall's thickness. Kept with the game; the oldest goes
+; past max_dents a level; the dent_draw (48 at most) nearest the camera within dent_draw_dist m drawn, no shadows.
+; (radii, in the lab on the bar's level: 5.45, 3 a round - 5.5 cm from the second round at the spot, 11 cm after eight;
+; 7.62x54, 14 - 8.4 cm at once, 14.5 cm after three; an F1 0.7 m off the wall - 0.45 m)
+dents                   = true
+dent_min_damage         = 2
+dent_need               = 5
+dent_merge              = 0.1
+dent_radius_min         = 0.05
+dent_scale_concrete     = 1
+dent_scale_brick        = 1.15
+dent_scale_wood         = 1.3
+dent_radius_max         = 0.32
+dent_radius_max_blast   = 0.75
+dent_depth              = 0.45
+dent_band               = 0.5
+dent_band_blast         = 1.2
+max_dents               = 400
+dent_draw               = 48
+dent_draw_dist          = 70
+; a blast (E56) dents the faces round it on any level: blast_dent_rays rays out to its blast_r x blast_dent_reach (at
+; most blast_dent_range m); each face hit gets a dent at its point nearest the blast, damage blast x blast_dent_k x
+; (1 - d / range)^2, the nearest blast_dent_chips of them throw chunks (an F1, blast 2, a metre off a wall: a 0.4 m crater)
+blast_dent_rays         = 26
+blast_dent_reach        = 0.5
+blast_dent_range        = 5
+blast_dent_k            = 300
+blast_dent_chips        = 6
 ; light: the pieces' ambient light from the sky once they are drawn (engine E54c: the open sky times this; the
 ; level's own building has its shade baked into its lightmaps, the open sky alone draws the pieces white)
 light_sky               = 0.55
@@ -111,6 +144,10 @@ chips_k                 = 1
 chip_life               = 14
 rubble_life             = 40
 max_chips               = 600
+; E56: a chip smaller than chip_shadow_min (m) casts no shadow, one farther than chip_draw_dist (m; the big ones
+; twice that) is not drawn - 600 chips all cast and drawn cost 3 ms a frame on the field of rubble
+chip_shadow_min         = 0.1
+chip_draw_dist          = 45
 max_fx_per_frame        = 6
 fx_destroy_concrete     = hit_fx\hit_stucco_home_explode, vehiclefx\impact_concrete_03, explosions\expl_wall
 fx_destroy_brick        = explosions\expl_wall_00, hit_fx\hit_stucco_home_explode
@@ -122,19 +159,20 @@ snd_destroy             = ambient\rnd_outdoor\rnd_rock1, ambient\rnd_outdoor\rnd
 snd_impact              = ambient\rnd_outdoor\rnd_rock2, material\wood\wood_crash1_hl2
 snd_collapse            = ambient\earthquake
 
-; what one round does to stone, concrete, brick and wood: chips off the spot (more and bigger with more damage: from 9
-; heavy-hit dust and medium fragments, from 25 big ones) and hit points off a building's piece. Not listed: `default`.
+; what one round does to stone, concrete, brick and wood: chips off the spot (E56: more and bigger with more damage - a
+; pistol's 1 two crumbs, from 3 a fragment and heavy-hit dust, from 9 a big one, from 25 two), dents (from 2, adding up;
+; dent_need above) and hit points off a building's piece. Not listed: `default`.
 [pm_destruct_ammo]
 default                 = 0
-ammo_9x18_fmj           = 0
-ammo_9x18_pmm           = 0
-ammo_9x18_pbp           = 0
-ammo_9x19_fmj           = 0
-ammo_9x19_pbp           = 0
-ammo_11.43x23_fmj       = 0
-ammo_11.43x23_hydro     = 0
-ammo_5.7x28_fmj         = 0
-ammo_5.7x28_ap          = 0
+ammo_9x18_fmj           = 1          ; E56: pistols - dust and crumbs, no dent
+ammo_9x18_pmm           = 1
+ammo_9x18_pbp           = 1
+ammo_9x19_fmj           = 1
+ammo_9x19_pbp           = 1
+ammo_11.43x23_fmj       = 1
+ammo_11.43x23_hydro     = 1
+ammo_5.7x28_fmj         = 1
+ammo_5.7x28_ap          = 1
 ammo_12x70_buck         = 2
 ammo_12x76_dart         = 4
 ammo_12x76_zhekan       = 18         ; a slug: a fist of concrete

@@ -984,8 +984,9 @@ def cform_cut(fr, cform, solid, mtls, box):
 
 
 # ---------------------------------------------------------------------------------------------------------------- output
-def write_piece_ogf(path, children, box_lo, box_hi, mass):
-    """MT_SKELETON_RIGID with one bone, a child per texture (VF_1L vertices, 'models\\model')."""
+def write_piece_ogf(path, children, box_lo, box_hi, mass, bound=None):
+    """MT_SKELETON_RIGID with one bone, a child per texture (VF_1L vertices, 'models\\model'). `bound`: more points the
+    headers' box and sphere take in (E56: a dent's bowl has its centre - where its light is traced - out of the wall)."""
     from p2_gun_ogf import (OGF_HEADER, OGF_TEXTURE, OGF_VERTICES, OGF_INDICES, OGF_CHILDREN, OGF_S_BONE_NAMES,
                             OGF_S_IKDATA, MT_SKELETON_GEOMDEF_ST, chunk, sz, header)
     from bullet_ogf import tangents
@@ -1002,12 +1003,12 @@ def write_piece_ogf(path, children, box_lo, box_hi, mass):
         rows["p"], rows["n"], rows["t"], rows["b"], rows["uv"] = P, N, Tn, Bn, UV
         verts = struct.pack("<II", VF_1L, len(P)) + rows.tobytes()
         ib = struct.pack("<I", idx.size) + idx.astype("<u2").tobytes()
-        child = chunk(OGF_HEADER, header(MT_SKELETON_GEOMDEF_ST, P))
+        child = chunk(OGF_HEADER, header(MT_SKELETON_GEOMDEF_ST, P if bound is None else np.concatenate([P, bound])))
         child += chunk(OGF_TEXTURE, sz(tex) + sz("models\\model"))
         child += chunk(OGF_VERTICES, verts) + chunk(OGF_INDICES, ib)
         kids += chunk(ci, child)
         allP.append(P)
-    allP = np.concatenate(allP)
+    allP = np.concatenate(allP + ([] if bound is None else [bound]))
     c, h = (box_lo + box_hi) / 2, (box_hi - box_lo) / 2
     box = struct.pack("<9f3f3f", 1, 0, 0, 0, 1, 0, 0, 0, 1, *c, *h)
     bn = struct.pack("<I", 1) + sz("piece") + sz("") + box
@@ -1071,6 +1072,75 @@ def write_chips():
                 write_piece_ogf(out / f"{mname}_{sk}{k}.ogf", children, P.min(0), P.max(0), mass)
                 n += 1
     print(f"chips: {n} models in {out}")
+
+
+DENT_VARIANTS = 6  # 0-3 a round's, 4-5 a blast's (portal_mod_destruct.cpp DENT_VARS)
+DENT_RIM = 1.32  # the bowl's rim, x the dent's radius: past its ragged edge (1 +- 0.30, the shaders' pm_dent_clip)
+DENT_DEPTH = 0.45  # its depth, x the radius (the engine scales the model's z by depth / 0.45: deeper or shallower)
+
+
+def write_dents():
+    """E56 dents: the bowl behind a face cut away round a hit - a polar grid out to DENT_RIM (the unit: the dent's
+    radius), DENT_DEPTH deep at the middle, steep at the edge, jagged, flat-shaded; its normals face out of the wall (+z,
+    cross(v1 - v0, v2 - v0) as the chips), its rim 0 deep (the engine puts it 5 mm behind the face). A blast's: rougher."""
+    rng = np.random.default_rng(23)
+    out = GEN / "meshes" / "portal_mod" / "destruct" / "dents"
+    n = 0
+    NA, NR = 22, 7
+    for mname, m in MATERIALS.items():
+        for k in range(DENT_VARIANTS):
+            blast = k >= 4
+            rough = 0.38 if blast else 0.22
+            # rings from the middle out: denser at the rim, where the face's edge is
+            rho = DENT_RIM * (1 - (1 - np.linspace(0, 1, NR + 1)) ** 1.6)
+            P = [np.array([0.0, 0.0, -DENT_DEPTH * rng.uniform(0.85, 1.1)])]
+            ring_idx = [[0]]
+            phase = rng.uniform(0, 2 * np.pi, 3)
+            for ri in range(1, NR + 1):
+                a = np.arange(NA) * 2 * np.pi / NA + (ri % 2) * np.pi / NA
+                rr = rho[ri] * (1 + (rng.uniform(-0.08, 0.08, NA) if ri < NR else 0))
+                prof = np.clip(1 - (rr / DENT_RIM) ** 2, 0, 1) ** 0.5
+                lump = 1 + rough * (0.6 * np.sin(3 * a + phase[0]) + 0.4 * np.sin(7 * a + phase[1])) * (rr / DENT_RIM)
+                z = -DENT_DEPTH * prof * np.clip(lump * rng.uniform(1 - rough, 1 + rough * 0.5, NA), 0.15, 1.6)
+                if ri == NR:
+                    z[:] = 0.0
+                ring_idx.append(list(range(len(P), len(P) + NA)))
+                P.extend(np.stack([rr * np.cos(a), rr * np.sin(a), z], 1))
+            P = np.array(P)
+            tris = []
+            for j in range(NA):  # the middle fan
+                tris.append((0, ring_idx[1][j], ring_idx[1][(j + 1) % NA]))
+            for ri in range(1, NR):
+                A, B = ring_idx[ri], ring_idx[ri + 1]
+                # ring ri is turned half a step on when ri is odd: its vertex j sits between ri+1's j and j+1 then,
+                # between ri+1's j-1 and j when ri is even
+                for j in range(NA):
+                    a0, a1 = A[j], A[(j + 1) % NA]
+                    if ri % 2 == 1:
+                        b0, b1, b2 = B[j], B[(j + 1) % NA], B[(j + 2) % NA]
+                    else:
+                        b0, b1, b2 = B[(j - 1) % NA], B[j], B[(j + 1) % NA]
+                    tris.append((a0, b1, a1))
+                    tris.append((a0, b0, b1))
+                    del b2
+            T = np.array(tris)
+            V = P[T]
+            nrm = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+            flip = nrm[:, 2] < 0  # out of the wall
+            T[flip] = T[flip][:, ::-1]
+            V = P[T]
+            nrm = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+            nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+            Pf = V.reshape(-1, 3)
+            N = np.repeat(nrm, 3, 0)
+            uvs = 0.5 if blast else 0.2
+            uv = Pf[:, :2] * uvs + rng.uniform(0, 1, 2)
+            idx = np.arange(len(Pf)).reshape(-1, 3)
+            children = {m["tex"]: ([Pf], [N], [uv], [idx])}
+            bound = np.array([[0.0, 0.0, 1.0]])  # the light traced 0.28 of the radius out of the wall, not inside it
+            write_piece_ogf(out / f"{mname}_{k}.ogf", children, Pf.min(0), Pf.max(0), 1.0, bound=bound)
+            n += 1
+    print(f"dents: {n} models in {out}")
 
 
 def szs(t):
@@ -1162,9 +1232,10 @@ def main():
     ap.add_argument("structure", nargs="?", default="l06_stroyka")
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--stage", type=int, default=99)
-    ap.add_argument("--chips", action="store_true", help="only the fragment models")
+    ap.add_argument("--chips", action="store_true", help="only the fragment models (and the dents' bowls)")
     args = ap.parse_args()
     write_chips()
+    write_dents()  # E56
     if args.chips:
         return
     st = STRUCTURES[args.structure]
