@@ -13,6 +13,31 @@ Portal 2's mechanics into the Zone.
   straightens out, as in Portal 2.
 - **Everything goes through portals**: the player (momentum kept), bullets, RPG rockets, grenades (with Portal 2 style
   funnelling), physics objects, NPCs, mutants and corpses. Whatever stands on a floor portal falls in.
+- **Recon drone** (a backpack item, engine patch E45): sent where you look, it hovers there with its camera on a mini
+  screen in the top right corner; set down at a point, it lies there and keeps transmitting; it flies back into the
+  hand. Flown by hand it is a real quadcopter: in the normal mode the mouse turns it and tilts its camera and W/S/A/D
+  fly it where you look; in acro mode (engine patch E48) thrust along its own up, gravity, drag: flips, rolls, upside
+  down, power loops, with the main view on its camera rolling with it. Both under an FPV goggles'
+  display designed in After Effects (engine patch E49 hides the game's own HUD meanwhile): the horizon and pitch
+  ladder on the world, compass, speed and height tapes, battery and its voltage, link quality, distance and the arrow
+  home, throttle, flight time. Its battery drains with the throttle and charges in the backpack; its link fades with
+  distance and through walls. It is never lost: low on charge it flies home by itself, and U brings it back from
+  wherever it is.
+- **A car to drive** (the game's own Niva, engine patch E46): F on the car gets in, W/S/A/D drive, Space is the hand
+  brake, F gets out. Crashes dent it but never blow it up; bullets and grenades still can.
+- **A motorbike** (engine patch E51), for now a junk one welded from the game's own parts (the Niva's wheels, a
+  jerrycan for a tank): it keeps upright by itself, leans into its turns, stands on its stand when you get off. Its
+  chase camera keeps level.
+- **A dashboard while driving** (engine patch E52): a worn Soviet instrument cluster at the bottom of the screen - the
+  speedometer with a digital readout, the tachometer with the trip meter, the fuel gauge, the gear (N, R, 1-4) and
+  lamps for the hand brake, the headlights (L), the ignition and damage; the bike's plate is rusty with cracked glass.
+  For the first 10 s in the seat the keys are shown above it. It hides with the HUD.
+- **Destruction** (engine patches E54, E54b, E54c, E54d, E54e): large calibres chip real fragments off stone, concrete, brick and wood
+  anywhere; rounds into a thin wall add up until a hole opens through it, and bullets fly through the hole. The
+  construction site on Wild Territory is a destructible building: bullets knock its pieces out, an RPG blows them out,
+  and whatever loses its supports breaks off and falls - slabs, columns, whole floors - breaking up as it lands;
+  columns left bare topple over; what falls on people kills them. One call blows the ground floor's supports and
+  brings the whole site down (for a scene). What was destroyed stays in the saved game.
 
 Work in progress. The full log of decisions, engine facts and pitfalls is in [MODLOG.md](MODLOG.md).
 
@@ -35,7 +60,12 @@ change them at the top of `tools/*.py` and in `tools/build_ogsr.cmd`.
    stays untouched). The same changes as scripts for any OGSR checkout: `tools/engine_patches/patch_e1.py` …
    `patch_e20.py`, applied in order (`python -I tools/engine_patches/patch_eN.py`).
 2. Portal 2 assets: `tools/p2_assets.py` (textures, sounds), `tools/p2_gun_ogf.py` (the gun model as OGF),
-   `tools/make_icons.py` (inventory icons). Output goes to `_gen/` (not in git).
+   `tools/make_icons.py` (inventory icons), `tools/niva_grip.py` (the drivable Niva's wheel grip, made from the game's
+   own config that `tools/xrdb_unpack.py` extracts to `_vanilla/`), `tools/car_hud.py` (the vehicles' dashboard
+   textures, drawn with Pillow). Output goes to `_gen/` (not in git).
+   The drone: `tools/drone_ogf.py` (its model), `tools/drone_hud.py` (the mini screen's textures) and
+   `tools/drone_fpv_hud.py` (the FPV display: built and rendered in After Effects 2027, then cut into DDS textures and
+   `pm_fpv_atlas.script`; needs After Effects, ffmpeg and Pillow).
 3. Install into the game: `python -I tools/deploy.py` (backs up, installs `mod/gamedata` + `_gen/gamedata`, adds
    marked hook lines to `bind_stalker.script`, `ui_main_menu.script` and `ui_mm_main.xml`). Remove with `--uninstall`.
 
@@ -52,6 +82,221 @@ The first time a save is played with the mod, the boots and the portal gun are p
 | F9 | give the long fall boots again (dev mode) |
 | LMB / RMB | blue / orange portal |
 | R | close the portals |
+| B | drone: launch it from the backpack / send it to the point under the crosshair (it hovers there) |
+| K | drone: set it down at the point under the crosshair |
+| U | drone: call it back into the backpack, from wherever it is |
+| O | drone: fly it by hand (see below); O again to return (it levels out and hovers) |
+
+| Key | Drone flown by hand, the normal mode (O starts in it): as a camera drone |
+|---|---|
+| mouse | turns it and tilts its camera (on a gimbal: the picture stays level) |
+| W / S / A / D | fly along the view: forward, back, sideways (it leans into it); no key - it brakes and holds |
+| Space / Ctrl | up / down |
+| Shift | faster (20 m/s instead of 11) |
+| C | switch to acro (C again back; the last mode is kept for the next O) |
+
+| Key | Drone flown by hand, acro (a mode-2 radio: the mouse is the right stick, W/S/A/D the left) |
+|---|---|
+| mouse forward / back | pitch: nose down / up, as a rate - let go and it holds its attitude (flips) |
+| mouse left / right | roll (barrel rolls, upside down) |
+| W / Shift+W | throttle up / full; no key: the thrust that hovers it level |
+| S | throttle cut (for flips and dives) |
+| A / D | yaw |
+| Space (held) | angle mode: it levels out and holds its height |
+
+The drone is handed out once per game (or use it from the inventory: "Use" launches it, dropping it leaves it lying
+there transmitting; a lying drone is picked up with F). Into a wall or the ground faster than 13 m/s its motors stop
+and it falls (B lifts it again). The keys, the rates, the thrust, the camera's uptilt and the mouse's axes (roll or
+yaw, pitch inverted or not) are in `config/portal_mod/pm_drone.ltx`.
+
+A full battery lasts about 6 minutes hovering, a minute and a quarter at full throttle; in the backpack it charges
+fully in 3 minutes. When only the charge for the way home is left, it flies home by itself, as a real drone's return
+home does (flown by hand too: O takes it over again, and then at 5 % it lands where it is). Flat, its motors stop;
+under 10 % it does not take off. The link is full within 180 m of the player and gone at 480 m, nearly halved through
+a wall or a hill; flown by hand with no link for 2 s it comes back by itself.
+
+U brings the drone back from wherever it is: lying somewhere out of reach, flat, or left on a level you have gone on
+from. What cannot fly back, because it is flat or stuck, comes back into the backpack all the same, with the charge
+it has. Fallen under the level (through a hole or off its edge) it comes back into the backpack by itself.
+
+| Key | Car |
+|---|---|
+| F11 | a Niva in front of you, its driver's door towards you (dev mode); again: the junk motorbike, and so on in turn |
+| F | get in (looking at the car, within arm's reach) / get out (on the driver's side; off a bike on its left) |
+| W / S | gas / brake and reverse |
+| A / D | steer |
+| Space | hand brake |
+| F1 / F2 / F3 | camera: the driver's seat / behind the car / free (SoC binds no key to the last two: set them in Options) |
+
+The engine starts as you sit down and stops as you get out. An empty car stays on its hand brake. The bike's steering
+is cut with speed (full lock at walking pace, a few degrees at 50 km/h), like a real one's. No level change while you
+sit in any vehicle: get out at the level's edge.
+
+| Key | Helicopter: the realistic flight (any live Mi-24; the default) |
+|---|---|
+| F | get in (looking at its hull, within arm's reach: «Сесть в вертолёт») / get out beside the cockpit |
+| mouse | the cyclic: forward / back tilts the nose down / up, left / right banks it; the tilt holds where you leave it |
+| W / S | the cyclic too: nose down / up |
+| A / D | the pedals: the nose left / right (weaker with speed; at speed a bank turns it) |
+| Space / Ctrl | the collective up / down; it stays where you leave it (Shift: faster); about 59 % hovers |
+| R (held) | hover hold: it levels out against the drift and holds its height; with Space / Ctrl it climbs / sinks at 3 m/s, slower near the ground |
+| V | the simple flight (below) and back |
+| LMB | the nose machine gun (1470 rounds) along the hull: the pipper on the display |
+| RMB | S-5 rockets (128), left and right in turn |
+| F1 | camera: the cockpit (it rolls and pitches with the hull) / behind, in turn |
+
+| Key | Helicopter: the simple flight (V) |
+|---|---|
+| W / S | forward / back |
+| A / D | sideways (it banks) |
+| Space / Ctrl | up / down (it eases onto the ground) |
+| Shift | faster forward |
+| mouse | the view; the nose follows it; the guns fire at the point you look at |
+
+The call radio («Рация вызова Ми-24») is handed out once per game: used from the inventory it calls a Mi-24 - it
+flies in and lands on a free pad near you (the one called before comes back while it is whole). The pilot's display
+(drawn in After Effects) shows the speed, the height over the ground, the vertical speed, the heading, the bank and the
+pitch, the collective, rounds and rockets, the hull, the pipper, the flight path marker, the horizon with the pitch
+ladder and warnings (ЗЕМЛЯ, УДАР, ПОЖАР, КРЕН, ПЕРЕЗАРЯДКА); the key hints show for a while after you get in.
+
+The hull into something faster than 7 m/s or a landing faster than 4 m/s down costs hull; the rotor meeting a wall or a
+tree faster than 4 m/s destroys it and throws you out beside the cockpit (a slower touch costs 12 %). Under 30 % it
+burns. Bullets and blasts meant for you hit the helicopter. Out in the air, with nobody at the controls it comes down
+by itself (hard); out on the ground the engine stops and it stays put (across saves too). On the ground with the collective down it rearms in 30 s. At the controls there is no saving and no
+level change. The ammunition, the rearm time and the call are in `config/portal_mod/pm_heli.ltx`.
+
+### Replay (for filming; engine E53, E53b, E53c)
+
+Play a take once, choose the camera afterwards. The game keeps the last 60 s of the world in memory all the time
+(every object's position and bones, particles, sounds, lights, every bullet's path, portals, the time of day, the
+weather and the wind);
+End opens it as a replay with the world stopped and a free camera. Nothing is replayed from input: what was drawn is
+posed back from the record, so the replay matches the take frame for frame.
+
+| Key (in the game) | Action |
+|---|---|
+| Insert | start recording a take / stop and save it (`replays\take_<date>_<time>.pmr`; kept whole, up to 10 min) |
+| Home | save the last 60 s (the ring) as a take |
+| End | open the last take (just recorded), else the ring, as a replay |
+
+| Key (in a replay) | Action |
+|---|---|
+| mouse | look round |
+| W / A / S / D, E / Q | fly forward, back, sideways; up / down (Shift x4, Ctrl x1/4) |
+| wheel / Shift+wheel | FOV (zoom) / the flight's speed |
+| Z / C | roll; X resets the roll and the FOV |
+| Space | pause / play (at the end: from the start) |
+| Left / Right | held: back / forward x2 (Shift x8); paused: one frame |
+| Up / Down | playback speed x2 / :2 (1/256 .. 4) |
+| Home | back to the start |
+| K | a camera key here and now (position, direction, FOV, roll, the replay's time) |
+| Delete / Shift+Delete | remove the last key / all keys |
+| P | fly the camera through the keys (a spline; the replay's time follows the keys - two keys with the same time stop it while the camera moves) / stop |
+| 1 .. 9 | the path slot (the keys are saved to `replays\<take>.cam<N>` as they change and loaded with the slot) |
+| T | follow (look at) the object in the middle of the frame; T again (or moving the mouse): free |
+| V | through the eyes of the character in the middle of the frame, while he is alive (his own body and weapon are hidden); V again (or the mouse): free |
+| B | the bullet camera: rides with the bullet in flight nearest the middle of the frame, else the next one fired, from the muzzle to the hit - beside the muzzle as it leaves, then just behind it, slowly swinging round it; the replay slows down by itself (about x1/1000 at the muzzle and the hit, x1/60 between); a metre short of the hit the camera stops and watches it go in, looks at the hit a while and lets go (paused). Wheel: its FOV; B again: off |
+| H | the hint: the status line, the keys, nothing (a clean frame) |
+| End | close the replay (back where the game was) |
+
+The game's HUD, the crosshair and the hands are off in a replay. The ring's length, the recording radius and rate are
+in `config/portal_mod/pm_replay.ltx` (`ring_seconds = 0` keeps only Insert recordings). Scripts drive it through
+`level.replay_*` (open, seek, speed, pause, cam, look_at, eye, key_add, path_play, path_save / load, bullet_cam,
+bullet_cam_at, info...; see the `replay` lab scenario). Particles (smoke, fire, sparks) are simulated again from the record with the live take's own
+steps and random sequences, so they repeat the take to the puff; in slow motion they move on smoothly between their
+steps. At the `bullets` speed (`pm_replay.ltx`, 1/4) and slower every bullet is drawn in flight - a hot slug with a
+glow and a fading trail, from the muzzle to where it hit, arriving as the hit's blood or dust appears (through
+portals, off ricochets, through a body; a tracer round glows in its tracer colour); faster, the tracers as the game
+draws them. Near the camera a bullet is its ammo's own model, spinning with the barrel's twist: every round in the
+game has one, made from the real bullet's size and look by `tools/bullet_ogf.py` (5.45 7N6 and AP, 5.56 SS109 with
+its green tip, 5.7, 7.62x54R and B-32 with the black tip and red ring, the minigun's 7.62x51 tracer, the Mi-24's
+12.7 B-32, 9x39, 9x18 with the PMM's cone and the PBP's steel core, 9x19, .45 and its hollow point, 00 buckshot, the
+ribbed slug on its felt wad, the flechette; armour-piercing rounds have a black tip); which ammo fires which bullet,
+and the twist, is `[pm_replay_bullets]` in `pm_replay.ltx` (`tools/bullet_preview.py` draws them all without the
+game). The first-person muzzle flash is shown at the weapon's
+world model; the rain falls, the grass sways and water and fire shaders move as in the take, slowing down and stopping
+with the replay. Not recorded: the player camera's own post effects (hit, explosion flash). Scripts keep running while
+a replay is open, and keys a script sends go to the replay.
+
+### Destruction (engine E54, E54b, E54c, E54d, E54e)
+
+**Chips.** Every heavy round into stone, concrete, brick or wood throws real fragments off the spot - flakes, chunks and
+splinters in the material's own texture that fly, bounce, roll, come to rest and after a while sink into the ground -
+with dust: the 12.7 heavy machine gun the most, then the Gauss rifle, the 7.62x54 (SVD, PKM), the minigun's 7.62x51
+and the 12-gauge slug; small calibres only raise dust. How much each round does is `[pm_destruct_ammo]` in
+`config/portal_mod/pm_destruct.ltx`.
+
+**Holes in thin walls**, anywhere on a level. A wall up to 45 cm thick (concrete fences, brick sheds, plank walls;
+the thickness is measured to its far face) takes rounds into a spot until their damage passes what its thickness and
+material can take - then a hole opens through it, wider with every round after (up to a third of a metre), its edge
+broken and dark, fragments bursting out of the far side. Bullets fly through a hole. At close range a 15 cm concrete
+fence opens to one 12.7 round or three 7.62x54, a 12 cm brick wall to half that; a 7 cm concrete wall opens to the first
+Gauss round and is a third of a metre wide by the sixth. Thicker walls only chip.
+
+**The construction site on Wild Territory** comes down. `tools/destruct_build.py` cut the building out of the level's
+own files into 903 pieces of concrete and brick (Voronoi cells with rough borders: 2 m in concrete, 0.8 m in brick),
+each with its share of the original textures and broken faces inside, held by 2224 bonds to each other and to the
+ground. Everything on it comes down with it: the concrete stairs between the floors are pieces, the wooden ladder,
+the boxes and doors on its walls go with the piece they are on, and the scaffold planks and iron sheets that touch
+no piece are pieces of their own; no invisible wall is left where it stood (the level's collision is cut along the
+building's surfaces too - of the 1040 m2 that stayed before, 0.4 m2 of slivers are left above head height). Bullets wear pieces down and knock them out (with the holes above), an RPG rocket or a grenade blows out what
+is near it. Every piece knows its load path to the ground: what loses it - or carries more than its bonds can hold,
+bending included - breaks off and falls as one rigid body with whatever is still bonded to it, splits up when it lands
+hard, and smashes the pieces it lands on: take the ground floor's supports out from all sides and the floors above
+come down. What a blast leaves goes in a part, not as a whole: an overloaded bond breaks only within 2.5 m across of
+a piece destroyed (`cascade_radius`) - the loads go to the ground down the shortest paths only, where a real frame
+shares them round, and one rocket at a corner of the ground floor took the whole building down bond by bond, with
+overloads of x100-x1000 far from it; a piece left hanging under another (what it stood on gone) falls
+(`strength_hanging`). A bare column does not stay up on its stub either: every piece leans a little (a real building's
+imperfections, `sway`) and a blast pushes what is near it sideways; what its neighbours do not brace passes that moment
+down its stack, and the stack tips over its contact below once the moment passes what the weight above and the
+concrete's tensile strength hold - it goes over its edge, turning, while a squat block only rocks. Until the first
+piece goes the building is the level's own lightmapped one; after that its pieces take the sky's light evenly
+(`light_sky`, matched to the lightmaps) and cast the sun's shadows on each other. In the lab RPG rockets go round the
+ground floor a quarter of the building at a time, then at the foot of whatever still stands tallest. The first
+rocket at the ground floor takes out what is round it and what stood on that - 140 of the 903 pieces (755 before the
+cascade limit); eight rockets bring down 809, and of the 712 that stood above head height 64 are left (the crane's legs
+and a few stubs) over one field of rubble. 88 fps while it falls (11.4 ms a frame; one frame over 50 ms, 84 ms, the
+camera's move to another spot): past 100 bodies moving at once the parts let go together are glued into bodies of up
+to 40 pieces that split back into their parts on their first landing (`max_released_bodies`, `glue_max_pieces`; the
+whole building coming down at once let 240 parts go in one frame - 100-146 ms frames for two seconds without it), and
+past 60 a small part breaking off on landing crumbles to rubble (`max_moving_bodies`, `crumble_pieces`,
+`crumble_volume`).
+
+**What falls on people kills them.** A falling body that reaches a living creature hits it by its mass and speed
+there (`crush_*` in `pm_destruct.ltx`): a plank grazes, a tonne of slab off the first floor kills through any outfit,
+and a body of 800 kg or more kills whoever it comes down on even when his own capsule slows it. The player too
+(`crush_actor`), and the kill is the player's (`crush_blame_actor`). Never hit: `crush_immune` (sections) and any
+object a script marks - `level.destruct_crush_immune(npc:id(), true)` - for Kruglov in the scene below.
+
+**Demolition, for a scene.** `level.destruct_demolish(pos, radius, y_lo, y_hi)` sets off charges in every standing
+piece that reaches into the band y_lo..y_hi metres over the ground under the building (within `radius` of `pos`
+across; 0 - the whole building): eight bangs spread over them, the pieces in the band turn to rubble, nothing over
+them stays anchored, most bonds between the pieces over them break, and what stood on them comes down in parts; it
+returns how many pieces it blew. The charges hurt no one; what comes down does. In the lab (`destruct:scene`) five
+bandits standing in for the mercenaries on the ground floor under the first floor and one more standing in for
+Kruglov among them (immune), then `level.destruct_demolish(site, 0, 0.3, 2.6)`: 188 pieces blown, 900 of 903 down
+within seconds (183 parts let go, glued into 100 bodies), the five crushed, "Kruglov" alive; the back of the building
+lands on the bank it leans on. Frames while it comes down: 11.0 ms mean, the worst 45 ms, none over 50.
+
+**Frame time (E54e).** `level.destruct_profile(true)` writes a `PROFILE` line each second (the game's update, the
+render, the second thread's physics, the wait for it, the engine's stat timers, draw calls by pass, bodies moving) and
+one for every frame over 40 ms. What it found and what changed: a floor coming down whole was one body of 1500-2000
+boxes against the level and its neighbours - 10-30 ms of collision a frame; such a body now collides as its boxes
+merged on a grid (2090 boxes into 183: `body_merge_boxes`). The pieces' sun shadows were 5800 draw calls in the three
+cascades; a piece under 0.6 m (and the chips) casts none in the second cascade, under 1.2 m none in the third
+(`shadow_min_radius`) - 3800 with twice as many pieces in sight. The demolition's worst frame went from 56 to 39 ms;
+the field of rubble after it runs at 9.4 ms a frame (about 105 fps on an RTX 3060 laptop at 1920x1080).
+
+**Saved with the game.** What was destroyed on each level - pieces gone and worn down, the fallen pieces where they
+lie, holes in walls - is written beside the save as `<save>.sav.destruct` and kept across level changes: loading a save
+puts the building back as it was then (on the same level it is first made whole again), a new game starts with all of
+it standing.
+
+Not yet: light does not come through holes (their shadows stay), NPCs do not see through them and nobody fits through
+one. The pieces' broken edges are stepped (a 10 cm grid), the inside of the building is as light as the outside once it
+is pieces, and a window's thin brick infill is gone with the cut. The strength, the toppling, the explosions, the holes
+and the light are tuned in `pm_destruct.ltx`.
 
 ## My Mods
 
@@ -67,4 +312,25 @@ sections stay in the game, so every save loads with any combination of switches.
 (`python -I tools/deploy.py --autotest bar`, then `python -I tools/lab.py --engine bin_portal --save bar --record take`).
 Scenarios: `boots`, `portals`, `gun`, `bar` (shooting through portals), `npc` (NPCs and corpses through a floor
 portal), `walk` (walking into portals, standing in one, floor and wall portals), `mods` (the My Mods window: switch
-the gun and the boots off and on).
+the gun and the boots off and on), `drone` (launch, two points, setting down, flying it by hand, the recall), `drone:acro` (flown by hand: a front flip,
+a barrel roll, upside down, a yaw turn, a power loop, angle mode), `drone:power` (the battery's and the link's limits:
+low and critical charge, no take-off, flat in the air, the lost link's failsafe and return, charging), `drone:mouse`
+(the normal mode: up, a mouse turn, the camera's tilt, forward along the view and braking, sideways, down, C to acro
+and back), `drone:rescue` (never lost: online 230 m off, the low battery's return home, U on a flat drone, flat on
+the way home, fallen under the level, one left lying after a save load, one offline 400 m off), `car`
+(walk up, get in, drive, full-lock turns at 13 m/s, the hand brake, get out; the dashboard's speed against the real
+one, its revs, gears and hand brake lamp), `car:bike` (the same on the junk motorbike: the lean in both turns, upright
+when stopped, on its stand after), `replay` (engine E53: a short fight - an AK burst at three bandits, an explosive
+barrel - recorded, then played back from seven cameras: the take's own, a slow-motion orbit round the explosion, a
+bandit's eyes, far away on a long lens following the player, a flight through camera keys saved to a slot and loaded
+back, a pause and scrubbing back, the bullet camera on the first bullet that hit a bandit). `destruct` (engine
+E54-E54e, save `dikaya` on Wild Territory: a hole shot through a thin wall near the construction site, the Gauss rifle
+at the building's wall, then RPG rockets at its ground floor round it a side at a time and at the foot of the tallest
+stack still standing until no more than a tenth of what stood above head height stands (26 rockets at most), the
+collapse watched to rest - frame times logged, the slow ones named; then the game saved, one more blast, the save
+loaded: the building must be as saved and nothing more fall; `destruct:holes`, `destruct:chips`, `destruct:rpg` for
+one part), `destruct:scene` (engine E54e: five bandits on the construction site's ground floor and one immune among
+them, the supports blown with `level.destruct_demolish` - the five must die under what comes down, the immune one
+live, the building's mean height drop to 60% or less), `destruct:rocket` (engine E54e: one RPG rocket where the
+first of `destruct` goes, the side the closing shot looks at filmed before it - no more than 40% of the pieces may come
+down; `solve_debug = true` in `pm_destruct.ltx` logs each pass of the solver: which way the bonds broke, what went).
