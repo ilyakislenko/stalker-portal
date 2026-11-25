@@ -1,0 +1,650 @@
+-- Lab scenario "dualaim" (engine E70, scripts\pm_dual_aim.script): a gun in each hand, each at its own enemy.
+--   dualaim            pistols, then rifles (the take: two men fall to the two guns at once, twice)
+--   dualaim:pistols    two Desert Eagles (in turn: the right round at the crosshair, the left at the left target);
+--                      two bandits standing (script control) - R 11 m ahead a little left, L 11 m 34 deg
+--                      to the left - the view held on R (the robot's aim), single shots 0.3 s apart until both are
+--                      down (PASS: both down)
+--   dualaim:rifles     two AK-74s, two more bandits the same way, the trigger held (both barrels: a round at each;
+--                      PASS: both down within 0.8 s of each other)
+--   dualaim:mark       three bandits: the left gun picks the nearest left one by itself; the view on the far one, the
+--                      middle mouse button marks it, the view back ahead - the left gun must keep the marked one; then
+--                      the bot's set_left_target on the other
+--   dualaim:honest     a bandit where the eyes cannot see him (a wall between) and one in sight: only the one in sight
+--                      may be locked, for 4 s
+--   dualaim:tp         E70b, the third person: rifles as above under a scene's camera over the robot's right shoulder,
+--                      the guns out at R, the bot's set_left_target(L), the trigger held (PASS: both down, left rounds
+--                      from the left gun's own muzzle)
+-- Save: "all" (Cordon), spots away from the rookies' village. The robot does not die here (health kept full).
+-- Logs "DUALAIMTEST" lines; marks for the frames ("mark <name> t=<ms>"). PASS per part in the RESULT line.
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("DUALAIMTEST " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function look_at(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+local function wrap(a)
+	while a > math.pi do a = a - 2 * math.pi end
+	while a < -math.pi do a = a + 2 * math.pi end
+	return a
+end
+
+-- the view onto p by what the eyes see: the shot's camera kick rides on top of the actor's camera, so the error between
+-- where the camera looks and p is taken off it each frame (the robot holds its aim through the recoil)
+local function aim_at(p)
+	local want = vector():sub(p, device().cam_pos)
+	want:normalize()
+	local cur = vector():set(device().cam_dir)
+	local c = actor_camera(0)
+	c.yaw = c.yaw + wrap(cur:getH() - want:getH())
+	c.pitch = c.pitch + (cur:getP() - want:getP())
+	-- (no set_actor_direction here: it sets the camera's pitch to 0 - the first takes' crosshair stayed level, over R's head)
+end
+
+local function ground(p, r)
+	local lv = level.vertex_id(p)
+	if lv and lv < 4294967295 then
+		local q = level.vertex_position(lv)
+		if q:distance_to(p) <= (r or 1.5) then
+			return q, lv
+		end
+	end
+	return nil
+end
+
+local function clear_ray(a, b)
+	local d = vector():sub(b, a)
+	local dist = d:magnitude()
+	d:normalize()
+	local rq = level.ray_query(a, d, dist, rq_target.rqtStatic, db.actor)
+	return not rq.result
+end
+
+local function dir_at(fwd, deg)
+	local t = math.rad(deg)
+	-- (deg > 0: to the right of fwd; X-Ray: x right of z, y up)
+	return v3(fwd.x * math.cos(t) + fwd.z * math.sin(t), 0, -fwd.x * math.sin(t) + fwd.z * math.cos(t))
+end
+
+local EYE = 1.6
+local SPOTS = { v3(-150, -20, -110), v3(-120, -18, -60), v3(-90, -15, -140), v3(-180, -20, -40), v3(-60, -12, -90) }
+
+-- a spot and a heading with the ground and a clear view at each of the layout's points (deg, m)
+local function find_spot(layout)
+	for _, q in ipairs(SPOTS) do
+		local g = ground(q, 30)
+		if g then
+			for h = 0, 15 do
+				local fwd = dir_at(v3(0, 0, 1), h * 22.5)
+				local ok, pts = true, {}
+				local eye = vector():set(g):add(v3(0, EYE, 0))
+				for i, l in ipairs(layout) do
+					local want = vector():set(g):add(dir_at(fwd, l[1]):mul(l[2]))
+					local p = ground(want, 2.5)
+					if not p or math.abs(p.y - g.y) > 3 or not clear_ray(eye, vector():set(p):add(v3(0, 1.2, 0))) then
+						ok = false
+						break
+					end
+					pts[i] = p
+				end
+				if ok then
+					trace("spot %s heading %d (%.1f deg)", vs(g), h, h * 22.5)
+					return g, fwd, pts
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function spawn_bandit(p)
+	local lv = level.vertex_id(p)
+	if not lv or lv >= 4294967295 then
+		return nil
+	end
+	return alife():create("esc_bandit_respawn_1", level.vertex_position(lv), lv, db.actor:game_vertex_id()).id
+end
+
+local function online(ids, ms)
+	return wait_for(function()
+		for _, id in ipairs(ids) do
+			if not level.object_by_id(id) then
+				return false
+			end
+		end
+		return true
+	end, ms)
+end
+
+local function hostile_all(ids)
+	for _, id in ipairs(ids) do
+		local o = level.object_by_id(id)
+		if o then
+			pcall(function() o:set_relation(game_object.enemy, db.actor) end)
+		end
+	end
+end
+
+local function release(ids)
+	for _, id in ipairs(ids) do
+		local se = alife():object(id)
+		if se then
+			alife():release(se, true)
+		end
+	end
+end
+
+-- the men stand where they are, facing the robot (under script control: they neither run nor close in, so
+-- the take shows two men falling to two guns, not a chase)
+local function stand(ids)
+	local eye = vector():set(db.actor:position()):add(v3(0, EYE, 0))
+	for _, id in ipairs(ids) do
+		local o = level.object_by_id(id)
+		if o then
+			local ok, e = pcall(function()
+				o:script(true, script_name())
+				o:reset_action_queue()
+				-- (pm_lights_test's hold; move(standing, stand, line, <vector>) resolves to the patrol overload and crashes)
+				action(o, anim("idle_2_idle_1"), _G.look(_G.look.point, eye), cond(cond.time_end, 100000))
+			end)
+			trace("stand %d: %s", id, ok and "held" or tostring(e))
+		end
+	end
+end
+
+local function alive(id)
+	local o = level.object_by_id(id)
+	return o ~= nil and o:alive()
+end
+
+local function mag()
+	local w = db.actor:active_item()
+	if not w then
+		return 0, 0
+	end
+	local ok, n, size = pcall(function() return w:get_ammo_in_magazine(), w:get_magazine_size() end)
+	if not ok then
+		return 0, 0
+	end
+	return n or 0, size or 0
+end
+
+-- R pressed until the magazine (pm_dual's, twice a gun's) is full; fn each frame meanwhile
+function reload_full(ms, fn)
+	local t = time_global() + ms
+	local next_press = 0
+	while time_global() < t do
+		local n, size = mag()
+		if size > 0 and n >= size then
+			return true
+		end
+		if time_global() >= next_press then
+			local dik = bind_to_dik(key_bindings.kWPN_RELOAD)
+			level.send_event_key_press(dik)
+			wait(80)
+			level.send_event_key_release(dik)
+			next_press = time_global() + 3500
+		end
+		if fn then
+			fn()
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function arm(gun, ammo, boxes)
+	local a = db.actor
+	for _, sec in ipairs({ gun, gun }) do
+		alife():create(sec, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	end
+	for _ = 1, boxes do
+		alife():create(ammo, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	end
+	wait_for(function()
+		local n = 0
+		a:iterate_inventory(function(_, o) if o:section() == gun then n = n + 1 end end, a)
+		return n >= 2
+	end, 4000)
+	local g = a:object(gun)
+	local slot = g and (g:is_pistol() and 1 or 2) or 1
+	local held = a:item_in_slot(slot)
+	if held and g and held:id() ~= g:id() then
+		a:move_to_ruck(held)
+	end
+	if g then
+		a:move_to_slot(g, false)
+	end
+	wait(300)
+	a:activate_slot(slot)
+	local ok = wait_for(function() return pm_dual.is_on() and a:active_item() and a:active_item():section() == gun end, 6000)
+	wait(1200)
+	reload_full(6000)
+	trace("armed %s: dual %s mode %s magazine %s", gun, tostring(pm_dual.is_on()), tostring(pm_dual.get_mode()),
+		tostring(a:active_item() and a:active_item():get_ammo_in_magazine()))
+	return ok
+end
+
+-- the view on o's chest (the robot's aim: the right gun's target) for ms, frame by frame
+local function hold_on(id, ms, fn)
+	local t = time_global() + ms
+	while time_global() < t do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			aim_at(level.dual_aim_point(id, 0))
+		end
+		if fn and fn() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function log_targets(tag, R, L)
+	local r, l = pm_dual_aim.get_targets()
+	trace("%s: right %s left %s, engine %s", tag, tostring(r), tostring(l), level.dual_aim_info())
+	if R then
+		trace("%s: R %s; L %s", tag, pm_dual_aim.debug_target(R), pm_dual_aim.debug_target(L))
+	end
+end
+
+-- two bandits standing, R ahead and L to the left at the same distance; the view held on R, firing until both are down.
+-- PASS: both down (and within max_dt ms of each other when given), R the right gun's and never the left gun's while alive
+local function duel(tag, gun, ammo, boxes, held, max_dt)
+	local a = db.actor
+	local spot, fwd, pts = find_spot({ { -3, 11 }, { -34, 11 } })
+	if not spot then
+		trace("%s: no spot", tag)
+		return false
+	end
+	a:set_actor_position(spot)
+	look_at(vector():set(spot):add(fwd:mul(20)):add(v3(0, EYE, 0)))
+	wait(1500)
+	if not arm(gun, ammo, boxes) then
+		trace("%s: two guns not out", tag)
+		return false
+	end
+	local ids = { spawn_bandit(pts[1]), spawn_bandit(pts[2]) }
+	if not ids[1] or not ids[2] or not online(ids, 8000) then
+		trace("%s: bandits not online", tag)
+		return false
+	end
+	hostile_all(ids)
+	stand(ids)
+	local R, L = ids[1], ids[2]
+	trace("mark %s_ready t=%d R %d %s L %d %s", tag, time_global(), R, vs(level.object_by_id(R):position()), L,
+		vs(level.object_by_id(L):position()))
+	-- the view on R; the left gun finds L by itself
+	local locked = hold_on(R, 2500, function() return pm_dual_aim.left_target() == L end)
+	log_targets(tag .. " lock " .. tostring(locked), R, L)
+	hold_on(R, 700)
+	log_targets(tag .. " settled", R, L)
+	trace("mark %s_fire t=%d", tag, time_global())
+	local died, hp = {}, {}
+	local stolen, right_on = 0, 0                    -- (checks: the left gun on R while he lives; R the right gun's)
+	local dik = bind_to_dik(key_bindings.kWPN_FIRE)
+	local t_end = time_global() + 12000
+	local function watch()
+		if alive(R) then
+			if pm_dual_aim.left_target() == R then
+				stolen = stolen + 1
+			end
+			if pm_dual_aim.right_target() == R then
+				right_on = right_on + 1
+			end
+		end
+		for _, id in ipairs(ids) do
+			local o = level.object_by_id(id)
+			local h = o and o.health or 0
+			if hp[id] and math.abs(h - hp[id]) > 0.001 then
+				trace("hit %s %.3f -> %.3f t=%d", id == R and "R" or "L", hp[id], h, time_global())
+			end
+			hp[id] = h
+		end
+		for _, id in ipairs(ids) do
+			if not died[id] and not alive(id) then
+				died[id] = time_global()
+				trace("mark %s_down_%s t=%d", tag, id == R and "R" or "L", died[id])
+			end
+		end
+		return died[R] and died[L]
+	end
+	if held then
+		level.send_event_key_press(dik)
+		while time_global() < t_end and not watch() do
+			local aim = alive(R) and R or L                -- (R down first: the crosshair goes on to L)
+			if alive(aim) then
+				aim_at(level.dual_aim_point(aim, 0))
+			end
+			coroutine.yield()
+		end
+		level.send_event_key_release(dik)
+	else
+		while time_global() < t_end and not watch() do
+			local aim = alive(R) and R or L
+			if mag() == 0 then
+				trace("dry: reload t=%d", time_global())
+				reload_full(5000, function() watch() if alive(aim) then aim_at(level.dual_aim_point(aim, 0)) end end)
+			end
+			level.send_event_key_press(dik)
+			hold_on(aim, 70, watch)
+			level.send_event_key_release(dik)
+			hold_on(aim, 230, watch)
+		end
+	end
+	hold_on(R, 1500)
+	local dt = (died[R] and died[L]) and math.abs(died[R] - died[L]) or -1
+	trace("%s: R down %s, L down %s, %d ms apart; frames the left gun was on R %d, R the right gun's %d; left rounds: %s", tag,
+		tostring(died[R] ~= nil), tostring(died[L] ~= nil), dt, stolen, right_on, level.dual_aim_info())
+	trace("mark %s_end t=%d", tag, time_global())
+	wait(1500)
+	release(ids)
+	return died[R] ~= nil and died[L] ~= nil and dt >= 0 and (not max_dt or dt <= max_dt) and stolen == 0 and right_on > 0
+end
+
+local function mark_part()
+	local a = db.actor
+	local spot, fwd, pts = find_spot({ { -2, 14 }, { -30, 10 }, { -48, 20 } })
+	if not spot then
+		trace("mark: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	look_at(vector():set(spot):add(fwd:mul(20)):add(v3(0, EYE, 0)))
+	wait(1500)
+	if not pm_dual.is_on() and not arm("wpn_desert_eagle", "ammo_11.43x23_fmj", 3) then
+		return false
+	end
+	local ids = { spawn_bandit(pts[1]), spawn_bandit(pts[2]), spawn_bandit(pts[3]) }
+	if not online(ids, 8000) then
+		return false
+	end
+	hostile_all(ids)
+	local C, N, F = ids[1], ids[2], ids[3]
+	local auto_ok = hold_on(C, 2500, function() return pm_dual_aim.left_target() == N end)
+	log_targets("mark auto (nearest " .. N .. ") " .. tostring(auto_ok))
+	-- the view on the far one, the middle mouse button, back ahead
+	trace("mark mark_far t=%d", time_global())
+	hold_on(F, 500)
+	level.send_event_key_press(DIK_keys.MOUSE_3)
+	wait(60)
+	level.send_event_key_release(DIK_keys.MOUSE_3)
+	hold_on(F, 300)
+	hold_on(C, 1500)
+	local kept = pm_dual_aim.left_target() == F
+	log_targets("mark kept " .. tostring(kept))
+	-- the bot: the other one
+	local bot = pm_dual_aim.set_left_target(N)
+	hold_on(C, 800)
+	local bot_ok = bot and pm_dual_aim.left_target() == N
+	log_targets("mark bot " .. tostring(bot))
+	pm_dual_aim.clear_left_target(1500)
+	local cleared = pm_dual_aim.left_target() == nil
+	hold_on(C, 500)
+	log_targets("mark cleared " .. tostring(cleared))
+	wait(2000)
+	release(ids)
+	return auto_ok and kept and bot_ok and cleared
+end
+
+-- a bandit behind a wall (the eyes' ray meets the level) and one in sight: the hidden one is never locked
+local function honest_part()
+	local a = db.actor
+	for _, q in ipairs(SPOTS) do
+		local g = ground(q, 30)
+		if g then
+			local eye = vector():set(g):add(v3(0, EYE, 0))
+			for h = 0, 15 do
+				local fwd = dir_at(v3(0, 0, 1), h * 22.5)
+				local hid, seen
+				for _, l in ipairs({ { -30, 12 }, { -40, 16 }, { -20, 18 }, { -50, 10 }, { -25, 25 } }) do
+					local p = ground(vector():set(g):add(dir_at(fwd, l[1]):mul(l[2])), 2.5)
+					if p and math.abs(p.y - g.y) < 3 then
+						local top = vector():set(p):add(v3(0, 1.9, 0))
+						local mid = vector():set(p):add(v3(0, 1.0, 0))
+						if not clear_ray(eye, top) and not clear_ray(eye, mid) and not clear_ray(eye, p) then
+							hid = hid or p
+						elseif clear_ray(eye, mid) then
+							seen = seen or p
+						end
+					end
+				end
+				local ahead = ground(vector():set(g):add(dir_at(fwd, 0):mul(14)), 2.5)
+				if hid and seen and ahead and clear_ray(eye, vector():set(ahead):add(v3(0, 1.2, 0))) then
+					a:set_actor_position(g)
+					look_at(vector():set(ahead):add(v3(0, EYE, 0)))
+					wait(1500)
+					if not pm_dual.is_on() and not arm("wpn_desert_eagle", "ammo_11.43x23_fmj", 3) then
+						return false
+					end
+					local ids = { spawn_bandit(hid), spawn_bandit(seen) }
+					if not online(ids, 8000) then
+						return false
+					end
+					hostile_all(ids)
+					trace("mark honest t=%d hidden %d %s, seen %d %s", time_global(), ids[1], vs(hid), ids[2], vs(seen))
+					local bad, good = false, false
+					local t = time_global() + 4000
+					while time_global() < t do
+						look_at(vector():set(ahead):add(v3(0, EYE, 0)))
+						local l = pm_dual_aim.left_target()
+						if l == ids[1] then
+							-- (he may have walked into sight: only wrong if the eyes still cannot see any of him)
+							local o = level.object_by_id(ids[1])
+							local p = o and level.dual_aim_point(ids[1], 0)
+							if p and not clear_ray(device().cam_pos, p) and not clear_ray(device().cam_pos, level.dual_aim_point(ids[1], 1)) then
+								bad = true
+								trace("honest: the hidden one locked while out of sight!")
+							end
+						elseif l == ids[2] then
+							good = true
+						end
+						coroutine.yield()
+					end
+					log_targets("honest bad " .. tostring(bad) .. " good " .. tostring(good))
+					release(ids)
+					return good and not bad
+				end
+			end
+		end
+	end
+	trace("honest: no spot with a wall")
+	return false
+end
+
+local function left_rounds()
+	return tonumber((level.dual_aim_info() or ""):match("left_rounds (%d+)")) or 0
+end
+
+-- E70b, the third person: two AK-74s, R and L standing as in duel(); a scene's camera over the robot's right shoulder,
+-- the guns out at R (E36's two-gun pose), the bot's set_left_target(L); the trigger held. The left arm turns from the
+-- shoulder onto L and its rounds leave the left gun's muzzle (in the scene the round leaves only once the arm is within
+-- 6 deg of L). PASS: both down, left rounds fired from the third person
+local function tp_part()
+	local a = db.actor
+	local spot, fwd, pts = find_spot({ { -3, 11 }, { -34, 11 } })
+	if not spot then
+		trace("tp: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	look_at(vector():set(spot):add(vector():set(fwd):mul(20)):add(v3(0, EYE, 0)))
+	wait(1500)
+	if not arm("wpn_ak74", "ammo_5.45x39_fmj", 4) then
+		trace("tp: two guns not out")
+		return false
+	end
+	local ids = { spawn_bandit(pts[1]), spawn_bandit(pts[2]) }
+	if not ids[1] or not ids[2] or not online(ids, 8000) then
+		trace("tp: bandits not online")
+		return false
+	end
+	hostile_all(ids)
+	stand(ids)
+	local R, L = ids[1], ids[2]
+	local side = dir_at(fwd, 90)
+	local cam = vector():set(spot):add(vector():set(fwd):mul(-3.4)):add(vector():set(side):mul(1.5)):add(v3(0, 2.1, 0))
+	local look = vector():set(spot):add(dir_at(fwd, -16):mul(7)):add(v3(0, 0.9, 0))
+	pm_dual_aim.set_auto(false)
+	a:set_actor_direction(math.atan2(fwd.x, fwd.z))
+	local function pose()
+		local t = alive(R) and R or L
+		local aim = level.dual_aim_point(t, 0)
+		local hp = vector():set(a:bone_position("bip01_head"))
+		local d = vector():sub(aim, hp)
+		local c = actor_camera(0)
+		c.yaw = math.atan2(d.x, d.z)
+		c.pitch = -math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+		level.actor_tp_dual(true, aim)
+		level.cine_cam(cam, vector():sub(look, cam), 62)
+	end
+	local function hold(ms, fn)
+		local t = time_global() + ms
+		while time_global() < t do
+			pose()
+			if fn and fn() then
+				return true
+			end
+			coroutine.yield()
+		end
+		return false
+	end
+	hold(1200)
+	local set = pm_dual_aim.set_left_target(L)
+	trace("mark tp_ready t=%d R %d L %d set_left_target %s", time_global(), R, L, tostring(set))
+	hold(1500)                                        -- (the arm swings over onto L)
+	log_targets("tp settled", R, L)
+	local n0 = left_rounds()
+	local died = {}
+	local dik = bind_to_dik(key_bindings.kWPN_FIRE)
+	trace("mark tp_fire t=%d", time_global())
+	level.send_event_key_press(dik)
+	hold(8000, function()
+		for _, id in ipairs(ids) do
+			if not died[id] and not alive(id) then
+				died[id] = time_global()
+				trace("mark tp_down_%s t=%d", id == R and "R" or "L", died[id])
+			end
+		end
+		return died[R] and died[L]
+	end)
+	level.send_event_key_release(dik)
+	hold(1800)
+	local n = left_rounds() - n0
+	local dt = (died[R] and died[L]) and math.abs(died[R] - died[L]) or -1
+	trace("tp: R down %s, L down %s, %d ms apart, left rounds from the third person %d", tostring(died[R] ~= nil),
+		tostring(died[L] ~= nil), dt, n)
+	trace("mark tp_end t=%d", time_global())
+	level.actor_tp_dual(false, v3(0, 0, 0))
+	level.cine_cam_off()
+	pm_dual_aim.set_auto(true)
+	wait(800)
+	release(ids)
+	return died[R] ~= nil and died[L] ~= nil and n > 0
+end
+
+local function run()
+	local a = db.actor
+	wait(3500)
+	st.each = function()
+		if db.actor and db.actor:alive() then
+			db.actor.health = 1
+		end
+	end
+	pm_cinema.set_hour(12)
+	get_console():execute("hud_draw 1")
+	get_console():execute("hud_crosshair 1")
+	wait(1000)
+	local part = (portal_mod.setting("autotest") or ""):match(":(.+)$")
+	trace("part %s, E70 %s, dual_aim on %s", tostring(part), tostring(level.dual_aim_set ~= nil),
+		tostring(level.dual_aim_on and level.dual_aim_on()))
+	local res = {}
+	if not part or part == "pistols" then
+		res[#res + 1] = "pistols " .. (duel("pistols", "wpn_desert_eagle", "ammo_11.43x23_fmj", 3, false, nil) and "PASS" or "FAIL")
+	end
+	if not part or part == "rifles" then
+		res[#res + 1] = "rifles " .. (duel("rifles", "wpn_ak74", "ammo_5.45x39_fmj", 4, true, 800) and "PASS" or "FAIL")
+	end
+	if part == "mark" then
+		res[#res + 1] = "mark " .. (mark_part() and "PASS" or "FAIL")
+	end
+	if part == "honest" then
+		res[#res + 1] = "honest " .. (honest_part() and "PASS" or "FAIL")
+	end
+	if part == "tp" then
+		res[#res + 1] = "tp " .. (tp_part() and "PASS" or "FAIL")
+	end
+	local all = #res > 0
+	for _, r in ipairs(res) do
+		if r:find("FAIL") then
+			all = false
+		end
+	end
+	st.verdict = (all and "PASS" or "FAIL") .. " " .. table.concat(res, ", ")
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { t = now + 1000 }
+		portal_mod.trace("AUTOTEST armed (dualaim) level " .. level.name())
+		return
+	end
+	if st.done or now < st.t then
+		return
+	end
+	if st.each then
+		pcall(st.each)
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT " .. (st.verdict or "DONE") .. " (dualaim)")
+		end
+		portal_mod.finish_autotest()
+	end
+end

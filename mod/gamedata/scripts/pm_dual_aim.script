@@ -1,0 +1,617 @@
+-- portal-mod: dual wield split targeting (engine E70; the T-800 series, 2026-11-26). With a gun in each hand (pm_dual,
+-- engine E26/E27: the gun in hand drawn again mirrored) the right gun shoots where the crosshair is and the left gun
+-- keeps a target of its own:
+--   - by itself the nearest enemy in sight that is not under the crosshair (and not the right gun's), within the arc a
+--     left arm has (65 deg out to the left, 22 in across the body, 40 up, 38 down, from the view) and MAX_DIST;
+--   - or one the player marks: MARK_KEY (the middle mouse button) on the enemy under the crosshair (again: let go);
+--   - or one the bot sets (set_left_target).
+-- Honest: only in sight - a ray from the eyes to its chest, head or pelvis through the level's static geometry, never
+-- through a wall. The lock drops when the target dies, has been out of sight HIDE_MS, out of the arc OUT_MS or beyond
+-- MAX_DIST; then the next is picked. One picked by itself also gives way when the crosshair has been on it a while and
+-- another enemy is there (the right gun has it).
+-- The engine (E70) turns the left gun's model at the target and sends the left hand's rounds there, with the weapon's
+-- own spread and recoil. Firing stays on the trigger: pistols in turn (right round at the crosshair, left round at the
+-- left target), a rifle held both barrels at once (a round at each). Not a turret that fires by itself: on video the
+-- two muzzles going together at two men reads as one machine splitting its fire, the shots come when the scene wants
+-- them, and the shared magazine is not spent on whatever wanders into the arc.
+-- The HUD: a red bracket round each gun's target in the machine's style, the gun (П right, Л left) at its corner and
+-- the distance under it; the left one closes in from wide as its gun swings onto the target, blinks while the barrel is
+-- still off (more than SETTLED_DEG) and says МЕТКА when it was marked.
+-- My Mods switch "dual_aim" (pm_dual itself stays under "t800_armor"). Logs "DUALAIM" lines.
+-- The bot's API: set_left_target(id), clear_left_target(hold_ms), set_auto(on), get_targets(), left_target(),
+-- right_target(), is_active() (README "Dual wield split targeting").
+
+local MAX_DIST = 75
+local ARC = { out = 65, inn = 22, up = 40, down = 38 }  -- degrees, world angles from the view (the engine's arc)
+local CROSS_DEG = 4.5          -- this close to the crosshair: under it (the right gun's)
+local RIGHT_CONE = 2.5         -- the right gun's target: what the crosshair ray hits, else an enemy this close to it
+local RIGHT_KEEP_DEG = 12      -- and kept while he is this close and in sight (the kick, his own moves), at most
+local RIGHT_HOLD_MS = 800      -- this long off the crosshair: the left gun never takes the man the right one shoots
+local PICK_MS = 100            -- the lock checked and a target looked for this often
+local HIDE_MS = 400
+local OUT_MS = 900
+local YIELD_MS = 350           -- a target picked by itself under the crosshair this long gives way (if there is another)
+local SETTLED_DEG = 2.0
+local MARK_KEY = DIK_keys.MOUSE_3
+local POINTS = { 0, 1, 2 }     -- the engine's aim points: chest, head, pelvis (tried in this order)
+
+local C_RED = { 255, 255, 40, 28 }
+local C_RED_DIM = { 150, 255, 40, 28 }
+
+local left = nil               -- { id, point, marked, by, t0, lost_t, out_t, under_t, dist }
+local right = nil              -- { id, t0, seen }
+local auto = true
+local hold_until = 0
+local next_pick = 0
+local was_on = nil
+local switch_pushed = nil
+local ui = nil
+local cands = {}
+
+local function trace(fmt, ...)
+	portal_mod.trace("DUALAIM " .. string.format(fmt, ...))
+end
+
+local function has_engine()
+	return level.dual_aim_set ~= nil
+end
+
+local function enabled()
+	return not mod_manager or mod_manager.enabled("dual_aim")
+end
+
+-- the switch reaches the engine (E70 keeps its own: read from mod_manager.ltx at a level's first use, set here)
+local function push_switch()
+	local on = enabled()
+	if has_engine() and on ~= switch_pushed then
+		level.dual_aim_switch(on)
+		switch_pushed = on
+	end
+end
+
+local function hostile(o)
+	local a = db.actor
+	if not o or not a or o:id() == a:id() then
+		return false
+	end
+	local ok, res = pcall(function()
+		if IsMonster(o) then
+			return o:alive()
+		end
+		return IsStalker(o) and o:alive() and o:relation(a) == game_object.enemy
+	end)
+	return ok and res
+end
+
+local function scene_camera()
+	return level.cine_cam_on ~= nil and level.cine_cam_on()
+end
+
+-- the eyes: the view's camera; under a scene's camera (E21, the third person: E70b) the robot's own head along its look
+local function camera()
+	local d = device()
+	local cd, cn = vector():set(d.cam_dir), vector():set(d.cam_top)
+	local cp = vector():set(d.cam_pos)
+	if scene_camera() and db.actor then
+		local ac = actor_camera(0)
+		local up = -ac.pitch                           -- (the camera's pitch: + down)
+		cd = vector():set(math.sin(ac.yaw) * math.cos(up), math.sin(up), math.cos(ac.yaw) * math.cos(up))
+		cn = vector():set(0, 1, 0)
+		cn = vector():crossproduct(cd, vector():crossproduct(cn, cd)):normalize()
+		local ok, h = pcall(function() return db.actor:bone_position("bip01_head") end)
+		cp = ok and h and vector():set(h) or vector():set(db.actor:position()):add(vector():set(0, 1.6, 0))
+	end
+	local c = { p = cp, d = cd, n = cn, r = vector():crossproduct(cn, cd) }
+	local t = math.tan(math.rad(d.fov) / 2)
+	c.ky = 384 / t
+	c.kx = (d.height / 2) / t * 1024 / d.width
+	c.wide = math.min(1, (d.height / d.width) / (768 / 1024))
+	return c
+end
+
+-- a point's yaw / pitch from the view (degrees: + right, + up) and its distance
+local function angles(c, p)
+	local w = vector():sub(p, c.p)
+	local dist = w:magnitude()
+	if dist < 0.01 then
+		return 0, 0, 0
+	end
+	local x, y, z = w:dotproduct(c.r), w:dotproduct(c.n), w:dotproduct(c.d)
+	return math.deg(math.atan2(x, z)), math.deg(math.atan2(y, math.sqrt(x * x + z * z))), dist
+end
+
+local function in_arc(yaw, pitch)
+	return yaw >= -ARC.out and yaw <= ARC.inn and pitch >= -ARC.down and pitch <= ARC.up
+end
+
+local function off_center(yaw, pitch)
+	return math.sqrt(yaw * yaw + pitch * pitch)
+end
+
+-- the first of its aim points the eyes see (a ray through the static geometry), or nil
+local function seen_point(c, o, prefer)
+	local order = POINTS
+	if prefer and prefer ~= 0 then
+		order = { prefer, 0, 1, 2 }
+	end
+	for _, k in ipairs(order) do
+		local p = level.dual_aim_point(o:id(), k)
+		local w = vector():sub(p, c.p)
+		local dist = w:magnitude()
+		if dist > 0.3 then
+			w:normalize()
+			local rq = level.ray_query(c.p, w, dist - 0.25, rq_target.rqtStatic, db.actor)
+			if not rq.result then
+				return k, p
+			end
+		end
+	end
+	return nil
+end
+
+local function obj(id)
+	return id and level.object_by_id(id)
+end
+
+local function set_engine(id, point)
+	if has_engine() then
+		if id then
+			level.dual_aim_set(id, point or 0)
+		else
+			level.dual_aim_clear()
+		end
+	end
+end
+
+local function drop(why)
+	if left then
+		local o = obj(left.id)
+		trace("left lets go of %s (%s) after %.1f s", o and o:name() or tostring(left.id), why, (time_global() - left.t0) / 1000)
+	end
+	left = nil
+	set_engine(nil)
+end
+
+local function lock(o, point, marked, by)
+	local c = camera()
+	local yaw, pitch, dist = angles(c, level.dual_aim_point(o:id(), point))
+	left = { id = o:id(), point = point, marked = marked, by = by, t0 = time_global(), dist = dist }
+	set_engine(o:id(), point)
+	trace("left locks %s id %d (%s) %.1f m, yaw %.1f pitch %.1f, %s", o:name(), o:id(), by, dist, yaw, pitch,
+		({ [0] = "chest", "head", "pelvis" })[point] or "?")
+end
+
+-- every enemy within MAX_DIST with its angles from the view
+local function scan(c)
+	cands = {}
+	level.iterate_nearest(c.p, MAX_DIST, function(o)
+		if hostile(o) then
+			local yaw, pitch, dist = angles(c, level.dual_aim_point(o:id(), 0))
+			cands[#cands + 1] = { o = o, yaw = yaw, pitch = pitch, dist = dist }
+		end
+		return false
+	end)
+	table.sort(cands, function(x, y) return x.dist < y.dist end)
+end
+
+-- the right gun's target: the enemy the crosshair ray hits, else the one nearest the crosshair within RIGHT_CONE in sight
+local function find_right(c)
+	local o = level.get_target_obj and level.get_target_obj()
+	if o and hostile(o) then
+		return o
+	end
+	local best, bd
+	for _, e in ipairs(cands) do
+		local off = off_center(e.yaw, e.pitch)
+		if off <= RIGHT_CONE and (not bd or off < bd) and e.o:alive() and seen_point(c, e.o) then
+			best, bd = e.o, off
+		end
+	end
+	return best
+end
+
+local function cand_of(id)
+	for _, e in ipairs(cands) do
+		if e.o:id() == id then
+			return e
+		end
+	end
+	return nil
+end
+
+local function pick(c, right_id)
+	for _, e in ipairs(cands) do                    -- (nearest first)
+		if e.o:id() ~= right_id and e.o:alive() and in_arc(e.yaw, e.pitch) and off_center(e.yaw, e.pitch) > CROSS_DEG then
+			local k = seen_point(c, e.o)
+			if k then
+				return e.o, k
+			end
+		end
+	end
+	return nil
+end
+
+local function other_candidate(c, except_a, except_b)
+	for _, e in ipairs(cands) do
+		local id = e.o:id()
+		if id ~= except_a and id ~= except_b and e.o:alive() and in_arc(e.yaw, e.pitch)
+			and off_center(e.yaw, e.pitch) > CROSS_DEG and seen_point(c, e.o) then
+			return true
+		end
+	end
+	return false
+end
+
+local function check_lock(c, now)
+	if not left then
+		return
+	end
+	local o = obj(left.id)
+	if not o or not o:alive() then
+		drop(o and "dead" or "gone")
+		return
+	end
+	local k = seen_point(c, o, left.point)
+	if not k then
+		left.lost_t = left.lost_t or now
+		if now - left.lost_t >= HIDE_MS then
+			drop("out of sight")
+			return
+		end
+	else
+		left.lost_t = nil
+		if k ~= left.point then
+			left.point = k
+			set_engine(left.id, k)
+		end
+	end
+	local yaw, pitch, dist = angles(c, level.dual_aim_point(left.id, left.point))
+	left.dist = dist
+	if dist > MAX_DIST + 10 then
+		drop("too far")
+		return
+	end
+	if not in_arc(yaw, pitch) then
+		left.out_t = left.out_t or now
+		if now - left.out_t >= OUT_MS then
+			drop("out of the arc")
+			return
+		end
+	else
+		left.out_t = nil
+	end
+	if not left.marked then
+		local under = (right and right.id == left.id) or off_center(yaw, pitch) <= CROSS_DEG
+		if under then
+			left.under_t = left.under_t or now
+			if now - left.under_t >= YIELD_MS and other_candidate(c, left.id, right and right.id) then
+				drop("under the crosshair: the right gun has it")
+			end
+		else
+			left.under_t = nil
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------------- the HUD
+local function new_static(parent, tex)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(0, 0, 4, 4)
+	if tex then
+		s:InitTexture(tex)
+		s:SetStretchTexture(true)
+	end
+	parent:AttachChild(s)
+	s:Show(false)
+	return s
+end
+
+local function new_text(parent, align)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(0, 0, 120, 16)
+	s:SetFont(GetFontLetterica16Russian())
+	s:SetTextAlign(align or 0)
+	s:SetTextColor(C_RED[1], C_RED[2], C_RED[3], C_RED[4])
+	parent:AttachChild(s)
+	s:Show(false)
+	return s
+end
+
+local function new_marker(w)
+	local m = { bars = {} }
+	for i = 1, 8 do
+		m.bars[i] = new_static(w, "portal_mod\\pm_white")
+	end
+	m.tag = new_text(w, 0)
+	m.dist = new_text(w, 2)
+	return m
+end
+
+local function open_ui()
+	if ui then
+		return
+	end
+	local w = CUIWindow()
+	w:Init(0, 0, 1024, 768)
+	ui = { wnd = w, right = new_marker(w), left = new_marker(w) }
+	get_hud():AddDialogToRender(w)
+	trace("HUD on")
+end
+
+local function close_ui()
+	if not ui then
+		return
+	end
+	pcall(function() get_hud():RemoveDialogToRender(ui.wnd) end)
+	ui = nil
+	trace("HUD off")
+end
+
+local function hide_marker(m)
+	for _, b in ipairs(m.bars) do
+		b:Show(false)
+	end
+	m.tag:Show(false)
+	m.dist:Show(false)
+end
+
+local function project(c, p)
+	local w = vector():sub(p, c.p)
+	local z = w:dotproduct(c.d)
+	if z < 0.2 then
+		return nil
+	end
+	return 512 + w:dotproduct(c.r) / z * c.kx, 384 - w:dotproduct(c.n) / z * c.ky
+end
+
+-- the bracket round o: four corners, the gun's tag at the top left, the distance under it; grow > 1 widens it
+local function draw_marker(c, m, o, tag, dist, grow, color)
+	local head = level.dual_aim_point(o:id(), 1)   -- (the engine's: a mutant's skeleton may have no bip01_head)
+	local feet = o:position()
+	local chest = level.dual_aim_point(o:id(), 0)
+	local top = vector():set(head):add(vector():set(0, 0.22, 0))
+	local xt, yt = project(c, top)
+	local xb, yb = project(c, feet)
+	local xc, yc = project(c, chest)
+	if not (xt and xb and xc) then
+		hide_marker(m)
+		return
+	end
+	local h = math.max(math.abs(yb - yt), 18)
+	local wdt = math.max(h * 0.46, math.abs(xt - xb) * 1.25, 14 * c.wide)
+	local cx, cy = xc, (yt + yb) / 2
+	h, wdt = h * grow, wdt * grow
+	local x0, y0 = cx - wdt / 2, cy - h / 2
+	local lx, ly = math.max(wdt * 0.28, 5), math.max(h * 0.2, 5)
+	local th, tv = 2, 2 * c.wide
+	local col = GetARGB(color[1], color[2], color[3], color[4])
+	local rects = {
+		{ x0, y0, lx, th }, { x0, y0, tv, ly },                                -- top left
+		{ x0 + wdt - lx, y0, lx, th }, { x0 + wdt - tv, y0, tv, ly },          -- top right
+		{ x0, y0 + h - th, lx, th }, { x0, y0 + h - ly, tv, ly },              -- bottom left
+		{ x0 + wdt - lx, y0 + h - th, lx, th }, { x0 + wdt - tv, y0 + h - ly, tv, ly }, -- bottom right
+	}
+	for i, r in ipairs(rects) do
+		local b = m.bars[i]
+		b:SetWndPos(r[1], r[2])
+		b:SetWndSize(r[3], r[4])
+		b:SetColor(col)
+		b:Show(true)
+	end
+	m.tag:SetText(tag)
+	m.tag:SetTextColor(color[1], color[2], color[3], color[4])
+	m.tag:SetWndPos(x0, y0 - 17)
+	m.tag:SetWndSize(160, 16)
+	m.tag:Show(true)
+	m.dist:SetText(string.format("%.1f м", dist))
+	m.dist:SetTextColor(color[1], color[2], color[3], color[4])
+	m.dist:SetWndPos(cx - 60, y0 + h + 2)
+	m.dist:SetWndSize(120, 16)
+	m.dist:Show(true)
+end
+
+local function hud_visible()
+	return get_console():get_bool("hud_draw")
+end
+
+local function draw(c, now)
+	if not ui then
+		return
+	end
+	if not hud_visible() or scene_camera() then          -- (a scene's camera: the brackets are the eyes', not its)
+		hide_marker(ui.right)
+		hide_marker(ui.left)
+		return
+	end
+	local ro = right and obj(right.id)
+	if ro and ro:alive() then
+		local _, _, dist = angles(c, level.dual_aim_point(ro:id(), 0))
+		draw_marker(c, ui.right, ro, "П", dist, 1, C_RED)
+	else
+		hide_marker(ui.right)
+	end
+	local lo = left and obj(left.id)
+	if lo and lo:alive() then
+		local err = has_engine() and level.dual_aim_error() or 0
+		local age = (now - left.t0) / 1000
+		local grow = 1 + 0.8 * math.max(0, 1 - age / 0.25)        -- closes in over a quarter second
+		local settled = err >= 0 and err <= SETTLED_DEG
+		local color = C_RED
+		if not settled and math.floor(now / 70) % 2 == 1 then
+			color = C_RED_DIM
+		end
+		local tag = left.marked and "Л  МЕТКА" or "Л"
+		draw_marker(c, ui.left, lo, tag, left.dist or 0, grow, color)
+	else
+		hide_marker(ui.left)
+	end
+end
+
+------------------------------------------------------------------------------------------------------------- update
+function is_active()
+	local a = db.actor
+	return has_engine() and enabled() and a ~= nil and a:alive() and pm_dual.is_on() and not a:is_talking()
+end
+
+-- pm_dual.update() calls this each frame
+function update()
+	if not db.actor then
+		return
+	end
+	push_switch()
+	local on = is_active()
+	if on ~= was_on then
+		was_on = on
+		trace("%s (two guns %s, My Mods %s, engine E70 %s)", on and "active" or "idle", tostring(pm_dual.is_on()),
+			tostring(enabled()), tostring(has_engine()))
+		if not on then
+			drop("idle")
+			right = nil
+			close_ui()
+		else
+			open_ui()
+		end
+	end
+	if not on then
+		return
+	end
+	local now = time_global()
+	local c = camera()
+	if now >= next_pick then
+		next_pick = now + PICK_MS
+		scan(c)
+		local ro = find_right(c)
+		if ro then
+			if not right or right.id ~= ro:id() then
+				right = { id = ro:id(), t0 = now }
+			end
+			right.seen = now
+		elseif right then
+			local e = cand_of(right.id)
+			if not (e and e.o:alive() and now - right.seen <= RIGHT_HOLD_MS and off_center(e.yaw, e.pitch) <= RIGHT_KEEP_DEG
+				and seen_point(c, e.o)) then
+				right = nil
+			end
+		end
+		check_lock(c, now)
+		if not left and auto and now >= hold_until then
+			local o, k = pick(c, right and right.id)
+			if o then
+				lock(o, k, false, "auto")
+			end
+		end
+	end
+	draw(c, now)
+end
+
+-- MARK_KEY: the left gun takes the enemy under the crosshair (on the one it has marked already: lets go of it)
+function on_key_press(dik, bind)
+	if dik ~= MARK_KEY or not is_active() then
+		return
+	end
+	local c = camera()
+	scan(c)
+	local o = find_right(c)
+	if not o then
+		local best, bd
+		for _, e in ipairs(cands) do                  -- (a man a little off the crosshair: within 6 deg)
+			local off = off_center(e.yaw, e.pitch)
+			if off <= 6 and (not bd or off < bd) and seen_point(c, e.o) then
+				best, bd = e.o, off
+			end
+		end
+		o = best
+	end
+	if not o then
+		trace("mark: no enemy in sight under the crosshair")
+		return
+	end
+	if left and left.id == o:id() and left.marked then
+		drop("unmarked")
+		hold_until = time_global() + 600
+		return
+	end
+	local k = seen_point(c, o)
+	if k then
+		lock(o, k, true, "marked")
+	end
+end
+
+function reset()
+	left, right, cands = nil, nil, {}
+	hold_until, next_pick, was_on, switch_pushed = 0, 0, nil, nil
+	close_ui()
+	if has_engine() then
+		level.dual_aim_clear()
+	end
+end
+
+-- pm_dual's victims' callback: a rifle held with a left target fires a real second round (E70), no doubled hit
+function split_now()
+	return left ~= nil and is_active()
+end
+
+------------------------------------------------------------------------------------------------------------- bot API
+-- the left gun locks this NPC (honest: false if it is not a living enemy in sight within the arc and MAX_DIST)
+function set_left_target(id)
+	if not is_active() then
+		return false
+	end
+	local o = obj(id)
+	if not hostile(o) then
+		return false
+	end
+	local c = camera()
+	local k, p = seen_point(c, o)
+	if not k then
+		return false
+	end
+	local yaw, pitch, dist = angles(c, p)
+	if not in_arc(yaw, pitch) or dist > MAX_DIST then
+		return false
+	end
+	lock(o, k, true, "bot")
+	return true
+end
+
+-- the left gun lets go; it picks by itself again after hold_ms (nil: 0; with set_auto(false) it waits for a target)
+function clear_left_target(hold_ms)
+	drop("cleared")
+	hold_until = time_global() + (hold_ms or 0)
+end
+
+-- whether the left gun picks targets by itself (on by default)
+function set_auto(on)
+	auto = on and true or false
+	trace("auto %s", tostring(auto))
+end
+
+function left_target()
+	local o = left and obj(left.id)
+	return (o and o:alive()) and left.id or nil
+end
+
+function right_target()
+	local o = right and obj(right.id)
+	return (o and o:alive()) and right.id or nil
+end
+
+-- (the lab's log) how an NPC stands to the crosshair: yaw / pitch / distance to its chest, what it is to this script
+function debug_target(id)
+	local o = obj(id)
+	if not o then
+		return "gone"
+	end
+	local c = camera()
+	local yaw, pitch, dist = angles(c, level.dual_aim_point(id, 0))
+	local t = level.get_target_obj and level.get_target_obj()
+	return string.format("yaw %.1f pitch %.1f dist %.1f seen %s hostile %s under the crosshair %s", yaw, pitch, dist,
+		tostring(seen_point(c, o)), tostring(hostile(o)), t and tostring(t:id()) or "nothing")
+end
+
+-- the right gun's target (the crosshair's), the left gun's: NPC ids or nil
+function get_targets()
+	return right_target(), left_target()
+end

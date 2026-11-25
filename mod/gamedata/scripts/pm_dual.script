@@ -109,7 +109,8 @@ end
 
 -- the victims' callback: the robot's hits with two rifles at once go in doubled (pistols in turn: one bullet a shot)
 function on_npc_before_hit(h)
-	if on and mode == "both" and h.weapon_id == wpn_id and db.actor and h.who_id == db.actor:id() then
+	if on and mode == "both" and h.weapon_id == wpn_id and db.actor and h.who_id == db.actor:id()
+		and not (pm_dual_aim and pm_dual_aim.split_now()) then -- (E70: with a left target each barrel fires its own round)
 		h.power = h.power * 2
 		h.impulse = h.impulse * 1.5
 	end
@@ -146,6 +147,9 @@ end
 
 -- (portal_mod's key callbacks: the press comes before the weapon sees it, so a tap's shot is already "in turn")
 function on_key_press(dik, bind)
+	if pm_dual_aim then
+		pm_dual_aim.on_key_press(dik, bind) -- E70: the middle mouse button marks the left gun's target
+	end
 	if on and kind == "both" and bind == key_bindings.kWPN_FIRE then
 		fire_down = time_global()
 		set_mode("alt", "trigger down")
@@ -167,6 +171,9 @@ function update()
 	local a = db.actor
 	if not a or not level.hud_dual then
 		return
+	end
+	if pm_dual_aim then
+		pm_dual_aim.update() -- E70: the left gun's own target, the HUD's brackets (each frame)
 	end
 	local now = time_global()
 	if on and kind == "both" and fire_down and mode ~= "both" and now - fire_down >= HOLD_MS then
@@ -194,6 +201,9 @@ end
 
 function reset()
 	on, wpn_id, mode, kind, fire_down = false, nil, nil, nil, nil
+	if pm_dual_aim then
+		pm_dual_aim.reset()
+	end
 	base_mag = {}
 	next_scan = 0
 	next_check = 0
