@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="windows-1251" ?>
-<!-- My Mods window (scripts\mod_manager.script), styled like the options window (ui_mm_opt.xml). -->
+<!-- My Mods window (scripts\mod_manager.script), styled like the options window (ui_mm_opt.xml). Nine rows, 41 px apart:
+     a mod's switch and title, under it one line of what it does. -->
 <window>
 	<background x="0" y="0" width="1024" height="768">
 		<texture>ui\ui_static_mm_back_03</texture>
@@ -12,33 +13,68 @@
 			<text font="graffiti22" r="215" g="195" b="170">My Mods</text>
 		</caption>
 
-		<mod_1 x="55" y="68" width="440" height="21">
+		<mod_1 x="55" y="50" width="450" height="20">
 			<text font="letterica16" r="215" g="195" b="170">mod</text>
 		</mod_1>
-		<desc_1 x="80" y="91" width="420" height="48" complex_mode="1">
+		<desc_1 x="80" y="69" width="450" height="18">
 			<text font="letterica16" r="150" g="140" b="130"/>
 		</desc_1>
 
-		<mod_2 x="55" y="150" width="440" height="21">
+		<mod_2 x="55" y="91" width="450" height="20">
 			<text font="letterica16" r="215" g="195" b="170">mod</text>
 		</mod_2>
-		<desc_2 x="80" y="173" width="420" height="48" complex_mode="1">
+		<desc_2 x="80" y="110" width="450" height="18">
 			<text font="letterica16" r="150" g="140" b="130"/>
 		</desc_2>
 
-		<mod_3 x="55" y="232" width="440" height="21">
+		<mod_3 x="55" y="132" width="450" height="20">
 			<text font="letterica16" r="215" g="195" b="170">mod</text>
 		</mod_3>
-		<desc_3 x="80" y="255" width="420" height="48" complex_mode="1">
+		<desc_3 x="80" y="151" width="450" height="18">
 			<text font="letterica16" r="150" g="140" b="130"/>
 		</desc_3>
 
-		<mod_4 x="55" y="314" width="440" height="21">
+		<mod_4 x="55" y="173" width="450" height="20">
 			<text font="letterica16" r="215" g="195" b="170">mod</text>
 		</mod_4>
-		<desc_4 x="80" y="337" width="420" height="48" complex_mode="1">
+		<desc_4 x="80" y="192" width="450" height="18">
 			<text font="letterica16" r="150" g="140" b="130"/>
 		</desc_4>
+
+		<mod_5 x="55" y="214" width="450" height="20">
+			<text font="letterica16" r="215" g="195" b="170">mod</text>
+		</mod_5>
+		<desc_5 x="80" y="233" width="450" height="18">
+			<text font="letterica16" r="150" g="140" b="130"/>
+		</desc_5>
+
+		<mod_6 x="55" y="255" width="450" height="20">
+			<text font="letterica16" r="215" g="195" b="170">mod</text>
+		</mod_6>
+		<desc_6 x="80" y="274" width="450" height="18">
+			<text font="letterica16" r="150" g="140" b="130"/>
+		</desc_6>
+
+		<mod_7 x="55" y="296" width="450" height="20">
+			<text font="letterica16" r="215" g="195" b="170">mod</text>
+		</mod_7>
+		<desc_7 x="80" y="315" width="450" height="18">
+			<text font="letterica16" r="150" g="140" b="130"/>
+		</desc_7>
+
+		<mod_8 x="55" y="337" width="450" height="20">
+			<text font="letterica16" r="215" g="195" b="170">mod</text>
+		</mod_8>
+		<desc_8 x="80" y="356" width="450" height="18">
+			<text font="letterica16" r="150" g="140" b="130"/>
+		</desc_8>
+
+		<mod_9 x="55" y="378" width="450" height="20">
+			<text font="letterica16" r="215" g="195" b="170">mod</text>
+		</mod_9>
+		<desc_9 x="80" y="397" width="450" height="18">
+			<text font="letterica16" r="150" g="140" b="130"/>
+		</desc_9>
 
 		<btn_accept x="219" y="429" width="157" height="48">
 			<text font="graffiti19" align="c">ui_mm_apply</text>

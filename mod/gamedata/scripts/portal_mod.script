@@ -65,6 +65,9 @@ function on_actor_reinit(binder)
 	pm_armor.reset()
 	pm_drone.reset()
 	pm_heli.reset()
+	if mod_manager then
+		mod_manager.push_engine() -- My Mods: the engine's side of the switches (E55)
+	end
 	-- a new game or a loaded save starts with no portals; the engine must not keep the ones from before
 	if level.portal_clear then
 		level.portal_clear(0)

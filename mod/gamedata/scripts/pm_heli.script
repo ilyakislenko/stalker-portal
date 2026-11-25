@@ -563,8 +563,9 @@ local function hud_data(o, h, now)
 end
 
 ---------------------------------------------------------------------------------------------------- the backpack
--- the radio left the backpack: used (destroyed) -> the call; dropped -> it lies there
-local function watch_backpack(now)
+-- the radio left the backpack: used (destroyed) -> the call; dropped -> it lies there. Switched off in My Mods (off):
+-- "Use" calls nothing, the radio it took is given back
+local function watch_backpack(now, off)
 	local item = db.actor:object(SECTION)
 	if item then
 		st.item_id = item:id()
@@ -580,7 +581,10 @@ local function watch_backpack(now)
 	end
 	local o = level.object_by_id(st.item_id)
 	st.item_id, st.item_gone = nil, nil
-	if not o then
+	if not o and off then
+		give_radio()
+		trace("the radio used while switched off: given back")
+	elseif not o then
 		trace("the radio used")
 		radio_used()
 	end
@@ -636,13 +640,18 @@ function update()
 		load_state()
 	end
 	local now = time_global()
+	local on = enabled()
 	issue_once()
-	if enabled() then
-		watch_backpack(now)
+	watch_backpack(now, not on)
+	if on then
+		call_step(now)
+	elseif st.call then -- My Mods: switched off; the Mi-24 on its way stays where it is (the radio finds it again)
+		trace("call %d dropped: switched off in My Mods", st.call.id)
+		st.call = nil
 	end
-	call_step(now)
 
-	-- in / out (the engine's attach / detach, read from the actor's holder)
+	-- in / out (the engine's attach / detach, read from the actor's holder; switched off, the engine puts the pilot out:
+	-- E55, and the display shuts here)
 	local holder = a:get_holder()
 	local hid = holder and heli_of(holder) and holder:id() or nil
 	if hid ~= st.flown then
@@ -653,7 +662,7 @@ function update()
 			on_attach(holder)
 		end
 	end
-	if st.flown then
+	if st.flown and on then
 		local o = level.object_by_id(st.flown)
 		local h = heli_of(o)
 		if h then
@@ -690,7 +699,9 @@ function update()
 							h:set_pilot_parked(true)
 							trace("%s parked again", k)
 						end
-						rearm(k, h, true, now)
+						if on then
+							rearm(k, h, true, now)
+						end
 					end
 				elseif not alife():object(tonumber(id)) then
 					st.parked[k] = nil

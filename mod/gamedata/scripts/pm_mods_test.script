@@ -1,18 +1,70 @@
--- Lab scenario "mods": the My Mods window (mod_manager.script). Opens it over the game, switches the portal gun and
--- the boots off, applies, checks that the open portals closed and the switches reached the settings file, then
--- switches everything back on. Logs "MODSTEST" lines.
+-- Lab scenario "mods": the My Mods window (mod_manager.script) and what each switch stops. Save t800_rosd (the Wild
+-- Territory: the construction site's destruction is loaded there, rostok_helicopter always online, under the ground).
+--   window   two portals open; the window over the game, every row as it is (a frame), the portal gun, the boots,
+--            the drone, the cars, the Mi-24, the replay and the destruction unticked (a frame), Apply;
+--   off      the portals closed, the file and the engine's switches (E55) off; then nothing of them acts: B launches
+--            no drone and a drone item "used" (gone from the backpack) comes back, a Niva in front lets nobody in
+--            (level.pm_use_holder), nor does the Mi-24, the replay's ring stays empty and Insert records nothing, chips
+--            and a blast at the construction site do nothing;
+--   save     saved as "pm_mods_test" with all of that off and loaded (the scenario goes on from the actor's pstor):
+--            still off in the file, in the scripts and in the engine;
+--   wheel    (in "on", after the Niva) saved as "pm_mods_test_car" at the Niva's wheel, the cars switched off, loaded:
+--            the load seats the player and the engine puts him out (its check each frame), the dashboard shut;
+--   on       one at a time, each back on and working: the drone launches (and switched off in the air it is back in
+--            the backpack at once), the Niva takes the player (switched off with him at the wheel: out, the dashboard
+--            shut), the Mi-24 hovering 6 m up takes him (switched off: out onto the ground beside it, the display
+--            shut), the ring records and Insert starts a take, chips fly and the blast breaks pieces (switched off
+--            while they fall, they go on falling and nothing more gives way); the portal gun and the boots back on.
+-- Logs "MODSTEST" lines, "mark <name> t=<ms>" for the frames.
 
 local st = nil
+local SAVE = "pm_mods_test"
+local SAVE_CAR = "pm_mods_test_car" -- saved at the Niva's wheel
+local PSTOR = "pm_mods_test" -- "<stage> <car id> <heli id> <results>" while the scenario reloads a save
+local NEW = { "drone", "vehicles", "heli", "replay", "destruct" }
+local ENGINE = { "heli", "vehicles", "replay", "destruct" }
+local TESTED = { "portal_gun", "long_fall_boots", "drone", "vehicles", "heli", "replay", "destruct" } -- (T-800, AI Bot: as they are)
+local DOWN = vector():set(0, -1, 0)
 
-local function go(stage, wait_ms)
-	st.stage = stage
-	st.t = time_global() + (wait_ms or 0)
+local function v3(x, y, z)
+	return vector():set(x, y, z)
 end
 
-local function report(verdict)
-	portal_mod.trace("AUTOTEST RESULT " .. verdict)
-	go("done")
-	portal_mod.finish_autotest()
+local function vs(p)
+	return p and string.format("(%.2f, %.2f, %.2f)", p.x, p.y, p.z) or "nil"
+end
+
+local function trace(fmt, ...)
+	portal_mod.trace("MODSTEST " .. string.format(fmt, ...))
+end
+
+local function mark(name)
+	trace("mark %s t=%d", name, time_global())
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return cond()
+end
+
+local function press(dik)
+	level.send_event_key_press(dik)
+	coroutine.yield()
+	level.send_event_key_release(dik)
+	coroutine.yield()
 end
 
 local function settings_text()
@@ -25,65 +77,486 @@ local function settings_text()
 	return (t:gsub("\r?\n", " | "))
 end
 
+local function ground_y(p, up)
+	local top = v3(p.x, p.y + (up or 1), p.z)
+	local rq = level.ray_query(top, DOWN, 300, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+-- level.destruct_info()'s field as a number
+local function dinfo(key)
+	return tonumber(string.match(level.destruct_info(), key .. "=(%d+)")) or -1
+end
+
+local function ring_samples()
+	return tonumber(string.match(level.replay_info(), "samples=(%d+)")) or -1
+end
+
+local function engine_flags()
+	local t = {}
+	for _, n in ipairs(ENGINE) do
+		table.insert(t, n .. "=" .. tostring(level.pm_feature(n)))
+	end
+	return table.concat(t, " ")
+end
+
+local function all_engine(on)
+	for _, n in ipairs(ENGINE) do
+		if level.pm_feature(n) ~= on then
+			return false
+		end
+	end
+	return true
+end
+
+local function holder_id()
+	local h = db.actor:get_holder()
+	return h and h:id() or nil
+end
+
+local function heli_obj()
+	local se = alife():object("rostok_helicopter")
+	return se and level.object_by_id(se.id) or nil
+end
+
+-- a point in front of the player at chest height on whatever the view meets within 6 m (else 3 m out)
+local function chip_point()
+	local eye = device().cam_pos
+	local dir = device().cam_dir
+	local rq = level.ray_query(eye, dir, 6, rq_target.rqtStatic, db.actor)
+	local r = rq.result and rq.range - 0.05 or 3
+	return vector():set(eye):add(vector():set(dir):mul(r)), vector():set(dir):invert()
+end
+
+-- an intact piece of the building at least min_y up (the blast's target)
+local function intact_piece(min_y)
+	local n = dinfo("pieces")
+	for id = 0, n - 1 do
+		if level.destruct_piece_state(id) == 0 then
+			local p = level.destruct_piece_pos(id)
+			if p.y > (min_y or 1.5) then
+				return id, p
+			end
+		end
+	end
+end
+
+-- the falling pieces (state 1): id -> where it is now; nil if none
+local function falling_pieces()
+	local t, any = {}, false
+	for id = 0, dinfo("pieces") - 1 do
+		if level.destruct_piece_state(id) == 1 then
+			t[id] = vector():set(level.destruct_piece_pos(id))
+			any = true
+		end
+	end
+	return any and t or nil
+end
+
+-- the drone item "used": gone from the backpack (what "Use" does to it), not dropped
+local function use_item(section)
+	local item = db.actor:object(section)
+	local se = item and alife():object(item:id())
+	if se then
+		alife():release(se, true)
+		return true
+	end
+	return false
+end
+
+-- what the scenario carries over a load (the actor's pstor)
+local function pack(stage, car_id, heli_id, res)
+	local t = {}
+	for k, v in pairs(res) do
+		table.insert(t, k .. "=" .. tostring(v))
+	end
+	table.sort(t)
+	return string.format("%s %d %d %s", stage, car_id or 0, heli_id or 0, table.concat(t, ","))
+end
+
+local function unpack_saved(saved)
+	local stage, car_id, heli_id, rest = string.match(saved, "^(%a+) (%d+) (%d+) ?(.*)$")
+	local res = {}
+	for k, v in string.gmatch(rest or "", "([%w_]+)=(%a+)") do
+		res[k] = v == "true"
+	end
+	return stage, tonumber(car_id), tonumber(heli_id), res
+end
+
+-- the window: rows as they are (a frame), the switches in `ids` unticked (a frame), Apply
+local function window(ids)
+	local dlg = mod_manager.mods_dialog(nil)
+	level.start_stop_menu(dlg, true)
+	local rows = {}
+	for _, row in ipairs(dlg.rows) do
+		table.insert(rows, string.format("%s=%s", row.mod.id, tostring(row.check:GetCheck())))
+	end
+	trace("window open, %d rows: %s", #dlg.rows, table.concat(rows, ", "))
+	mark("window_on")
+	wait(3500)
+	local untick = {}
+	for _, id in ipairs(ids) do
+		untick[id] = true
+	end
+	for _, row in ipairs(dlg.rows) do
+		if untick[row.mod.id] then
+			row.check:SetCheck(false)
+		end
+	end
+	mark("window_off")
+	wait(3000)
+	dlg:on_accept()
+	wait(500)
+	return #dlg.rows
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- before the save: everything new off through the window, each checked dead
+local function run()
+	local res = {}
+	local a = db.actor
+	wait(4000)
+	if not level.pm_feature_set then
+		return "FAIL the engine has no E55 (level.pm_feature_set)"
+	end
+	for _, id in ipairs(TESTED) do
+		mod_manager.set_enabled(id, true)
+	end
+	trace("start at %s on %s; engine %s; destruct %s", vs(a:position()), level.name(), engine_flags(), level.destruct_info())
+	if not a:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION) -- (an autotest gets no drone of its own)
+	end
+	-- two portals in front of the player
+	local dir = device().cam_dir
+	dir = v3(dir.x, 0, dir.z):normalize()
+	local p = a:position()
+	local up = v3(0, 1, 0)
+	pm_portals.place(1, v3(p.x + dir.x * 4 - dir.z * 1.5, p.y + 1.1, p.z + dir.z * 4 + dir.x * 1.5), vector():set(dir):invert(), up)
+	pm_portals.place(2, v3(p.x + dir.x * 4 + dir.z * 1.5, p.y + 1.1, p.z + dir.z * 4 - dir.x * 1.5), vector():set(dir):invert(), up)
+	wait(2000)
+
+	local ids = TESTED
+	local rows = window(ids)
+	res.rows = rows >= 8
+	local off = true
+	for _, id in ipairs(ids) do
+		off = off and not mod_manager.enabled(id)
+	end
+	res.applied = off and pm_portals.portals[1] == nil and pm_portals.portals[2] == nil and all_engine(false)
+	trace("after Apply: switches off %s, portals %s, engine %s; file: %s", tostring(off),
+		(pm_portals.portals[1] or pm_portals.portals[2]) and "still open" or "closed", engine_flags(), settings_text())
+
+	-- the drone: B does nothing; "Use" gives the item back
+	mark("off_checks")
+	press(DIK_keys.DIK_B)
+	wait(800)
+	local d_mode = pm_drone.mode()
+	local used = use_item(pm_drone.SECTION)
+	local back = used and wait_for(function() return a:object(pm_drone.SECTION) ~= nil end, 2000)
+	res.drone_off = d_mode == "pocket" and back
+	trace("drone off: after B mode %s; used from the backpack %s, given back %s", d_mode, tostring(used), tostring(back))
+
+	-- a Niva in front: nobody gets in
+	local se = pm_car.spawn_in_front(6, "pm_car_niva")
+	local car_id = se and se.id
+	wait_for(function() return car_id and level.object_by_id(car_id) ~= nil end, 3000)
+	wait(1200)
+	local got = level.pm_use_holder(car_id)
+	wait(300)
+	res.car_off = car_id ~= nil and not got and holder_id() == nil
+	trace("vehicles off: Niva %s, pm_use_holder %s, holder %s", tostring(car_id), tostring(got), tostring(holder_id()))
+
+	-- the Mi-24: nobody gets in
+	local heli = heli_obj()
+	local heli_id = heli and heli:id()
+	got = heli_id and level.pm_use_holder(heli_id)
+	wait(300)
+	res.heli_off = heli_id ~= nil and not got and holder_id() == nil
+	trace("heli off: rostok_helicopter %s at %s, pm_use_holder %s, holder %s", tostring(heli_id), vs(heli and heli:position()),
+		tostring(got), tostring(holder_id()))
+
+	-- the replay: the ring empty, Insert records nothing
+	wait(1000)
+	local s0 = ring_samples()
+	press(DIK_keys.DIK_INSERT)
+	wait(500)
+	local rec = level.replay_recording()
+	res.replay_off = s0 == 0 and not rec
+	trace("replay off: ring samples %d, recording after Insert %s; %s", s0, tostring(rec), level.replay_info())
+
+	-- the destruction: chips and a blast do nothing
+	local loaded = dinfo("loaded") == 1
+	local c0 = dinfo("chips")
+	local cp, cn = chip_point()
+	level.destruct_chips(cp, cn, 20)
+	local c1 = dinfo("chips")
+	local pid, pp = intact_piece()
+	local i0 = dinfo("intact")
+	if pp then
+		level.destruct_explode(pp, 4, 6)
+	end
+	wait(1500)
+	local i1 = dinfo("intact")
+	res.destruct_off = loaded and pid ~= nil and c1 == c0 and i1 == i0
+	trace("destruct off: loaded %s, chips %d -> %d at %s; piece %s at %s, intact %d -> %d", tostring(loaded), c0, c1, vs(cp),
+		tostring(pid), vs(pp), i0, i1)
+
+	-- saved with all of it off, loaded
+	local packed = pack("main", car_id, heli_id, res)
+	xr_logic.pstor_store(a, PSTOR, packed)
+	wait(500)
+	trace("saving as %s: %s", SAVE, packed)
+	get_console():execute("save " .. SAVE)
+	wait(2000)
+	mark("load")
+	get_console():execute("load " .. SAVE)
+	wait(60000)
+	return "FAIL the load did not happen"
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- after the load: still off; then each back on and working
+local function after_load(car_id, heli_id, res)
+	local a = db.actor
+	-- straight after the load (the engine read the file as the level was made)
+	local flags0 = engine_flags()
+	local eng0 = all_engine(false)
+	wait(3000)
+	local off = true
+	for _, id in ipairs(NEW) do
+		off = off and not mod_manager.enabled(id)
+	end
+	res.loaded_off = eng0 and all_engine(false) and off and not mod_manager.enabled("portal_gun")
+	trace("loaded %s: engine at the load %s, now %s; scripts off %s; file: %s", SAVE, flags0, engine_flags(), tostring(off),
+		settings_text())
+	if not a:object(pm_drone.SECTION) then
+		portal_mod.give(pm_drone.SECTION)
+		wait(500)
+	end
+
+	-- the drone: B launches it; switched off in the air it is back in the backpack
+	mark("drone_on")
+	mod_manager.set_enabled("drone", true)
+	wait(300)
+	press(DIK_keys.DIK_B)
+	local flew = wait_for(function() return pm_drone.mode() ~= "pocket" end, 2000)
+	wait(1500)
+	local m1 = pm_drone.mode()
+	mod_manager.set_enabled("drone", false)
+	local stowed = wait_for(function() return pm_drone.mode() == "pocket" and a:object(pm_drone.SECTION) ~= nil end, 1500)
+	mod_manager.set_enabled("drone", true)
+	res.drone_on = flew and stowed
+	trace("drone on: B launched %s (mode %s); switched off in the air: in the backpack %s", tostring(flew), m1, tostring(stowed))
+	wait(500)
+
+	-- the Niva: in; switched off at the wheel: out, the dashboard shut
+	mark("car_on")
+	mod_manager.set_enabled("vehicles", true)
+	wait(300)
+	local car = car_id and level.object_by_id(car_id)
+	local got = car and level.pm_use_holder(car_id)
+	local seated = wait_for(function() return holder_id() == car_id end, 1500)
+	wait(1500)
+	local dash = pm_car_hud.is_open()
+	mod_manager.set_enabled("vehicles", false)
+	local out = wait_for(function() return holder_id() == nil end, 300)
+	wait(500)
+	local dash_shut = not pm_car_hud.is_open()
+	trace("vehicles on: Niva %s, pm_use_holder %s, seated %s, dashboard %s; switched off: out at once %s, dashboard shut %s, player at %s",
+		tostring(car_id), tostring(got), tostring(seated), tostring(dash), tostring(out), tostring(dash_shut), vs(a:position()))
+	mod_manager.set_enabled("vehicles", true)
+	res.car_on = seated and out and dash_shut
+	wait(500)
+
+	-- a game saved at the wheel and loaded with the cars switched off: the load seats the player, the engine puts him out
+	-- (its check each frame, CActor::UpdateCL)
+	mark("car_save")
+	level.pm_use_holder(car_id)
+	res.car_saved_seated = wait_for(function() return holder_id() == car_id end, 1500)
+	wait(800)
+	local packed = pack("car", car_id, heli_id, res)
+	xr_logic.pstor_store(a, PSTOR, packed)
+	trace("saving at the wheel as %s: %s", SAVE_CAR, packed)
+	get_console():execute("save " .. SAVE_CAR)
+	wait(2000)
+	mod_manager.set_enabled("vehicles", false) -- (out now; the load seats him again)
+	wait(500)
+	get_console():execute("load " .. SAVE_CAR)
+	wait(60000)
+	return "FAIL the load at the wheel did not happen"
+end
+
+-- after the load at the wheel: out; then the Mi-24, the replay, the destruction, all back on
+local function after_car_load(car_id, heli_id, res)
+	local a = db.actor
+	local h0 = holder_id()
+	local out = wait_for(function() return holder_id() == nil end, 3000)
+	wait(500)
+	res.car_load_out = out and not level.pm_feature("vehicles") and not pm_car_hud.is_open()
+	trace("loaded %s with the cars off: holder at the first update %s, out %s, dashboard %s, engine vehicles=%s, player at %s",
+		SAVE_CAR, tostring(h0), tostring(out), tostring(pm_car_hud.is_open()), tostring(level.pm_feature("vehicles")),
+		vs(a:position()))
+	mark("car_off_tip") -- (standing at the car, looking into it: no hint under the crosshair while the cars are off)
+	wait(2500)
+	mod_manager.set_enabled("vehicles", true)
+	mark("car_on_tip") -- (the hint back)
+	wait(1500)
+	local got, seated = nil, nil
+
+	-- the Mi-24: brought by its AI to hover 6 m over the open ground 50 m from the save's spot, in; switched off: out
+	-- onto the ground beside it, the display shut
+	mark("heli_on")
+	mod_manager.set_enabled("heli", true)
+	local heli = heli_id and level.object_by_id(heli_id)
+	local h = heli and heli:get_helicopter()
+	if h then
+		local s = db.storage[heli_id]
+		if s then
+			s.active_section = nil
+			s.invulnerable = true
+			s.immortal = true
+		end
+		h:ClearEnemy()
+		h.m_use_rocket_on_attack = false
+		h.m_use_mgun_on_attack = false
+		h:SetfHealth(1)
+		local pad = v3(4.75, 0, 72.76) -- the heli test's pad in this save (open ground)
+		pad.y = ground_y(pad, 5) or 0
+		local dest = v3(pad.x, pad.y + 6, pad.z)
+		h:SetMaxVelocity(30)
+		h:SetDestPosition(dest)
+		h:SetSpeedInDestPoint(0)
+		local came = wait_for(function() return heli:position():distance_to(dest) < 5 and h:GetCurrVelocity() < 2 end, 50000)
+		trace("heli brought: %s, at %s, %.1f m off the hover point, %.1f m/s", tostring(came), vs(heli:position()),
+			heli:position():distance_to(dest), h:GetCurrVelocity())
+		got = level.pm_use_holder(heli_id)
+		seated = wait_for(function() return h:piloted() and holder_id() == heli_id end, 1500)
+		wait(1500)
+		local disp = pm_heli_hud.is_open()
+		local hp = vector():set(heli:position())
+		local agl0 = hp.y - (ground_y(hp, -1) or hp.y)
+		mark("heli_off")
+		mod_manager.set_enabled("heli", false)
+		out = wait_for(function() return holder_id() == nil end, 300)
+		wait(1500)
+		local pp = a:position()
+		local agl = pp.y - (ground_y(pp, 0.5) or pp.y)
+		local disp_shut = not pm_heli_hud.is_open()
+		local far = math.sqrt((pp.x - hp.x) ^ 2 + (pp.z - hp.z) ^ 2)
+		trace("heli on: pm_use_holder %s, seated %s, display %s, the hull %.1f m up; switched off: out at once %s, display shut %s, player at %s %.2f m over the ground, %.1f m from the hull, health %.2f",
+			tostring(got), tostring(seated), tostring(disp), agl0, tostring(out), tostring(disp_shut), vs(pp), agl, far, a.health)
+		res.heli_on = seated and out and disp_shut and agl < 0.6
+		if s then
+			s.invulnerable = true
+			s.immortal = true
+		end
+		mod_manager.set_enabled("heli", true)
+	else
+		trace("heli on: no rostok_helicopter (%s)", tostring(heli_id))
+		res.heli_on = false
+	end
+	wait(1000)
+
+	-- the replay: the ring records, Insert starts a take (Insert again stops it)
+	mark("replay_on")
+	mod_manager.set_enabled("replay", true)
+	wait(2500)
+	local s1 = ring_samples()
+	press(DIK_keys.DIK_INSERT)
+	wait(800)
+	local rec = level.replay_recording()
+	press(DIK_keys.DIK_INSERT)
+	wait(500)
+	res.replay_on = s1 > 0 and rec
+	trace("replay on: ring samples %d, recording after Insert %s, after Insert again %s", s1, tostring(rec),
+		tostring(level.replay_recording()))
+
+	-- the destruction: chips fly, the blast breaks pieces and what they held falls; switched off while it falls, what
+	-- falls goes on falling (its bodies and models move together) and nothing more gives way
+	mark("destruct_on")
+	mod_manager.set_enabled("destruct", true)
+	wait(300)
+	local c0 = dinfo("chips")
+	local cp, cn = chip_point()
+	level.destruct_chips(cp, cn, 20)
+	local c1 = dinfo("chips")
+	local pid, ppos = intact_piece(4)
+	local i0 = dinfo("intact")
+	if ppos then
+		level.destruct_explode(ppos, 5, 6)
+	end
+	local falling = wait_for(function() return falling_pieces() ~= nil end, 1500) and falling_pieces()
+	local i1 = dinfo("intact")
+	res.destruct_on = c1 > c0 and i1 < i0
+	trace("destruct on: chips %d -> %d at %s; piece %s at %s, intact %d -> %d, falling %d", c0, c1, vs(cp), tostring(pid),
+		vs(ppos), i0, i1, dinfo("falling"))
+	if falling then
+		mod_manager.set_enabled("destruct", false)
+		falling = falling_pieces() or falling
+		local ia = dinfo("intact")
+		wait(1200)
+		local ib, n, far, far_id = dinfo("intact"), 0, 0, nil
+		for id, pa in pairs(falling) do
+			n = n + 1
+			local d = pa:distance_to(level.destruct_piece_pos(id))
+			if d > far then
+				far, far_id = d, id
+			end
+		end
+		res.destruct_off_falling = far > 0.3 and ib == ia
+		trace("destruct switched off while it falls: %d pieces falling, the farthest (%s) moved %.2f m in 1.2 s, intact %d -> %d",
+			n, tostring(far_id), far, ia, ib)
+		mod_manager.set_enabled("destruct", true)
+		wait(1500)
+		trace("destruct back on: intact %d, falling %d", dinfo("intact"), dinfo("falling"))
+	else
+		trace("destruct: nothing falling after the blast")
+		res.destruct_off_falling = false
+	end
+
+	-- the portal gun and the boots
+	mod_manager.set_enabled("portal_gun", true)
+	mod_manager.set_enabled("long_fall_boots", true)
+	wait(500)
+	local all = all_engine(true)
+	for _, id in ipairs(TESTED) do
+		all = all and mod_manager.enabled(id)
+	end
+	res.all_on = all
+	trace("all back on %s, engine %s; file: %s", tostring(all), engine_flags(), settings_text())
+
+	local ok, parts = true, {}
+	for k, v in pairs(res) do
+		ok = ok and v
+		table.insert(parts, k .. "=" .. tostring(v))
+	end
+	table.sort(parts)
+	return (ok and "PASS" or "FAIL") .. " | " .. table.concat(parts, " ")
+end
+
 function update()
 	local a = db.actor
 	if not a then
 		return
 	end
 	if not st then
-		st = {}
-		go("start", 4000)
-		portal_mod.trace("AUTOTEST armed (mods)")
+		local saved = xr_logic.pstor_retrieve(a, PSTOR, "")
+		local stage, car_id, heli_id, res = unpack_saved(saved)
+		xr_logic.pstor_store(a, PSTOR, "") -- once
+		local fn = stage == "main" and after_load or stage == "car" and after_car_load or run
+		st = { co = coroutine.create(function() return fn(car_id, heli_id, res) end) }
+		portal_mod.trace("AUTOTEST armed (mods" .. (stage and ", after the load: " .. stage or "") .. ")")
+	end
+	if st.done then
 		return
 	end
-	if time_global() < st.t then
-		return
+	local ok, r = coroutine.resume(st.co)
+	if not ok then
+		r = "FAIL script error: " .. tostring(r)
 	end
-
-	if st.stage == "start" then
-		mod_manager.set_enabled("portal_gun", true)
-		mod_manager.set_enabled("long_fall_boots", true)
-		-- two portals in front of the player
-		local dir = device().cam_dir
-		dir = vector():set(dir.x, 0, dir.z):normalize()
-		local p = a:position()
-		local up = vector():set(0, 1, 0)
-		pm_portals.place(1, vector():set(p.x + dir.x * 4 - dir.z * 1.5, p.y + 1.1, p.z + dir.z * 4 + dir.x * 1.5), vector():set(dir):invert(), up)
-		pm_portals.place(2, vector():set(p.x + dir.x * 4 + dir.z * 1.5, p.y + 1.1, p.z + dir.z * 4 - dir.x * 1.5), vector():set(dir):invert(), up)
-		portal_mod.news("My Mods: portals open, the window comes next")
-		go("open", 2500)
-	elseif st.stage == "open" then
-		st.dlg = mod_manager.mods_dialog(nil)
-		level.start_stop_menu(st.dlg, true)
-		local titles = {}
-		for _, row in ipairs(st.dlg.rows) do
-			table.insert(titles, string.format("%s=%s", row.mod.id, tostring(row.check:GetCheck())))
-		end
-		portal_mod.trace("MODSTEST window open, rows: " .. table.concat(titles, ", "))
-		go("untick", 2500)
-	elseif st.stage == "untick" then
-		for _, row in ipairs(st.dlg.rows) do
-			if row.mod.id == "portal_gun" or row.mod.id == "long_fall_boots" then
-				row.check:SetCheck(false)
-			end
-		end
-		go("accept", 1500)
-	elseif st.stage == "accept" then
-		st.dlg:on_accept()
-		go("check_off", 1000)
-	elseif st.stage == "check_off" then
-		st.off_ok = not mod_manager.enabled("portal_gun") and not mod_manager.enabled("long_fall_boots")
-			and pm_portals.portals[1] == nil and pm_portals.portals[2] == nil
-		portal_mod.trace(string.format("MODSTEST after Apply: portal_gun=%s boots=%s, portals %s; file: %s",
-			tostring(mod_manager.enabled("portal_gun")), tostring(mod_manager.enabled("long_fall_boots")),
-			(pm_portals.portals[1] or pm_portals.portals[2]) and "still open" or "closed", settings_text()))
-		mod_manager.set_enabled("portal_gun", true)
-		mod_manager.set_enabled("long_fall_boots", true)
-		go("check_on", 500)
-	elseif st.stage == "check_on" then
-		local on_ok = mod_manager.enabled("portal_gun") and mod_manager.enabled("long_fall_boots")
-		portal_mod.trace("MODSTEST back on; file: " .. settings_text())
-		report(string.format("%s | switched off and closed the portals: %s, back on: %s", st.off_ok and on_ok and "PASS" or "FAIL",
-			tostring(st.off_ok), tostring(on_ok)))
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		portal_mod.trace("AUTOTEST RESULT " .. tostring(r))
+		portal_mod.finish_autotest()
 	end
 end

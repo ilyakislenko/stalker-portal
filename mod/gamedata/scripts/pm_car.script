@@ -15,6 +15,8 @@
 -- wheels; engine E51 keeps it upright, leans it into its turns and lets the rider off a vehicle with no doors.
 -- The dashboard on the screen while driving is pm_car_hud.script's (update() runs it every frame).
 -- portal_mod.script calls on_attach / on_detach / on_use (the actor's vehicle callbacks), update(), on_key_press().
+-- My Mods' "Niva and Junk Bike" switched off: the engine lets nobody in and puts a driver out (E55), the crosshair shows
+-- no hint, F11 brings nothing; the cars stay where they are, parked as before (an empty one would roll away).
 
 SECTION = "pm_car_niva"
 SCRIPT_NAME = "pm_car"
@@ -101,6 +103,10 @@ local function is_car(o)
 	return o:clsid() == clsid.car_s
 end
 
+function enabled()
+	return not mod_manager or not mod_manager.enabled or mod_manager.enabled("vehicles")
+end
+
 -- Crashes. The engine turns a car's collisions into strike hits on the car itself (CPHCollisionDamageReceiver: the
 -- impulse times the bone's [collision_damage] k - the Niva's bumper 0.001), and CCar::Hit applies the car's strike
 -- immunity (the Niva's 0.1) after this callback. Driving into a dip at 16 m/s took the whole health in one hit: the car
@@ -139,13 +145,16 @@ function update()
 	next_scan = now + 1000
 	local holder = a:get_holder()
 	local in_id = holder and holder:id()
+	local on = enabled()
 	level.iterate_nearest(a:position(), 80, function(o)
 		if is_car(o) then
 			local id = o:id()
 			o:set_callback(callback.entity_alive_before_hit, function(h) on_car_hit(id, h) end)
 			local tip = system_ini():line_exist(o:section(), "pm_use_tip") and system_ini():r_string(o:section(), "pm_use_tip")
-			if tip then
+			if tip and on then
 				o:set_tip_text(tip) -- a game object's own hint wins over the engine's car one (CActor::PickupModeUpdate)
+			elseif tip then
+				o:set_tip_text_default() -- switched off: no hint (nor the engine's: E55)
 			end
 			if id ~= in_id and not o:get_script() then
 				park(o)
@@ -243,7 +252,7 @@ GARAGE = {
 local garage_next = 1
 
 function on_key_press(dik, bind)
-	if dik == DIK_keys.DIK_F11 and portal_mod.setting("dev") and not db.actor:get_holder() then
+	if dik == DIK_keys.DIK_F11 and portal_mod.setting("dev") and not db.actor:get_holder() and enabled() then
 		local g = GARAGE[garage_next]
 		garage_next = garage_next % #GARAGE + 1
 		spawn_in_front(4.5, g.section)

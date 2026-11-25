@@ -1471,6 +1471,38 @@ local function watch_backpack(now)
 	end
 end
 
+-- My Mods: the drone switched off. One out of the backpack goes back into it at once; the item stays an item (it lies
+-- where it is dropped, it is picked up), and "Use" launches nothing: the item it takes is given back.
+local function off_update(now)
+	if st.mode ~= "pocket" then
+		if st.manual then
+			manual(false)
+		end
+		to_pocket()
+		portal_mod.news("Дрон выключен в «Моих модах» - он в рюкзаке.")
+		trace("switched off in My Mods: into the backpack")
+		return
+	end
+	local item = db.actor:object(SECTION)
+	if item then
+		st.item_id, st.item_gone = item:id(), nil
+		return
+	end
+	if not st.item_id then
+		return
+	end
+	st.item_gone = st.item_gone or now
+	if now - st.item_gone < 300 then
+		return
+	end
+	local o = level.object_by_id(st.item_id)
+	st.item_id, st.item_gone = nil, nil
+	if not o then
+		portal_mod.give(SECTION)
+		trace("used from the inventory while switched off: given back")
+	end
+end
+
 local issued_checked = false
 local function issue_once()
 	if issued_checked or not db.storage[db.actor:id()] then
@@ -1502,10 +1534,12 @@ function update()
 	local dt = math.min(0.1, math.max(0.001, (now - (st.prev or now)) / 1000))
 	st.prev = now
 	battery_update(now, dt) -- in the backpack it charges
+	if not enabled() then
+		off_update(now)
+		return
+	end
 	if st.mode == "pocket" then
-		if enabled() then
-			watch_backpack(now)
-		end
+		watch_backpack(now)
 		return
 	end
 	link_update(now, dt)

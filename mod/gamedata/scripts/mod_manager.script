@@ -1,17 +1,33 @@
 -- My Mods: a "My Mods" button in the main menu opens a window that turns the user's mods on and off.
--- The switches live in <app data>\mod_manager.ltx, outside the saves. A switched-off mod only stops acting: its items
--- and config sections stay defined, so every save loads with any combination of switches.
+-- The switches live in <app data>\mod_manager.ltx, outside the saves. A switched-off mod only stops acting: its keys do
+-- nothing, its scripts are not updated, its hooks do not fire; its items and config sections stay defined, so every save
+-- loads with any combination of switches. What lives in the engine (engine E55) is switched there too: level.pm_feature_set
+-- at a level's start and on Apply, and the engine reads the same file when a level is made.
 
 MODS = {
 	{ id = "portal_gun", title = "Portal Gun",
-	  text = "Aperture Science Handheld Portal Device: portals, walking and shooting through them. Off: the portals close and the gun does nothing." },
+	  text = "Portals; walking and shooting through them." },
 	{ id = "long_fall_boots", title = "Long Fall Boots",
-	  text = "No fall damage while the boots are on the belt. Off: just an artefact." },
+	  text = "No fall damage while the boots are on the belt." },
+	{ id = "drone", title = "Recon Drone",
+	  text = "B / K / U / O: the camera drone, acro, FPV display." },
+	{ id = "vehicles", title = "Niva and Junk Bike",
+	  text = "F to drive them, the dashboard; F11 (dev) brings one." },
+	{ id = "heli", title = "Mi-24",
+	  text = "F at the cockpit to fly it, the call radio, the display." },
+	{ id = "replay", title = "Replay",
+	  text = "Insert / Home / End: record, replay with a free camera." },
+	{ id = "destruct", title = "Destruction",
+	  text = "Chips, holes in thin walls, the construction site falls." },
 	{ id = "t800_armor", title = "T-800",
-	  text = "Bullets, blades and claws barely scratch it (not Gauss, blasts, anomalies, the pseudogiant). The suit takes the wear, the endoskeleton barely a scratch. Use on a locked door kicks it out. Two guns of one kind: one in each hand, the magazine doubled - pistols fire in turn, rifles both at once (double damage)." },
+	  text = "Armour, door kicks, a gun in each hand, the M134's spin." },
 	{ id = "ai_bot", title = "AI Bot", needs = "bot_core",
-	  text = "The bot_core script (A* pathfinding bot). Off: it is not updated." },
+	  text = "The bot_core script (A* pathfinding bot)." },
 }
+local MAX_ROWS = 9 -- ui_mod_manager.xml's mod_N / desc_N
+
+-- the switches the engine keeps too (engine E55, xrGame/portal_mod_features.h): mod id -> the engine's name
+ENGINE = { heli = "heli", vehicles = "vehicles", replay = "replay", destruct = "destruct" }
 
 local state = nil -- id -> true/false
 
@@ -76,8 +92,21 @@ local function present(m)
 	return fs:exist("$game_scripts$", m.needs .. ".script") ~= nil
 end
 
--- What changes at once when a switch flips (the rest checks enabled() as it runs).
+-- The engine's side of the switches (E55; an older engine has no level.pm_feature_set). Switched off, the engine puts a
+-- player seated in that vehicle out at once.
+function push_engine()
+	if not (level and level.pm_feature_set) then
+		return
+	end
+	for id, name in pairs(ENGINE) do
+		level.pm_feature_set(name, enabled(id))
+	end
+end
+
+-- What changes at once when a switch flips (the rest checks enabled() as it runs: a switched-off drone goes back into
+-- the backpack, the Mi-24's display and the dashboard shut on the next update).
 function apply()
+	push_engine()
 	if not enabled("portal_gun") and pm_portals and db.actor then
 		pm_portals.remove(1)
 		pm_portals.remove(2)
@@ -104,7 +133,7 @@ function mods_dialog:__init(owner) super()
 	self.rows = {}
 	local n = 0
 	for _, m in ipairs(MODS) do
-		if present(m) and n < 4 then
+		if present(m) and n < MAX_ROWS then
 			n = n + 1
 			local check = xml:InitCheck("dialog:mod_" .. n, self.dialog)
 			check:SetText(m.title)

@@ -4,6 +4,7 @@
 -- so a gun nobody fires needs nothing. Every frame (portal_mod.on_update) the actor's active M134 counts as firing
 -- while its magazine went down within FIRE_MS: it spins, then spins down, then rests. That is the world model: the
 -- 3rd person and the cine scenes; the 1st person HUD model has CWR's own fire motion.
+-- Part of the T-800 in My Mods: switched off, the gun rests.
 -- Each change logs "MINIGUN <cycle> t=.. ammo .." (the lab scene counts them).
 
 SECTION = "wpn_m134"
@@ -32,8 +33,8 @@ function update()
 		return
 	end
 	local w = a:active_item()
-	if w and w:section() ~= SECTION then
-		w = nil
+	if w and w:section() ~= SECTION or mod_manager and not mod_manager.enabled("t800_armor") then
+		w = nil -- My Mods: the T-800 switched off, the barrels rest
 	end
 	if gun_id and (not w or w:id() ~= gun_id) then -- put away, dropped or swapped: at rest
 		local old = level.object_by_id(gun_id)

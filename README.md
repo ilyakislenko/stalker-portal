@@ -300,19 +300,37 @@ and the light are tuned in `pm_destruct.ltx`.
 
 ## My Mods
 
-The main menu has a **My Mods** button (between Save and Options). It opens a window with a switch for each mod:
-Portal Gun, Long Fall Boots and, when its script is in the game, AI Bot (`bot_core`). Apply saves the switches to
-`mod_manager.ltx` in the game's app data folder, never into a save. A switched-off mod only stops acting (the portals
-close and the gun does nothing, the boots are an ordinary artefact, the bot is not updated); its items and config
-sections stay in the game, so every save loads with any combination of switches.
+The main menu has a **My Mods** button (between Save and Options). It opens a window with a switch for each mod. Apply
+saves the switches to `mod_manager.ltx` in the game's app data folder, never into a save. A switched-off mod only stops
+acting: its keys do nothing, its scripts are not updated, its hooks do not fire. Its items and config sections stay in
+the game, so every save loads with any combination of switches.
+
+| Switch | Switched off |
+|---|---|
+| Portal Gun | the portals close and the gun does nothing |
+| Long Fall Boots | the boots are an ordinary artefact |
+| Recon Drone | B / K / U / O do nothing; a drone out of the backpack is back in it at once (its display and FPV view shut); "Use" on the drone item launches nothing and the item comes back |
+| Niva and Junk Bike | nobody gets in (no hint, F does nothing); a driver is put out on the driver's side and the dashboard shuts; F11 (dev) brings none; the cars stay where they are, held on the hand brake |
+| Mi-24 | nobody gets in; a pilot is put out, in the air onto the ground 12 m beside the hull (with nobody at the controls it comes down by itself), and the display shuts; the radio calls nothing and comes back; a Mi-24 on its way stays where it is |
+| Replay | Insert / Home / End do nothing; the ring stops and is let go (a recording under way is saved as a take first, an open replay closes) |
+| Destruction | no chips, holes or broken pieces from bullets or blasts, nothing more gives way; pieces already falling land as they are, crushing no one; what was destroyed stays as it lies, in saves too |
+| T-800 | no armour, door kicks, gun in each hand or weight limit; the M134's barrels rest |
+| AI Bot | (shown when its script `bot_core` is in the game) the bot is not updated |
+
+The engine's side of a feature (the Mi-24, the cars, the replay, the destruction) is switched in the engine too (E55):
+the engine reads the same file when a level is made, and the script sets it at each level's start and on Apply
+(`level.pm_feature_set`). A game saved at a car's wheel (saving at a helicopter's controls is barred) loads with the
+player put out of the car when the cars are switched off.
 
 ## Tests
 
 `tools/lab.py` runs the game on a separate lab profile with an autotest scenario and records a video
 (`python -I tools/deploy.py --autotest bar`, then `python -I tools/lab.py --engine bin_portal --save bar --record take`).
 Scenarios: `boots`, `portals`, `gun`, `bar` (shooting through portals), `npc` (NPCs and corpses through a floor
-portal), `walk` (walking into portals, standing in one, floor and wall portals), `mods` (the My Mods window: switch
-the gun and the boots off and on), `drone` (launch, two points, setting down, flying it by hand, the recall), `drone:acro` (flown by hand: a front flip,
+portal), `walk` (walking into portals, standing in one, floor and wall portals), `mods` (save `t800_rosd`: the My Mods
+window's nine rows; the gun, the boots, the drone, the cars, the Mi-24, the replay and the destruction switched off -
+each checked dead - saved and loaded off, then each back on and working; the drone, the Niva and the Mi-24 switched off
+with the player in them, a game saved at the Niva's wheel loaded with the cars off), `drone` (launch, two points, setting down, flying it by hand, the recall), `drone:acro` (flown by hand: a front flip,
 a barrel roll, upside down, a yaw turn, a power loop, angle mode), `drone:power` (the battery's and the link's limits:
 low and critical charge, no take-off, flat in the air, the lost link's failsafe and return, charging), `drone:mouse`
 (the normal mode: up, a mouse turn, the camera's tilt, forward along the view and braking, sideways, down, C to acro
