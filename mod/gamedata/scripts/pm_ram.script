@@ -1,0 +1,152 @@
+-- Vehicles break what they ram (engine E72, xrGame/portal_mod_ram.cpp; tuned in config\portal_mod\pm_ram.ltx).
+-- The engine does the breaking: a car driven into a fence, a pole, a lamp, a tree, a destructible wall's pieces, a crate,
+-- a barrel or a door / gate breaks it by its speed and mass. This script keeps what the engine cannot: a door or a gate
+-- leaf torn off by a car stays off - its scheme is let go of it (it would drive the joint again) and its name goes into
+-- the actor's pstor; when such a door comes online again (a loaded save, a level revisited) its leaf is let go of its
+-- hinge once more. And it lists the ramming spots (SPOTS) for the bot and the lab: where to start, which way to drive.
+-- My Mods switch "ram" ("Vehicle Ramming"): off, the engine breaks nothing and this script does nothing.
+-- Logs "RAM" lines.
+
+local PSTOR = "pm_ram_doors"
+local broken = nil        -- names of the doors torn off by cars
+local next_scan = 0
+
+local function trace(fmt, ...)
+	portal_mod.trace("RAM " .. string.format(fmt, ...))
+end
+
+function enabled()
+	return not mod_manager or not mod_manager.enabled or mod_manager.enabled("ram")
+end
+
+local function load_broken()
+	if broken then
+		return broken
+	end
+	broken = {}
+	if db.actor then
+		local s = xr_logic.pstor_retrieve(db.actor, PSTOR, "")
+		for name in string.gmatch(s or "", "[^;]+") do
+			broken[name] = true
+		end
+	end
+	return broken
+end
+
+local function save_broken()
+	local t = {}
+	for name in pairs(load_broken()) do
+		t[#t + 1] = name
+	end
+	xr_logic.pstor_store(db.actor, PSTOR, table.concat(t, ";"))
+end
+
+-- the door's scheme out of the way (pm_doors.script's way): it must not drive the joint or show "locked" again
+local function free_from_logic(door)
+	local s = db.storage[door:id()]
+	if s then
+		s.active_scheme = nil
+		s.active_section = nil
+	end
+	pcall(function() door:set_tip_text("") end)
+	pcall(function() door:set_fastcall(function() return true end, nil) end)
+end
+
+local function door_joint(o)
+	local ok, bid = pcall(function() return o:get_bone_id("door") end)
+	if not ok or not bid or bid >= 65535 then
+		return
+	end
+	local sh = o:get_physics_shell()
+	local j = sh and sh:get_joint_by_bone_name("door")
+	return sh, j
+end
+
+-- doors torn off before: off their hinges again as they come online
+local function rebreak()
+	if not next(load_broken()) then
+		return
+	end
+	level.iterate_nearest(db.actor:position(), 80, function(o)
+		if broken[o:name()] then
+			local sh, j = door_joint(o)
+			if j and j:is_active() then
+				free_from_logic(o)
+				j:deactivate()
+				sh:unfreeze()
+				trace("re-broken %s", o:name())
+			end
+		end
+		return false
+	end)
+end
+
+-- what the engine broke since the last frame: "kind|id|x|y|z|kJ|v0|v1;"
+local function events()
+	if not level.ram_events then
+		return
+	end
+	local s = level.ram_events()
+	if not s or s == "" then
+		return
+	end
+	for rec in string.gmatch(s, "[^;]+") do
+		local kind, id, x, y, z, kj, v0, v1 = rec:match("^(%a+)|(%d+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)")
+		if kind then
+			trace("%s %s at (%s, %s, %s): %s kJ, %s -> %s m/s", kind, id, x, y, z, kj, v0, v1)
+			last_events[#last_events + 1] = { kind = kind, id = tonumber(id), pos = vector():set(tonumber(x), tonumber(y), tonumber(z)),
+				kj = tonumber(kj), v0 = tonumber(v0), v1 = tonumber(v1), t = time_global() }
+			if #last_events > 64 then
+				table.remove(last_events, 1)
+			end
+			if kind == "door" then
+				local o = level.object_by_id(tonumber(id))
+				if o then
+					free_from_logic(o)
+					load_broken()[o:name()] = true
+					save_broken()
+				end
+			end
+		end
+	end
+end
+
+last_events = {}          -- the last 64 things the cars broke (the lab and the bot read them)
+
+function update()
+	if not db.actor or not enabled() then
+		return
+	end
+	events()
+	local now = time_global()
+	if now >= next_scan then
+		next_scan = now + 2000
+		rebreak()
+	end
+end
+
+-- a new game or a loaded save: the list is read again from that save's actor
+function reset()
+	broken = nil
+	last_events = {}
+end
+
+-- The ramming spots: where a car started at `from`, driven straight at `to` (heading from -> to) at `kmh` or more,
+-- goes through what stands there. `what`: what breaks. The lab scenario "ram" drives each (ram:<name>).
+SPOTS = {
+	l06_rostok = {
+		-- Wild Territory's construction site (E54): its ground floor's outer wall; the pieces above it come down after
+		{ name = "stroyka", what = "the construction site's ground floor wall (concrete and brick pieces)", kmh = 40,
+		  find = "stroyka" },
+	},
+}
+
+-- the spots of a level (or of the current one): a list of { name, what, kmh, from, to } (from / to vectors; the
+-- construction site's are found where its pieces stand: the lab's search, see pm_ram_test.script)
+function spots(level_name)
+	local t = {}
+	for _, s in ipairs(SPOTS[level_name or level.name()] or {}) do
+		t[#t + 1] = s
+	end
+	return t
+end

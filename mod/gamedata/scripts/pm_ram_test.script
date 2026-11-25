@@ -1,0 +1,525 @@
+-- Lab scenario "ram": a car rams through a wall (engine E72, pm_ram.script). Save "dikaya" (Wild Territory): a Niva is
+-- set on the longest run of open ground before the construction site's ground floor (24 headings round the building,
+-- the first thing a ray from 70 m out meets at bumper height must be one of its pieces), the player put at the wheel
+-- (level.pm_use_holder), and it is driven straight at the wall on W - every input a key event. A cine camera off to the
+-- side watches the impact; then the chase camera. PASS = pieces broken by the car (level.ram_info), the car past the
+-- wall's face by 0.5 m or more, still in it and whole.
+--   ram:fence  - the nearest plank / chain-link fence piece with a run before it on this level (E59 pieces)
+--   ram:concrete - the same with a concrete fence slab (save "military": Army Warehouses' fence)
+--   ram:door   - a door or gate leaf on its hinge within 250 m with a run before it (torn off by the car)
+--   ram:<spot> - a spot of pm_ram.SPOTS by name
+--   ...,btr    - the BTR-80 (pm_car_btr) instead of the Niva, e.g. ram:btr, ram:concrete,btr
+-- Logs "RAMTEST" lines.
+
+local st = nil
+local PART = (tostring(portal_mod.setting("autotest") or ""):match(":(.+)") or "")
+local DOWN = vector():set(0, -1, 0)
+local TOK = {}            -- "ram:concrete,btr": a target and the vehicle
+for w in string.gmatch(PART, "[^,]+") do
+	TOK[w] = true
+end
+local FENCE = TOK.fence or TOK.concrete
+local DOOR = TOK.door
+local VEHICLE = TOK.btr and "pm_car_btr" or "pm_car_niva"
+local SPOT = nil          -- a token that is none of the above: a spot's name
+for w in pairs(TOK) do
+	if w ~= "fence" and w ~= "concrete" and w ~= "door" and w ~= "btr" then
+		SPOT = w
+	end
+end
+local GAS_MS = 9000       -- W at most this long before the wall (the run is 28-44 m: 12-15 m/s at the wall)
+
+local function trace(fmt, ...)
+	portal_mod.trace("RAMTEST " .. string.format(fmt, ...))
+end
+
+local function go(stage, wait_ms)
+	st.stage = stage
+	st.t = time_global() + (wait_ms or 0)
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(v)
+	return v and string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z) or "nil"
+end
+
+local function along(p, d, k)
+	return v3(p.x + d.x * k, p.y + d.y * k, p.z + d.z * k)
+end
+
+local function ground_at(p, up)
+	local top = v3(p.x, p.y + (up or 30), p.z)
+	local rq = level.ray_query(top, DOWN, 80, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+local function report(verdict)
+	trace("result %s", verdict)
+	portal_mod.trace("AUTOTEST RESULT " .. verdict)
+	go("done")
+	portal_mod.finish_autotest()
+end
+
+local function key_down(bind)
+	local dik = bind_to_dik(bind)
+	level.send_event_key_press(dik)
+	st.keys[bind] = dik
+end
+
+local function key_up(bind)
+	if st.keys[bind] then
+		level.send_event_key_release(st.keys[bind])
+		st.keys[bind] = nil
+	end
+end
+
+local function all_keys_up()
+	for bind in pairs(st.keys) do
+		key_up(bind)
+	end
+end
+
+local function tap(bind)
+	local dik = bind_to_dik(bind)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+end
+
+local function car_obj()
+	return st.car_id and level.object_by_id(st.car_id)
+end
+
+local function in_car()
+	return db.actor:get_holder() ~= nil
+end
+
+-- speed from the car's positions (CCar::CurrentVel reads inf standing)
+local function speed_of(o)
+	local now, p = time_global(), vector():set(o:position())
+	if st.sp_t and now - st.sp_t < 80 then
+		return st.speed or 0
+	end
+	local v = 0
+	if st.sp_t then
+		v = p:distance_to(st.sp_p) * 1000 / (now - st.sp_t)
+	end
+	st.sp_t, st.sp_p, st.speed = now, p, v
+	return v
+end
+
+-- flat open ground from p along d (a car's width: the line and 1.1 m to each side, 0.6 and 1.3 m up), up to max m;
+-- rays both ways over each 2 m (one-sided faces)
+local function open_run(p, d, max)
+	local g0 = ground_at(p, 3)
+	if not g0 then
+		return 0
+	end
+	local side = v3(d.z, 0, -d.x)
+	local len, last, rough = 0, g0, 0
+	for k = 2, max, 2 do
+		local q = along(p, d, k)
+		local g = ground_at(q, 3)
+		if not g or math.abs(g - last) > 0.45 then
+			break
+		end
+		for _, s in ipairs({ 0, -1.1, 1.1 }) do
+			for _, h in ipairs({ 0.6, 1.3 }) do
+				-- both ways: the level's faces are one-sided to rays (a wall seen from behind is not there)
+				local from = v3(p.x + d.x * (k - 2) + side.x * s, last + h, p.z + d.z * (k - 2) + side.z * s)
+				local rq = level.ray_query(from, d, 2, rq_target.rqtBoth, db.actor)
+				if rq.result and rq.range < 2 then
+					return len, rough
+				end
+				local back = v3(p.x + d.x * k + side.x * s, last + h, p.z + d.z * k + side.z * s)
+				rq = level.ray_query(back, vector():set(d):mul(-1), 2, rq_target.rqtBoth, db.actor)
+				if rq.result and rq.range < 2 then
+					return len, rough
+				end
+			end
+		end
+		if math.abs(g - last) > 0.06 then
+			rough = rough + math.abs(g - last)
+		end
+		len, last = k, g
+	end
+	return len, rough
+end
+
+-- the construction site's pieces: their middle and the ground under them
+local function building()
+	local n, c, lo = 0, v3(0, 0, 0), 1e9
+	for id = 0, 4000 do
+		local s = level.destruct_piece_state(id)
+		if s < 0 then
+			break
+		end
+		if s == 0 then
+			local p = level.destruct_piece_pos(id)
+			c:add(p)
+			n = n + 1
+			lo = math.min(lo, p.y)
+		end
+	end
+	if n == 0 then
+		return nil
+	end
+	c:mul(1 / n)
+	return c, lo, n
+end
+
+-- the wall to ram: from 36 headings round the building, rays at the ground floor's bumper height (0.9 m over its lowest
+-- piece) towards it, parallel through its middle and 8 m to either side, from 30, 45 or 60 m out where that height is
+-- just over the ground; the first thing a ray meets must be a standing piece, with open ground before it (18 m at least,
+-- the longest wins)
+local function find_wall()
+	local c, lo, n = building()
+	if not c then
+		return nil, "no destructible building on this level (" .. level.name() .. ")"
+	end
+	trace("building: %d pieces standing, middle %s, lowest piece %.2f", n, vs(c), lo)
+	local best, seen = nil, 0
+	for i = 0, 35 do
+		local a = i * math.pi / 18
+		local d = v3(math.sin(a), 0, math.cos(a))
+		local side = v3(d.z, 0, -d.x)
+		for _, sft in ipairs({ 0, -8, 8 }) do
+			for _, R in ipairs({ 30, 45, 60 }) do
+				local from = along(along(c, d, R), side, sft)
+				from.y = lo + 0.9
+				local g = ground_at(from, 3)
+				if g and g < from.y - 0.4 and g > from.y - 2.5 then
+					local rq = level.ray_query(from, vector():set(d):mul(-1), R + 10, rq_target.rqtStatic, db.actor)
+					if rq.result and rq.range > 3 then
+						local hit = along(from, d, -rq.range)
+						local pc = level.destruct_piece_at(along(hit, d, -0.1))
+						if pc >= 0 and level.destruct_piece_state(pc) == 0 and level.destruct_piece_pos(pc):distance_to(hit) < 2.2 then
+							seen = seen + 1
+							local run, rough = open_run(along(hit, d, 1.5), d, 46)
+							local use = math.min(run, 32)
+							local score = use - 25 * rough
+							trace("heading %d, %+d m: piece %d at %s, %.0f m of open ground (rough %.2f)", i * 10, sft, pc, vs(hit), run, rough)
+							if run >= 16 and (not best or score > best.score) then
+								best = { d = d, hit = hit, piece = pc, run = use, score = score }
+							end
+						end
+						break -- this line's first hit was looked at
+					end
+				end
+			end
+		end
+	end
+	if not best then
+		return nil, string.format("no open run of 16 m before the building's wall (%d wall spots seen)", seen)
+	end
+	trace("wall: piece %d at %s, %.0f m of open ground", best.piece, vs(best.hit), best.run)
+	return best
+end
+
+-- ram:fence - a standing plank or chain-link fence piece with a run before it (statics_near: id|kind|x|y|z|h|hp|dmg|state|d);
+-- ram:concrete - a concrete fence slab (Army Warehouses' and Agroprom's fences)
+local function find_fence()
+	local a = db.actor:position()
+	local kinds = TOK.concrete and "concrete_fence" or "wood_fence,mesh_fence"
+	local s = level.statics_near and level.statics_near(a, 220, kinds) or ""
+	local best
+	local tried = 0
+	for rec in string.gmatch(s, "[^;]+") do
+		local id, kind, x, y, z, h, hp, dmg, state = rec:match("^(%d+)|([%w_]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|(%d+)")
+		if id and state == "0" and tonumber(h) >= 1.0 then
+			tried = tried + 1
+			if tried > 40 then
+				break
+			end
+			local c = v3(tonumber(x), tonumber(y), tonumber(z))
+			for i = 0, 7 do
+				local ang = i * math.pi / 4
+				local d = v3(math.sin(ang), 0, math.cos(ang))
+				local g = ground_at(along(c, d, 30), 20)
+				if g then
+					local from = v3(c.x + d.x * 30, g + 0.75, c.z + d.z * 30)
+					local rq = level.ray_query(from, vector():set(d):mul(-1), 32, rq_target.rqtStatic, db.actor)
+					if rq.result and rq.range > 26 then
+						local hit = along(from, d, -rq.range)
+						if hit:distance_to(c) < 2.6 then
+							local run = open_run(along(hit, d, 1.5), d, 40)
+							if run >= 24 and (not best or run > best.run) then
+								best = { d = d, hit = hit, fence = tonumber(id), kind = kind, run = run }
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	if not best then
+		return nil, "no fence piece with 24 m of open ground before it within 220 m"
+	end
+	trace("fence: %s %d at %s, %.0f m of open ground", best.kind, best.fence, vs(best.hit), best.run)
+	return best
+end
+
+-- ram:door - a door or gate leaf on its hinge (a physics object with a live "door" joint) within 250 m with open ground
+-- before it: from 16 headings, rays parallel to the heading across 4 m must meet the leaves (any door's) first; the
+-- widest such span, its middle the aim
+local function live_door(o)
+	local ok, bid = pcall(function() return o:get_bone_id("door") end)
+	if not ok or not bid or bid >= 65535 then
+		return false
+	end
+	local sh = o:get_physics_shell()
+	local j = sh and sh:get_joint_by_bone_name("door")
+	return j ~= nil and j:is_active()
+end
+
+local function find_door()
+	local doors, n = {}, 0
+	level.iterate_nearest(db.actor:position(), 250, function(o)
+		if live_door(o) then
+			doors[o:id()] = o
+			n = n + 1
+		end
+		return false
+	end)
+	trace("doors on their hinges within 250 m: %d", n)
+	local best
+	for id, o in pairs(doors) do
+		local c = o:bone_position("door")
+		for i = 0, 15 do
+			local ang = i * math.pi / 8
+			local d = v3(math.sin(ang), 0, math.cos(ang))
+			local side = v3(d.z, 0, -d.x)
+			local g = ground_at(along(c, d, 4), 6)
+			if g then
+				local lo, hi, hit
+				for s = -2.0, 2.0, 0.25 do
+					local from = v3(c.x + d.x * 4 + side.x * s, g + 1.0, c.z + d.z * 4 + side.z * s)
+					local rq = level.ray_query(from, vector():set(d):mul(-1), 6, rq_target.rqtBoth, db.actor)
+					if rq.result and rq.object and doors[rq.object:id()] then
+						lo, hi = lo or s, s
+						if not hit or math.abs(s - (lo + hi) / 2) < 0.2 then
+							hit = along(from, d, -rq.range)
+						end
+					elseif lo then -- past the leaves
+						break
+					end
+				end
+				if lo and hi - lo >= 0.75 then
+					local mid = (lo + hi) / 2
+					local from = v3(c.x + d.x * 4 + side.x * mid, g + 1.0, c.z + d.z * 4 + side.z * mid)
+					local rq = level.ray_query(from, vector():set(d):mul(-1), 6, rq_target.rqtBoth, db.actor)
+					if rq.result and rq.object and doors[rq.object:id()] then
+						local at = along(from, d, -rq.range)
+						local run = open_run(along(at, d, 1.5), d, 40)
+						local score = run + (hi - lo) * 6
+						if run >= 20 and (not best or score > best.score) then
+							best = { d = d, hit = at, door = id, name = o:name(), width = hi - lo, run = run, score = score }
+						end
+					end
+				end
+			end
+		end
+	end
+	if not best then
+		return nil, "no door or gate leaf with 20 m of open ground before it within 250 m"
+	end
+	trace("door: %s (%d), %.2f m of leaf across, at %s, %.0f m of open ground", best.name, best.door, best.width, vs(best.hit), best.run)
+	return best
+end
+
+-- ram:<spot> - a spot of pm_ram.SPOTS on this level by name: its own start and aim, or the search it names
+local function find_spot(name)
+	for _, sp in ipairs(pm_ram.spots(level.name())) do
+		if sp.name == name then
+			if sp.find == "stroyka" then
+				return find_wall()
+			end
+			local d = vector():sub(sp.from, sp.to)
+			d.y = 0
+			local run = d:magnitude()
+			d:normalize()
+			trace("spot %s: %s, from %s to %s (%.0f m)", sp.name, sp.what, vs(sp.from), vs(sp.to), run)
+			return { d = d, hit = vector():set(sp.to), run = run + 3, spot = sp.name }
+		end
+	end
+	return nil, "no ramming spot '" .. name .. "' on " .. level.name()
+end
+
+-- a cine camera beside the impact: across the run, a little back from the wall and up, a clear line to the hit
+local function side_cam(hit, d)
+	local side = v3(d.z, 0, -d.x)
+	for _, sgn in ipairs({ 1, -1 }) do
+		for _, k in ipairs({ 13, 10, 16, 8 }) do
+			local p = along(along(hit, side, sgn * k), d, 6)
+			local g = ground_at(p, 20)
+			if g then
+				p.y = g + 2.2
+				local at = v3(hit.x, hit.y + 0.4, hit.z)
+				local to = vector():sub(at, p)
+				local len = to:magnitude()
+				to:normalize()
+				local rq = level.ray_query(p, to, len, rq_target.rqtStatic, db.actor)
+				if not rq.result or rq.range > len - 0.8 then
+					return p, at
+				end
+			end
+		end
+	end
+	return along(along(hit, d, 12), v3(0, 1, 0), 3), hit
+end
+
+function update()
+	local a = db.actor
+	if not a then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { stage = "place", t = now + 4000, keys = {} }
+		portal_mod.trace("AUTOTEST armed (ram" .. (PART ~= "" and ":" .. PART or "") .. ")")
+		return
+	end
+	if st.log_at and now >= st.log_at and st.stage ~= "done" then
+		st.log_at = now + 250
+		local o = car_obj()
+		if o then
+			local car = o:get_car()
+			trace("%s: car %s speed %.1f m/s health %.3f, in %s; %s", st.stage, vs(o:position()), speed_of(o), car and car:GetfHealth() or -1,
+				tostring(in_car()), level.ram_info and level.ram_info() or "no E72")
+		end
+	end
+	if st.cam_p and (st.stage == "coast" or st.stage == "watch") then
+		level.cine_cam(st.cam_p, vector():sub(st.cam_t, st.cam_p), 55) -- the side shot held through the impact
+	end
+	if now < st.t or st.stage == "done" then
+		return
+	end
+
+	if st.stage == "place" then
+		pm_bar_test.clear_monsters()
+		pm_cinema.set_hour(13) -- daylight for the camera
+		get_console():execute("g_god on")
+		get_console():execute("bind cam_2 kF2")
+		get_console():execute("bind cam_3 kF3")
+		if level.ram_debug then
+			level.ram_debug(true)
+		end
+		local t, why
+		if FENCE then
+			t, why = find_fence()
+		elseif DOOR then
+			t, why = find_door()
+		elseif SPOT then
+			t, why = find_spot(SPOT)
+		else
+			t, why = find_wall()
+		end
+		if not t then
+			report("FAIL: " .. why)
+			return
+		end
+		st.target = t
+		local L = math.min(t.run, 44) - 3
+		local p = along(t.hit, t.d, L)
+		st.start = p
+		st.fwd = vector():set(t.d):mul(-1)
+		trace("start %s, %.0f m from the wall at %s, heading %.1f", vs(p), L, vs(t.hit), math.deg(math.atan2(st.fwd.x, st.fwd.z)))
+		local stand = along(p, v3(t.d.z, 0, -t.d.x), 5)
+		stand.y = (ground_at(stand) or p.y) + 0.1
+		a:set_actor_position(stand, false)
+		local se = pm_car.spawn(p, pm_car.yaw_of(st.fwd), VEHICLE)
+		st.car_id = se.id
+		go("wait_car", 300)
+	elseif st.stage == "wait_car" then
+		if car_obj() then
+			go("settle", 1500)
+		elseif now > st.t + 6000 then
+			report("FAIL: the car never came online")
+		end
+	elseif st.stage == "settle" then
+		local o = car_obj()
+		trace("car online at %s, direction %s (asked %s)", vs(o:position()), vs(o:direction()), vs(st.fwd))
+		local got = level.pm_use_holder(st.car_id)
+		trace("at the wheel: %s", tostring(got))
+		go("in", 1200)
+	elseif st.stage == "in" then
+		if not in_car() then
+			report("FAIL: could not get in")
+			return
+		end
+		st.log_at = now
+		local cp, ct = side_cam(st.target.hit, st.target.d)
+		st.cam_p, st.cam_t = cp, ct
+		trace("side camera at %s on %s", vs(cp), vs(ct))
+		level.cine_cam(cp, vector():sub(ct, cp), 55)
+		key_down(key_bindings.kFWD)
+		st.gas_until = now + GAS_MS
+		go("gas", 0)
+	elseif st.stage == "gas" then
+		local o = car_obj()
+		local p = o:position()
+		local past = vector():sub(p, st.target.hit):dotproduct(st.fwd)
+		level.cine_cam(st.cam_p, vector():sub(st.cam_t, st.cam_p), 55) -- every frame: a hit must not drop the shot
+		local ev = pm_ram and pm_ram.last_events or {}
+		local want = FENCE and "statics" or DOOR and "door" or (not SPOT) and "piece" or nil
+		for _, e in ipairs(ev) do
+			if not st.first_hit and (want == nil or e.kind == want) then
+				st.first_hit = now
+				st.hit_speed = e.v0
+				trace("first break: %s %d at %.1f m/s", e.kind, e.id, e.v0)
+			end
+		end
+		local sp = speed_of(o)
+		st.vmax = math.max(st.vmax or 0, sp)
+		if st.vmax > 3 and sp < 0.8 then
+			st.slow_since = st.slow_since or now
+		else
+			st.slow_since = nil
+		end
+		if st.slow_since and now > st.slow_since + 800 and not st.stalled then
+			st.stalled = true
+			local from = v3(p.x, p.y + 0.8, p.z)
+			local rs = level.ray_query(from, st.fwd, 8, rq_target.rqtStatic, o)
+			local ro = level.ray_query(from, st.fwd, 8, rq_target.rqtObject, o)
+			trace("STALL at %s, %.1f m before the wall's face: the level %s m ahead, an object %s (%s) %s m ahead; statics near: %s",
+				vs(p), -past, rs.result and string.format("%.2f", rs.range) or "-", ro.result and ro.object and ro.object:name() or "-",
+				ro.result and ro.object and ro.object:section() or "-", ro.result and string.format("%.2f", ro.range) or "-",
+				level.statics_near and level.statics_near(p, 8, "") or "-")
+			st.gas_until = math.min(st.gas_until, now + 600)
+		end
+		if (st.first_hit and now > st.first_hit + 3000) or now > st.gas_until or past > 7 then
+			key_up(key_bindings.kFWD)
+			key_down(key_bindings.kJUMP)
+			trace("off the gas: %.1f m past the wall's face", past)
+			go("coast", 2500)
+		else
+			go("gas", 0)
+		end
+	elseif st.stage == "coast" then
+		key_up(key_bindings.kJUMP)
+		go("watch", 3500)
+	elseif st.stage == "watch" then
+		level.cine_cam_off()
+		tap(key_bindings.kCAM_2)
+		go("chase", 3500)
+	elseif st.stage == "chase" then
+		all_keys_up()
+		local o = car_obj()
+		local p = o:position()
+		local past = vector():sub(p, st.target.hit):dotproduct(st.fwd)
+		local car = o:get_car()
+		local n = { piece = 0, statics = 0, tree = 0, prop = 0, door = 0 }
+		for _, e in ipairs(pm_ram.last_events or {}) do
+			n[e.kind] = (n[e.kind] or 0) + 1
+		end
+		trace("broken: pieces %d, statics %d, trees %d, props %d, doors %d; %s", n.piece, n.statics, n.tree, n.prop, n.door,
+			level.ram_info and level.ram_info() or "-")
+		trace("destruct: %s", level.destruct_info and level.destruct_info() or "-")
+		local broke = FENCE and n.statics or DOOR and n.door or SPOT and (n.piece + n.statics + n.door + n.tree + n.prop) or n.piece
+		local ok = broke >= ((FENCE or DOOR or SPOT) and 1 or 2) and past >= 0.5 and in_car() and car and car:GetfHealth() > 0.3
+		report(string.format("%s: %d broken (hit at %.1f m/s), the car %.1f m past the wall's face, in it %s, health %.2f",
+			ok and "PASS" or "FAIL", broke, st.hit_speed or 0, past, tostring(in_car()), car and car:GetfHealth() or -1))
+	end
+end

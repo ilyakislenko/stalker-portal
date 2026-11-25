@@ -28,3 +28,16 @@ pm_exit                 = 0.85, -0.30     ; off the bike: 0.85 m to its left (el
 pm_seat                 = 0.0, 1.15, -0.25
 pm_use_tip              = pm_bike_character_use ; the crosshair's hint (the engine's car one says "open the door")
 pm_dash                 = bike
+
+; The BTR-80 (engine E72's stretch): the game's own model and its own car definition
+; (config\models\vehicles\veh_btr_u_01.ltx: eight driven wheels, six steering, the driver's seat on the left, the turret's
+; machine gun); SoC has them at the Cordon's checkpoint and in Pripyat. About 13 t: it rams through what stops a Niva.
+[pm_car_btr]:pm_car_niva
+$spawn                  = "vehicles\pm_car_btr"
+visual                  = physics\vehicles\btr\veh_btr_u_01.ogf
+inv_weight              = 13000
+pm_exit                 = 2.20, -0.60     ; out on the left beside the hull
+pm_seat                 = -0.40, 1.70, 2.20 ; the driver's hatch (the definition's camera_pos)
+pm_dash                 = car
+
+#include "pm_ram.ltx"       ; vehicles break what they ram (engine E72)

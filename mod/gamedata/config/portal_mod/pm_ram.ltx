@@ -1,0 +1,52 @@
+; Vehicles break what they ram (engine E72, xrGame/portal_mod_ram.cpp). Included from pm_car.ltx.
+; Every frame a moving car's box, swept ahead along its velocity, meets the level's collision; a breakable thing in it -
+; a pole, a fence piece or a lamp (E59), a tree's trunk (E58), a piece of a destructible building (E54: the
+; construction site, the ramming walls) - is weighed against the car's energy into its face, E = 0.5 m v^2 (m the car's,
+; v its speed into the face, at least glance x its speed for a slanted face, 0.8 x for a pole or a trunk). When E reaches
+; the thing's hit points left x j_<kind> it is broken just before the car gets there and the car goes on through, paying
+; that energy (v' = sqrt(v^2 - 2 x absorb x cost / m)) and a dent (a strike hit on itself, dent_k per J, cut by
+; pm_car.script's crash rule). Less, and it crashes as before (a tree or a building piece keeps the damage).
+; A Niva (about 1200 kg - the log says at its first contact): 10 m/s (36 km/h) is 60 kJ.
+; My Mods: the switch "Vehicle ramming" (mod_manager.script; the engine's "ram", level.pm_feature_set("ram", on)).
+; The destruction's switch stops it too (nothing breaks with destruction off).
+
+[pm_ram]
+enabled                 = true
+debug                   = false      ; a log line for each thing weighed (level.ram_debug(true))
+min_speed               = 3          ; m/s: a slower car breaks nothing (it pushes and stops, as before)
+lead_time               = 0.12       ; s: how far ahead the box is swept (its speed x this + lead_add)
+lead_add                = 0.35       ; m
+floor_clear             = 0.3        ; m over the bottom of the car's box (the ground under it stays out)
+max_tris                = 96         ; triangles weighed a frame at most
+keep_s                  = 2          ; s: a thing weighed once is not weighed again by that car for this long
+
+; J of the car's energy per hit point ([pm_statics] / [pm_trees] / [pm_destruct] give the hit points)
+j_wood_fence            = 90         ; a plank fence's 4.6 m piece (96 hp): 8.6 kJ - a Niva at 14 km/h
+j_mesh_fence            = 180        ; chain-link (85 hp): 15 kJ - 18 km/h
+j_concrete_fence        = 280        ; a concrete slab piece (226 hp): 63 kJ - 37 km/h
+j_wood_pole             = 450        ; a Cordon pole r 0.19 (190 hp): 86 kJ - 43 km/h (its stump stays)
+j_metal_pole            = 600        ; a lamppost (98 hp): 59 kJ - 36 km/h
+j_concrete_pole         = 1100       ; a concrete mast: past 60 km/h
+j_lamp                  = 40
+j_wire                  = 40
+j_statics_other         = 400
+j_tree                  = 420        ; a thin pine r 0.12 (76 hp): 32 kJ - 26 km/h; r 0.27 (385 hp): 160 kJ - 59 km/h
+j_piece                 = 300        ; a building piece takes E / j_piece as damage (a round's units: [pm_destruct] hp_m3_*:
+                                     ; a 0.8 m3 concrete panel 128 - 38 kJ, a brick cell 18 - 5 kJ)
+piece_absorb            = 0.35       ; of the energy into a building piece it broke, what the car loses
+absorb                  = 1          ; of the cost of what it broke, what the car loses
+glance                  = 0.35       ; the least share of the speed that counts into a face struck at a slant
+dent_k                  = 1.2e-4     ; strike power on the car per J paid (pm_car.script x0.1, the Niva's immunity x0.1)
+
+; physics objects the car strikes (its own contacts): a prop (E57) takes a blow of E / j_prop_<material> damage, E of
+; the contact (0.5 x the reduced mass x the closing speed^2); a door or a gate leaf goes off its hinge or rail
+prop_min_speed          = 2.5        ; m/s of closing speed
+j_prop_wood             = 5          ; a 30 kg crate (95 hp): 475 J - 20 km/h
+j_prop_metal            = 10         ; a 30 kg barrel (250 hp): 2.5 kJ - 46 km/h
+j_prop_glass            = 1
+j_prop_other            = 6
+door_speed              = 5          ; m/s (18 km/h) into a leaf: off its hinge, thrown door_throw x the car's speed
+door_speed_heavy        = 7          ; ... a leaf over door_heavy kg (gates)
+door_heavy              = 150
+door_throw              = 1.15
+door_lift               = 1.5        ; m/s up
