@@ -31,8 +31,11 @@ j_lamp                  = 40
 j_wire                  = 40
 j_statics_other         = 400
 j_tree                  = 420        ; a thin pine r 0.12 (76 hp): 32 kJ - 26 km/h; r 0.27 (385 hp): 160 kJ - 59 km/h
-j_piece                 = 300        ; a building piece takes E / j_piece as damage (a round's units: [pm_destruct] hp_m3_*:
-                                     ; a 0.8 m3 concrete panel 128 - 38 kJ, a brick cell 18 - 5 kJ)
+j_piece                 = 200        ; a building piece takes E / j_piece as damage (a round's units: [pm_destruct] hp_m3_*:
+                                     ; a 0.8 m3 concrete panel 128 - 26 kJ, a Niva at 22 km/h; a brick cell 18 - 3.6 kJ;
+                                     ; a BTR at 22 km/h, 127 kJ - its physics mass is 6830 kg, half the real one - up to
+                                     ; 4 m3). The damage goes to the piece that owns the face: the level's own faces (a
+                                     ; building's frame) take none and stop the car (ram_btr_05..08 at 300, 200, 120, 60)
 piece_absorb            = 0.35       ; of the energy into a building piece it broke, what the car loses
 absorb                  = 1          ; of the cost of what it broke, what the car loses
 glance                  = 0.35       ; the least share of the speed that counts into a face struck at a slant

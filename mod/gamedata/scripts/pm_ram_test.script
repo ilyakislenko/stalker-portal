@@ -21,6 +21,18 @@ end
 local FENCE = TOK.fence or TOK.concrete
 local DOOR = TOK.door
 local VEHICLE = TOK.btr and "pm_car_btr" or "pm_car_niva"
+-- the open-ground check's rays across the car's width: a thin level pipe 1 m off the line stopped the BTR (2.9 m wide)
+-- dead 3.5 m short of the wall (take ram_btr_01) between rays at 0 and 1.1 m
+local HW = TOK.btr and 1.6 or 1.1
+local NOSE = TOK.btr and 3.7 or 1.9 -- the middle to the front bumper (the verdict wants the nose 1.5 m into the wall)
+local ACROSS = { 0 }      -- every 0.4 m at most: a fence post's pipe is 0.1 m thick
+do
+	local n = math.ceil(HW / 0.4)
+	for i = 1, n do
+		ACROSS[#ACROSS + 1] = -HW * i / n
+		ACROSS[#ACROSS + 1] = HW * i / n
+	end
+end
 local SPOT = nil          -- a token that is none of the above: a spot's name
 for w in pairs(TOK) do
 	if w ~= "fence" and w ~= "concrete" and w ~= "door" and w ~= "btr" then
@@ -110,8 +122,25 @@ local function speed_of(o)
 	return v
 end
 
--- flat open ground from p along d (a car's width: the line and 1.1 m to each side, 0.6 and 1.3 m up), up to max m;
--- rays both ways over each 2 m (one-sided faces)
+-- a standing plank or chain-link fence piece (E59) by a point: the ram breaks it on the way (a chain-link piece 14 kJ, a
+-- Niva at 16 km/h), so it closes no run (the BTR's way past the pipe crosses fence 449 4 m before the wall)
+local function fence_at(p, rq)
+	-- only its chain-link or planks: a post (metal_pipe) stays standing when the piece breaks (ram_btr_03 stopped on one)
+	local m = rq and rq.mtl and rq.mtl.m_Name or ""
+	if rq and not (string.find(m, "setka", 1, true) or string.find(m, "wood", 1, true)) then
+		return false
+	end
+	local s = level.statics_near and level.statics_near(p, 2.2, "wood_fence,mesh_fence") or ""
+	for rec in string.gmatch(s, "[^;]+") do
+		if rec:match("^%d+|[%w_]+|[%d%.%-]+|[%d%.%-]+|[%d%.%-]+|[%d%.%-]+|[%d%.%-]+|[%d%.%-]+|(%d+)") == "0" then
+			return true
+		end
+	end
+	return false
+end
+
+-- flat open ground from p along d (a car's width: ACROSS, 0.5, 0.9 and 1.4 m up), up to max m; rays both ways over each
+-- 2 m (one-sided faces); a fence the car breaks does not close it
 local function open_run(p, d, max)
 	local g0 = ground_at(p, 3)
 	if not g0 then
@@ -125,17 +154,21 @@ local function open_run(p, d, max)
 		if not g or math.abs(g - last) > 0.45 then
 			break
 		end
-		for _, s in ipairs({ 0, -1.1, 1.1 }) do
-			for _, h in ipairs({ 0.6, 1.3 }) do
+		local over = ground_at(q, 25) -- nothing overhead: pm_car.spawn drops a car from 30 m up (ram_04 landed on a roof)
+		if not over or math.abs(over - g) > 0.5 then
+			break
+		end
+		for _, s in ipairs(ACROSS) do
+			for _, h in ipairs({ 0.5, 0.9, 1.4 }) do
 				-- both ways: the level's faces are one-sided to rays (a wall seen from behind is not there)
 				local from = v3(p.x + d.x * (k - 2) + side.x * s, last + h, p.z + d.z * (k - 2) + side.z * s)
 				local rq = level.ray_query(from, d, 2, rq_target.rqtBoth, db.actor)
-				if rq.result and rq.range < 2 then
+				if rq.result and rq.range < 2 and not fence_at(along(from, d, rq.range), rq) then
 					return len, rough
 				end
 				local back = v3(p.x + d.x * k + side.x * s, last + h, p.z + d.z * k + side.z * s)
 				rq = level.ray_query(back, vector():set(d):mul(-1), 2, rq_target.rqtBoth, db.actor)
-				if rq.result and rq.range < 2 then
+				if rq.result and rq.range < 2 and not fence_at(along(back, d, -rq.range), rq) then
 					return len, rough
 				end
 			end
@@ -185,15 +218,29 @@ local function find_wall()
 		local a = i * math.pi / 18
 		local d = v3(math.sin(a), 0, math.cos(a))
 		local side = v3(d.z, 0, -d.x)
-		for _, sft in ipairs({ 0, -8, 8 }) do
+		for _, sft in ipairs({ 0, -2, 2, -8, 8 }) do
 			for _, R in ipairs({ 30, 45, 60 }) do
 				local from = along(along(c, d, R), side, sft)
 				from.y = lo + 0.9
 				local g = ground_at(from, 3)
 				if g and g < from.y - 0.4 and g > from.y - 2.5 then
-					local rq = level.ray_query(from, vector():set(d):mul(-1), R + 10, rq_target.rqtStatic, db.actor)
-					if rq.result and rq.range > 3 then
-						local hit = along(from, d, -rq.range)
+					-- through fences the car breaks on the way, to the first thing behind them
+					local o, left = from, R + 10
+					local rq = level.ray_query(o, vector():set(d):mul(-1), left, rq_target.rqtStatic, db.actor)
+					for _ = 1, 4 do
+						if not rq.result or left - rq.range < 3 then
+							break
+						end
+						local at = along(o, d, -rq.range)
+						if level.destruct_piece_at(along(at, d, -0.1)) >= 0 or not fence_at(at, rq) then
+							break -- the building's piece (a fence by the wall does not hide it) or something solid
+						end
+						o = along(o, d, -(rq.range + 0.3))
+						left = left - rq.range - 0.3
+						rq = level.ray_query(o, vector():set(d):mul(-1), left, rq_target.rqtStatic, db.actor)
+					end
+					if rq.result and from:distance_to(o) + rq.range > 3 then
+						local hit = along(o, d, -rq.range)
 						local pc = level.destruct_piece_at(along(hit, d, -0.1))
 						if pc >= 0 and level.destruct_piece_state(pc) == 0 and level.destruct_piece_pos(pc):distance_to(hit) < 2.2 then
 							seen = seen + 1
@@ -341,10 +388,40 @@ local function find_spot(name)
 			local run = d:magnitude()
 			d:normalize()
 			trace("spot %s: %s, from %s to %s (%.0f m)", sp.name, sp.what, vs(sp.from), vs(sp.to), run)
-			return { d = d, hit = vector():set(sp.to), run = run + 3, spot = sp.name }
+			return { d = d, hit = vector():set(sp.to), run = run + 3, spot = sp.name, wall = sp.wall }
 		end
 	end
 	return nil, "no ramming spot '" .. name .. "' on " .. level.name()
+end
+
+-- the wall before the bumper (level.destruct_wall_probe: z >= 10 on a building's piece): rays along the run into the wall
+-- across 4 m to either side of the line, at four heights; "P" a piece, "#" the level's own (a column, the frame: the car
+-- stops on it whatever the pieces round it take - ram_btr_05..08 stopped on one at the corner), "." nothing within 6 m
+local function wall_map(hit, d)
+	if not level.destruct_wall_probe then
+		return
+	end
+	local right = v3(-d.z, 0, d.x) -- the driver's right (d points out of the wall)
+	local into = vector():set(d):mul(-1)
+	local g = ground_at(along(hit, d, 3), 3) or (hit.y - 0.9)
+	for _, h in ipairs({ 2.1, 1.5, 0.9, 0.4 }) do
+		local row, nearest = {}, 99
+		for i = -16, 16 do
+			local o = along(along(hit, d, 3), right, i * 0.25)
+			o.y = g + h
+			local r = level.destruct_wall_probe(o, into, 6)
+			if r.x < 0 then
+				row[#row + 1] = "."
+			else
+				row[#row + 1] = r.z >= 10 and "P" or "#"
+				nearest = math.min(nearest, r.x - 3)
+			end
+			if i == 0 then
+				row[#row + 1] = "|"
+			end
+		end
+		trace("wall map %.1f m up (left -4 m .. right +4 m): %s (nearest %.2f m behind the line's hit)", h, table.concat(row), nearest)
+	end
 end
 
 -- a cine camera beside the impact: across the run, a little back from the wall and up, a clear line to the hit
@@ -386,8 +463,9 @@ function update()
 		local o = car_obj()
 		if o then
 			local car = o:get_car()
-			trace("%s: car %s speed %.1f m/s health %.3f, in %s; %s", st.stage, vs(o:position()), speed_of(o), car and car:GetfHealth() or -1,
-				tostring(in_car()), level.ram_info and level.ram_info() or "no E72")
+			trace("%s: car %s speed %.1f m/s health %.3f, in %s, off the line %+.2f m (%s); %s", st.stage, vs(o:position()), speed_of(o),
+				car and car:GetfHealth() or -1, tostring(in_car()), st.lat or 0, st.steer == key_bindings.kL_STRAFE and "left" or
+				st.steer == key_bindings.kR_STRAFE and "right" or "-", level.ram_info and level.ram_info() or "no E72")
 		end
 	end
 	if st.cam_p and (st.stage == "coast" or st.stage == "watch") then
@@ -421,6 +499,9 @@ function update()
 			return
 		end
 		st.target = t
+		if t.wall or not SPOT then
+			wall_map(t.hit, t.d)
+		end
 		local L = math.min(t.run, 44) - 3
 		local p = along(t.hit, t.d, L)
 		st.start = p
@@ -463,7 +544,8 @@ function update()
 		local past = vector():sub(p, st.target.hit):dotproduct(st.fwd)
 		level.cine_cam(st.cam_p, vector():sub(st.cam_t, st.cam_p), 55) -- every frame: a hit must not drop the shot
 		local ev = pm_ram and pm_ram.last_events or {}
-		local want = FENCE and "statics" or DOOR and "door" or (not SPOT) and "piece" or nil
+		local wall = not SPOT or st.target.wall -- a spot on a building's wall counts its pieces, as ram does
+		local want = FENCE and "statics" or DOOR and "door" or wall and "piece" or nil
 		for _, e in ipairs(ev) do
 			if not st.first_hit and (want == nil or e.kind == want) then
 				st.first_hit = now
@@ -489,8 +571,31 @@ function update()
 				level.statics_near and level.statics_near(p, 8, "") or "-")
 			st.gas_until = math.min(st.gas_until, now + 600)
 		end
+		-- hold the line: a spot's run leaves a BTR 0.3-0.5 m a side between the level's posts and pipes (ram_btr_04 drifted
+		-- 0.4 m on 17 m and met one); A / D on the side error 0.8 s ahead
+		local right = v3(st.fwd.z, 0, -st.fwd.x)
+		st.lat = vector():sub(p, st.target.hit):dotproduct(right)
+		local steer = nil
+		if not st.first_hit and past < -1.5 then
+			local hd = o:direction()
+			local u = st.lat + 0.8 * sp * (hd.x * right.x + hd.z * right.z)
+			steer = (u > 0.06) and key_bindings.kL_STRAFE or (u < -0.06) and key_bindings.kR_STRAFE or nil
+		end
+		if steer ~= st.steer then
+			if st.steer then
+				key_up(st.steer)
+			end
+			if steer then
+				key_down(steer)
+			end
+			st.steer = steer
+		end
 		if (st.first_hit and now > st.first_hit + 3000) or now > st.gas_until or past > 7 then
 			key_up(key_bindings.kFWD)
+			if st.steer then
+				key_up(st.steer)
+				st.steer = nil
+			end
 			key_down(key_bindings.kJUMP)
 			trace("off the gas: %.1f m past the wall's face", past)
 			go("coast", 2500)
@@ -517,9 +622,10 @@ function update()
 		trace("broken: pieces %d, statics %d, trees %d, props %d, doors %d; %s", n.piece, n.statics, n.tree, n.prop, n.door,
 			level.ram_info and level.ram_info() or "-")
 		trace("destruct: %s", level.destruct_info and level.destruct_info() or "-")
-		local broke = FENCE and n.statics or DOOR and n.door or SPOT and (n.piece + n.statics + n.door + n.tree + n.prop) or n.piece
-		local ok = broke >= ((FENCE or DOOR or SPOT) and 1 or 2) and past >= 0.5 and in_car() and car and car:GetfHealth() > 0.3
-		report(string.format("%s: %d broken (hit at %.1f m/s), the car %.1f m past the wall's face, in it %s, health %.2f",
-			ok and "PASS" or "FAIL", broke, st.hit_speed or 0, past, tostring(in_car()), car and car:GetfHealth() or -1))
+		local wall = not FENCE and not DOOR and (not SPOT or st.target.wall)
+		local broke = FENCE and n.statics or DOOR and n.door or wall and n.piece or (n.piece + n.statics + n.door + n.tree + n.prop)
+		local ok = broke >= (wall and 2 or 1) and past + NOSE >= 1.5 and in_car() and car and car:GetfHealth() > 0.3
+		report(string.format("%s: %d broken (hit at %.1f m/s), the car's nose %.1f m past the wall's face, in it %s, health %.2f",
+			ok and "PASS" or "FAIL", broke, st.hit_speed or 0, past + NOSE, tostring(in_car()), car and car:GetfHealth() or -1))
 	end
 end
