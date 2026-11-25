@@ -348,7 +348,11 @@ local function after_load()
 	if I.active ~= 1 then
 		return "FAIL save: no reboot after the load"
 	end
-	local t_ok = I.t >= t_saved - 0.6 and I.t <= t_saved + 2.5
+	-- the reboot went on from the saved time: what the clock shows now is that plus the time since the load (run() waits
+	-- 3 s before this; reboot_07 failed a fixed +2.5 s with 9.13 against 6.03 saved)
+	local since = (time_global() - st.t0) / 1000
+	local t_ok = I.t >= t_saved - 0.6 and I.t <= t_saved + since + 1.5
+	trace("after the load: the reboot's clock %.2f, saved %.2f, %.2f s since the test came up", I.t, t_saved, since)
 	local bands = {}
 	for id, _ in pairs(db.storage) do
 		local o = level.object_by_id(id)
@@ -397,7 +401,7 @@ function update()
 			return
 		end
 		local sc = portal_mod.setting("autotest") or ""
-		st = { part = sc:match("^[^:]+:(.+)$") or "", co = coroutine.create(run), actor = db.actor }
+		st = { part = sc:match("^[^:]+:(.+)$") or "", co = coroutine.create(run), actor = db.actor, t0 = time_global() }
 		portal_mod.trace("AUTOTEST armed (reboot) level=" .. level.name())
 	end
 	if st.done then
