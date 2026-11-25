@@ -1,5 +1,6 @@
 -- Lab scenario "vision" (engine E76, xrGame/portal_mod_vision.cpp): the T-800's machine vision. Save "all" (Cordon).
---   vision          fight, then ghost
+--   vision          mods, fight, then ghost
+--   vision:mods     the My Mods window opened on the vision's page for a frame (its row there and ticked), closed as it was
 --   vision:fight    three bandits ahead (13-22 m); the vision on by its key (J, through the level's key path as a player
 --                   presses it); the boot; the view swept across them; held on the first one - the lock, the card typed
 --                   out; single AK-74 rounds until he falls (the kill stamp), the same with the second; the third shoots
@@ -536,6 +537,29 @@ local function export_part()
 	return true
 end
 
+-- the My Mods window on the vision's page, held for a frame and closed with nothing changed: the row is there, its tick
+-- is the switch the engine reads
+local function mods_row()
+	local dlg = mod_manager.mods_dialog(nil)
+	level.start_stop_menu(dlg, true)
+	local row = nil
+	for _, r in ipairs(dlg.rows) do
+		if r.mod.id == "vision" then
+			row = r
+		end
+	end
+	if row and dlg.show_page then
+		dlg:show_page(row.page or 1)
+	end
+	trace("mods window: %d rows, vision row %s, page %s of %s, ticked %s", #dlg.rows, tostring(row ~= nil), tostring(row and row.page),
+		tostring(dlg.pages), tostring(row and row.check:GetCheck()))
+	trace("mark mods_window t=%d", now())
+	wait(2500)
+	dlg:on_cancel()
+	wait(800)
+	return row ~= nil and row.check:GetCheck() == true
+end
+
 local function run()
 	wait(3500)
 	st.each = function()
@@ -550,6 +574,9 @@ local function run()
 	local part = (portal_mod.setting("autotest") or ""):match(":(.+)$")
 	trace("part %s, E76 %s, info %s", tostring(part), tostring(level.vision_info ~= nil), level.vision_info and level.vision_info() or "-")
 	local res = {}
+	if not part or part == "mods" then
+		res[#res + 1] = "mods " .. (mods_row() and "PASS" or "FAIL")
+	end
 	if not part or part == "fight" or part == "replay" or part == "export" then
 		local ok = fight(part == "replay")
 		res[#res + 1] = "fight " .. (ok and "PASS" or "FAIL")
