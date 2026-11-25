@@ -1,0 +1,1581 @@
+-- Radio reinforcements (patch E73, scripts only).
+-- A camp or post (a smart terrain's gulag) whose people see an attacker radios for help: one of them who sees him calls
+-- (his voice and the radio's squawk from where he stands, a radio line on the HUD); the base answers; after a delay a
+-- squad of that faction - the level's own respawn sections, so their numbers, outfits and guns are the location's -
+-- comes from the nearest base of theirs or the level's edge and runs to the fight under script, and is let go to its own
+-- AI there (or as soon as it sees the attacker). The military on Cordon and Agroprom (where the game has its own
+-- Mi-24s) send a Mi-24 on the second call: the engine's own helicopter AI, its enemy set, circling the fight with its
+-- gun and rockets. The camp calls again when the attacker keeps killing (escalate_kills of its people since the last
+-- call), at most max_calls times an alert, min_call_gap s apart; after the alert (calm_time s with nobody of the camp
+-- seeing an enemy) it is quiet for cooldown s. Then the squads go back where they came from and leave the level
+-- (released out of the player's sight); the helicopter flies off.
+-- Config: config\portal_mod\pm_reinforce.ltx. My Mods switch: "reinforce". Lab scenario: pm_reinforce_test.
+-- For the bot: camps(), camp(id or name), squads(), called(camp), eta(camp), call(camp, attacker_id), subscribe(fn)
+-- (README "Radio reinforcements").
+
+SECTION = "pm_reinforce"
+
+local st = nil
+local cfgc = {}
+local BAD_LV = 4294967295
+local listeners = {}
+
+local function trace(fmt, ...)
+	portal_mod.trace("pm_reinforce: " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.1f, %.1f, %.1f)", p.x, p.y, p.z)
+end
+
+local DOWN = v3(0, -1, 0)
+
+local function cfg(key, def)
+	if cfgc[key] == nil then
+		local ini = system_ini()
+		if ini:section_exist(SECTION) and ini:line_exist(SECTION, key) then
+			cfgc[key] = type(def) == "number" and ini:r_float(SECTION, key) or ini:r_string(SECTION, key)
+		else
+			cfgc[key] = def
+		end
+	end
+	return cfgc[key]
+end
+
+local function ini_str(sect, key)
+	local ini = system_ini()
+	if ini:section_exist(sect) and ini:line_exist(sect, key) then
+		return ini:r_string(sect, key)
+	end
+	return nil
+end
+
+local function split(s, sep)
+	local t = {}
+	for part in string.gmatch(s or "", "([^" .. sep .. "]+)") do
+		part = part:match("^%s*(.-)%s*$")
+		if part ~= "" then
+			t[#t + 1] = part
+		end
+	end
+	return t
+end
+
+function enabled()
+	return not mod_manager or not mod_manager.enabled or mod_manager.enabled("reinforce")
+end
+
+local function emit(ev, data)
+	for _, fn in ipairs(listeners) do
+		pcall(fn, ev, data)
+	end
+end
+
+local function flat_dist(a, b)
+	local dx, dz = a.x - b.x, a.z - b.z
+	return math.sqrt(dx * dx + dz * dz)
+end
+
+local function ground_y(p, up)
+	local top = v3(p.x, p.y + (up or 2), p.z)
+	local rq = level.ray_query(top, DOWN, (up or 2) + 400, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+local function valid_lv(lv)
+	return lv and lv < BAD_LV and (not level.valid_vertex_id or level.valid_vertex_id(lv))
+end
+
+-- a walkable level vertex at p (the AI map), else nil
+local function vertex_at(p)
+	local lv = level.vertex_id(p)
+	if valid_lv(lv) and level.vertex_position(lv):distance_to(p) < 6 then
+		return lv
+	end
+	return nil
+end
+
+local function eye_of(o)
+	local ok, p = pcall(function() return o:bone_position("bip01_head") end)
+	return ok and p or vector():set(o:position()):add(v3(0, 1.6, 0))
+end
+
+-- a clear straight line between two points (static geometry only)
+local function clear_line(a, b)
+	local d = vector():sub(b, a)
+	local len = d:magnitude()
+	if len < 0.5 then
+		return true
+	end
+	d:normalize()
+	local rq = level.ray_query(a, d, len, rq_target.rqtStatic, db.actor)
+	return not rq.result
+end
+
+local function seen_by_actor(p)
+	local a = db.actor
+	if not a then
+		return false
+	end
+	local e = eye_of(a)
+	if e:distance_to(p) > 260 then
+		return false
+	end
+	return clear_line(e, vector():set(p):add(v3(0, 1.4, 0)))
+end
+
+------------------------------------------------------------------------------------------------------- faction data
+local TITLE = {
+	military = "Военные", bandit = "Бандиты", stalker = "Сталкеры", dolg = "Долг", freedom = "Свобода",
+	killer = "Наёмники", monolith = "Монолит", ecolog = "Экологи",
+}
+local BASE = {
+	military = "Штаб", bandit = "Свои", stalker = "Лагерь", dolg = "База Долга", freedom = "База Свободы",
+	killer = "Свои", monolith = "Монолит",
+}
+
+-- a camp's title: [pm_reinforce_titles] by the gulag's type, else by its name, else the faction's
+local function camp_title(name, gtype, comm)
+	local t = (gtype and ini_str("pm_reinforce_titles", gtype)) or ini_str("pm_reinforce_titles", name)
+	if t then
+		return (t:gsub('"', "")) -- (quoted in the ltx: the engine keeps spaces only inside quotes)
+	end
+	local lvl = { military = "Военный пост", bandit = "Бандиты", stalker = "Сталкеры", dolg = "Пост Долга",
+		freedom = "Пост Свободы", killer = "Наёмники", monolith = "Монолит" }
+	return lvl[comm] or name
+end
+
+-- the lines and sounds a faction's radio uses ([pm_reinforce_radio_<community>], falling back to the default section)
+local function radio_cfg(comm, key)
+	return ini_str("pm_reinforce_radio_" .. comm, key) or ini_str("pm_reinforce_radio", key)
+end
+
+local function pick(list)
+	if not list or #list == 0 then
+		return nil
+	end
+	return list[math.random(#list)]
+end
+
+-- "text | sound" pairs separated by "~"
+local function pick_line(comm, key)
+	local s = radio_cfg(comm, key)
+	local e = pick(split(s, "~"))
+	if not e then
+		return nil, nil
+	end
+	local text, snd = e:match("^(.-)%s*|%s*(.-)$")
+	if not text then
+		return (e:gsub('"', "")), nil
+	end
+	-- the text is quoted in the ltx (the engine drops spaces outside quotes)
+	return (text:gsub('"', "")), snd ~= "" and snd or nil
+end
+
+-- the squads one call of a camp sends: [pm_reinforce_<level>] <community> = "sec:n, sec:n | step 2 | step 3"
+local function squad_plan(comm, step)
+	local s = ini_str("pm_reinforce_" .. level.name(), comm) or ini_str("pm_reinforce_default", comm)
+	if not s then
+		return nil
+	end
+	local steps = split(s, "|")
+	local spec = steps[math.min(step, #steps)]
+	local out = {}
+	for _, it in ipairs(split(spec, ",")) do
+		local sec, n = it:match("^([%w_%-]+)%s*:%s*(%d+)$")
+		if not sec then
+			sec, n = it, "1"
+		end
+		local own = "pm_rf_" .. sec -- our copy with [smart_terrains] none = true (pm_reinforce.ltx)
+		if system_ini():section_exist(own) then
+			sec = own
+		end
+		if system_ini():section_exist(sec) then
+			for i = 1, tonumber(n) do
+				out[#out + 1] = sec
+			end
+		end
+	end
+	return out
+end
+
+local function heli_allowed(comm, step)
+	if comm ~= "military" then
+		return false
+	end
+	local levels = ini_str("pm_reinforce_" .. level.name(), "heli")
+	return levels == "true" and step >= cfg("heli_from_call", 2)
+end
+
+local function dispatch_delay(comm)
+	local d = tonumber(ini_str("pm_reinforce_" .. level.name(), "dispatch_" .. comm) or "") or
+		tonumber(ini_str("pm_reinforce_default", "dispatch_" .. comm) or "") or cfg("dispatch", 25)
+	return d * cfg("dispatch_scale", 1)
+end
+
+------------------------------------------------------------------------------------------------------- saved state
+-- pstor "pm_rf": "level;camp_id:calls:cooldown_left_s;...#squad|squad" where a squad is
+-- "key,camp,comm,kind,phase,step,sx,sy,sz,tx,ty,tz,id.id.id"
+local function save_state()
+	if not db.actor or not st then
+		return
+	end
+	local now = time_global()
+	local camps = {}
+	for id, c in pairs(st.camps) do
+		if c.calls > 0 or c.cooldown_until > now then
+			camps[#camps + 1] = string.format("%d:%d:%d", id, c.calls, math.max(0, math.floor((c.cooldown_until - now) / 1000)))
+		end
+	end
+	local sq = {}
+	for _, s in pairs(st.squads) do
+		if s.phase ~= "gone" and s.phase ~= "dispatch" then
+			local ids = {}
+			for _, id in ipairs(s.ids) do
+				ids[#ids + 1] = tostring(id)
+			end
+			sq[#sq + 1] = string.format("%s,%d,%s,%s,%s,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s", s.key, s.camp, s.comm, s.kind, s.phase,
+				s.step, s.spawn.x, s.spawn.y, s.spawn.z, s.target.x, s.target.y, s.target.z, table.concat(ids, "."))
+		end
+	end
+	xr_logic.pstor_store(db.actor, "pm_rf", level.name() .. ";" .. table.concat(camps, ";") .. "#" .. table.concat(sq, "|"))
+end
+
+local function load_state()
+	local s = xr_logic.pstor_retrieve(db.actor, "pm_rf", "")
+	local head, sq = s:match("^(.-)#(.*)$")
+	if not head then
+		return
+	end
+	local parts = split(head, ";")
+	if parts[1] ~= level.name() then
+		return -- squads stay on their level (the ALife keeps them; they are released the next time we see them)
+	end
+	local now = time_global()
+	for i = 2, #parts do
+		local id, calls, cd = parts[i]:match("^(%d+):(%d+):(%d+)$")
+		if id then
+			st.saved_camps[tonumber(id)] = { calls = tonumber(calls), cooldown_until = now + tonumber(cd) * 1000 }
+		end
+	end
+	for _, e in ipairs(split(sq, "|")) do
+		local f = split(e, ",")
+		if #f >= 13 then
+			local s2 = { key = f[1], camp = tonumber(f[2]), comm = f[3], kind = f[4], phase = f[5], step = tonumber(f[6]),
+				spawn = v3(tonumber(f[7]), tonumber(f[8]), tonumber(f[9])), target = v3(tonumber(f[10]), tonumber(f[11]), tonumber(f[12])),
+				ids = {}, t = now, loaded = true }
+			for id in string.gmatch(f[13], "(%d+)") do
+				s2.ids[#s2.ids + 1] = tonumber(id)
+			end
+			-- after a load the fight is gone: what was on its way or fighting goes back
+			if s2.phase == "move" or s2.phase == "fight" or s2.phase == "inbound" or s2.phase == "attack" then
+				s2.phase = s2.kind == "heli" and "leave" or "return"
+				s2.phase_set = true
+			end
+			st.squads[s2.key] = s2
+			st.seq = math.max(st.seq, tonumber(s2.key:match("(%d+)$") or "0") or 0)
+		end
+	end
+	trace("loaded: %d squads", #split(sq, "|"))
+end
+
+------------------------------------------------------------------------------------------------------- camps
+-- a camp of this level from its smart terrain (the stalkers' gulags only)
+local function camp_of(strn)
+	local id = strn.id
+	local c = st.camps[id]
+	if c then
+		return c
+	end
+	local gp = strn.gparams or {}
+	c = { id = id, name = strn:name(), gtype = gp.type, pos = vector():set(strn.position), members = {}, alive = {},
+		alert = false, calls = 0, casualties = 0, cas_at_call = 0, last_call_t = -1e9, cooldown_until = 0, last_seen_t = -1e9,
+		squads = {}, called_ids = {} }
+	local sv = st.saved_camps[id]
+	if sv then
+		c.calls_total = sv.calls
+		c.cooldown_until = sv.cooldown_until
+	end
+	st.camps[id] = c
+	return c
+end
+
+local function camp_members(strn)
+	-- npc_info holds every member (online or not); keys are ids
+	return strn.npc_info or {}
+end
+
+local function camp_community(strn)
+	local n = {}
+	for id, info in pairs(camp_members(strn)) do
+		if info.community and IsStalker(nil, info.class_id) then
+			n[info.community] = (n[info.community] or 0) + 1
+		end
+	end
+	local best, bn = nil, 0
+	for k, v in pairs(n) do
+		if v > bn then
+			best, bn = k, v
+		end
+	end
+	return best
+end
+
+local function find_camp(id_or_name)
+	if not st then
+		return nil
+	end
+	if type(id_or_name) == "number" then
+		return st.camps[id_or_name]
+	end
+	for _, c in pairs(st.camps) do
+		if c.name == id_or_name then
+			return c
+		end
+	end
+	return nil
+end
+
+-- the smart terrains of this level: the swept ones (all, offline too) and the online ones (db, from their binders)
+local function level_camps()
+	local t = {}
+	for id, so in pairs(st.sweep.strns) do
+		t[id] = so
+	end
+	for id, so in pairs(db.smart_terrain_by_id or {}) do
+		t[id] = so
+	end
+	return t
+end
+
+------------------------------------------------------------------------------------------------------- spawn points
+-- the level's changers, swept once per level (in steps, so no frame takes long)
+local function sweep_step()
+	local sw = st.sweep
+	if sw.done then
+		return
+	end
+	local sim = alife()
+	local gg = game_graph()
+	local my_level = gg:vertex(db.actor:game_vertex_id()):level_id()
+	local last = math.min(sw.next + 2500, 65534)
+	for id = sw.next, last do
+		local so = sim:object(id)
+		if so then
+			local sec = so:section_name()
+			if so.gulag and so.npc_info and so.gparams then
+				local ok, lid = pcall(function() return gg:vertex(so.m_game_vertex_id):level_id() end)
+				if ok and lid == my_level then
+					sw.strns[id] = so
+				end
+			elseif sec == "level_changer" or sec:find("level_changer") then
+				local ok, lid = pcall(function() return gg:vertex(so.m_game_vertex_id):level_id() end)
+				if ok and lid == my_level then
+					sw.changers[#sw.changers + 1] = { pos = vector():set(so.position), name = so:name(), lv = so.m_level_vertex_id }
+				end
+			end
+		end
+	end
+	sw.next = last + 1
+	if sw.next > 65534 then
+		sw.done = true
+		local n = 0
+		for _ in pairs(sw.strns) do
+			n = n + 1
+		end
+		trace("level %s: %d changers, %d smart terrains", level.name(), #sw.changers, n)
+	end
+end
+
+-- where a call's squad comes from: the level's own bases of that faction (pm_reinforce.ltx), the faction's other camps,
+-- the level changers; at spawn_min..spawn_max m from the fight, walkable, reachable, out of the player's sight; the
+-- configured bases first, then the nearest
+local function spawn_point(c, comm, target)
+	local cands = {}
+	local bases = ini_str("pm_reinforce_" .. level.name(), "from_" .. comm)
+	for _, b in ipairs(split(bases, "~")) do
+		local x, y, z = b:match("^(%-?[%d%.]+)%s*,%s*(%-?[%d%.]+)%s*,%s*(%-?[%d%.]+)$")
+		if x then
+			cands[#cands + 1] = { pos = v3(tonumber(x), tonumber(y), tonumber(z)), w = 0, what = "base" }
+		end
+	end
+	for id, strn in pairs(level_camps()) do
+		if id ~= c.id and camp_community(strn) == comm then
+			cands[#cands + 1] = { pos = vector():set(strn.position), w = 60, what = "camp " .. strn:name() }
+		end
+	end
+	for _, ch in ipairs(st.sweep.changers) do
+		cands[#cands + 1] = { pos = ch.pos, w = 120, what = "edge " .. ch.name }
+	end
+	local lo, hi = cfg("spawn_min", 110), cfg("spawn_max", 420)
+	local tlv = vertex_at(target) or level.vertex_id(target)
+	local best, bs = nil, 1e9
+	for _, cd in ipairs(cands) do
+		local d = flat_dist(cd.pos, target)
+		if d >= lo and d <= hi then
+			local lv = vertex_at(cd.pos)
+			if not lv then
+				local lv2 = level.vertex_id(cd.pos)
+				if valid_lv(lv2) and level.vertex_position(lv2):distance_to(cd.pos) < 25 then
+					lv = lv2
+				end
+			end
+			if lv then
+				local p = level.vertex_position(lv)
+				local hidden = not seen_by_actor(p) or db.actor:position():distance_to(p) > 160
+				local score = d + cd.w + (hidden and 0 or 400)
+				if score < bs then
+					local path = level.bot_path and valid_lv(tlv) and level.bot_path(lv, tlv, {}) or nil
+					if not level.bot_path or (path and #path > 0) then
+						best, bs = { pos = p, lv = lv, what = cd.what, path = path }, score
+					end
+				end
+			end
+		end
+	end
+	if best then
+		return best
+	end
+	-- nothing on the list: a walkable point on a ring round the fight, away from the player, out of his sight
+	local ap = db.actor:position()
+	local away = math.atan2(target.x - ap.x, target.z - ap.z)
+	for _, r in ipairs({ 160, 130, 200, 110, 260 }) do
+		for _, da in ipairs({ 0, 30, -30, 60, -60, 90, -90, 135, -135 }) do
+			local ang = away + math.rad(da)
+			local q = v3(target.x + math.sin(ang) * r, target.y, target.z + math.cos(ang) * r)
+			local g = ground_y(q, 200)
+			if g then
+				q.y = g
+				local lv = vertex_at(q)
+				if lv and not seen_by_actor(q) then
+					local path = level.bot_path and valid_lv(tlv) and level.bot_path(lv, tlv, {}) or nil
+					if not level.bot_path or (path and #path > 0) then
+						return { pos = level.vertex_position(lv), lv = lv, what = "ring", path = path }
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function path_len(from, path)
+	if not path or #path == 0 then
+		return nil
+	end
+	local len, p = 0, from
+	for _, lv in ipairs(path) do
+		local q = level.vertex_position(lv)
+		len = len + p:distance_to(q)
+		p = q
+	end
+	return len
+end
+
+------------------------------------------------------------------------------------------------------- sounds
+-- a sound at a point, delay s later; the sound object is kept alive while it plays
+local function play_at(snd, obj, pos, vol, maxd, delay)
+	if not snd or snd == "" then
+		return nil
+	end
+	local s = nil
+	local ok = pcall(function()
+		s = sound_object(snd)
+		s.volume = vol or 1
+		if maxd then
+			s.min_distance = 4
+			s.max_distance = maxd
+		end
+		s:play_at_pos(obj or db.actor, pos, delay or 0, sound_object.s3d)
+		st.sounds[#st.sounds + 1] = s
+		if #st.sounds > 16 then
+			table.remove(st.sounds, 1)
+		end
+	end)
+	if not ok then
+		trace("sound %s failed", snd)
+		return nil
+	end
+	return s
+end
+
+local function snd_len(s)
+	local ok, l = pcall(function() return s:length() end)
+	return ok and tonumber(l) and l > 0 and l or 1500
+end
+
+-- a voice line of the speaker's own voice set (sound_prefix: characters_voice\human_02\military\) + "help\..."
+local function voice_of(npc, rel)
+	if not rel then
+		return nil
+	end
+	if rel:find("^characters_voice") or rel:find("^script_replics") then
+		return rel
+	end
+	local ok, prefix = pcall(function() return npc:sound_prefix() end)
+	if not ok or not prefix or prefix == "" then
+		prefix = "characters_voice\\human_01\\" .. npc:character_community() .. "\\"
+	end
+	return prefix .. rel
+end
+
+-- a radio message at a speaker: the click on, the voice lines one after another ("a + b": "Приём, база!" then
+-- "Нас атакуют!"), the hiss under them (noise), the click off when the last ends
+local function radio_say(line_snd, speaker, pos, maxd, noise)
+	play_at(cfg("snd_radio_on", "script_replics\\radio\\message\\radio_turn_on_1"), speaker, pos, 0.9, 40, 0)
+	local nz = noise and play_at(cfg("snd_radio_noise", "script_replics\\radio\\message\\radio_noise_1"), speaker, pos,
+		cfg("noise_volume", 0.35), 40, 0) or nil
+	local t = 0.3
+	for _, part in ipairs(split(line_snd or "", "+")) do
+		local s = play_at(speaker and voice_of(speaker, part) or part, speaker, pos, 1, maxd, t)
+		if s then
+			t = t + snd_len(s) / 1000 + 0.2
+		end
+	end
+	t = math.max(t, 1.2)
+	play_at(cfg("snd_radio_off", "script_replics\\radio\\message\\radio_turn_off_1"), speaker, pos, 0.8, 40, t)
+	if nz then
+		st.stops[#st.stops + 1] = { t = time_global() + t * 1000 + 150, s = nz }
+	end
+end
+
+local function hud_line(head, text, ms, color)
+	if not db.actor then
+		return
+	end
+	local msg = string.format("%%c[%s]%s\\n%%c[default]%s", color or "255,150,210,140", head, text)
+	db.actor:give_game_news(msg, "ui\\ui_iconsTotal", Frect():set(0, 658, 83, 47), 0, ms or 6000)
+end
+
+------------------------------------------------------------------------------------------------------- the calls
+local function alive_count(s)
+	local n = 0
+	for _, id in ipairs(s.ids) do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			n = n + 1
+		elseif not o then
+			local so = alife():object(id)
+			if so and so.alive and so:alive() then
+				n = n + 1
+			end
+		end
+	end
+	return n
+end
+
+local function reinf_alive()
+	local n = 0
+	for _, s in pairs(st.squads) do
+		if s.kind == "foot" and s.phase ~= "gone" then
+			n = n + alive_count(s)
+		end
+	end
+	return n
+end
+
+local function attacker_obj(c)
+	return c.attacker_id and level.object_by_id(c.attacker_id) or nil
+end
+
+-- the man who radios: one of the camp who sees the attacker, alive, not wounded, nearest the camp's middle
+local function pick_caller(c)
+	local best, bd = nil, 1e9
+	for id in pairs(c.seeing or {}) do
+		local o = level.object_by_id(id)
+		if o and o:alive() and not (db.storage[id] and xr_wounded.is_wounded(o)) then
+			local d = o:position():distance_to(c.pos)
+			if d < bd then
+				best, bd = o, d
+			end
+		end
+	end
+	return best
+end
+
+local function new_squad(c, kind, step, sp)
+	st.seq = st.seq + 1
+	local s = { key = string.format("rf%d", st.seq), camp = c.id, comm = c.comm, kind = kind, step = step, phase = "dispatch",
+		spawn = sp.pos, target = vector():set(c.fight or c.pos), ids = {}, t = time_global(), from = sp.what }
+	st.squads[s.key] = s
+	c.squads[#c.squads + 1] = s.key
+	return s
+end
+
+-- the call itself: radio sequence and the squads scheduled (dispatch after the faction's delay)
+local function make_call(c, why)
+	local now = time_global()
+	c.calls = c.calls + 1
+	c.last_call_t = now
+	c.cas_at_call = c.casualties
+	c.state = "calling"
+	local step = c.calls
+	local caller = pick_caller(c)
+	c.caller_id = caller and caller:id() or nil
+	c.caller_name = caller and caller:character_name() or nil
+	local where = caller and caller:position() or c.pos
+	local target = vector():set(c.fight or c.pos)
+
+	-- what comes
+	local plan = squad_plan(c.comm, step) or {}
+	local room = cfg("max_alive", 18) - reinf_alive()
+	while #plan > math.max(room, 0) do
+		table.remove(plan)
+	end
+	local sp = (#plan > 0 or heli_allowed(c.comm, step)) and spawn_point(c, c.comm, target) or nil
+	local delay = dispatch_delay(c.comm) * (step == 1 and 1 or 0.7)
+	local eta_s = nil
+	local sqs = {}
+	if sp and #plan > 0 then
+		local s = new_squad(c, "foot", step, sp)
+		s.plan = plan
+		s.dispatch_t = now + delay * 1000
+		local len = path_len(sp.pos, sp.path) or flat_dist(sp.pos, target) * 1.3
+		s.path_len = len
+		s.eta_t = s.dispatch_t + (len / cfg("run_speed", 4.2)) * 1000
+		eta_s = math.floor((s.eta_t - now) / 1000 + 0.5)
+		sqs[#sqs + 1] = s
+	end
+	if sp and heli_allowed(c.comm, step) and not st.heli_busy then
+		local s = new_squad(c, "heli", step, sp)
+		s.dispatch_t = now + (delay + 6) * 1000
+		local d = math.max(flat_dist(sp.pos, target), cfg("heli_distance", 320))
+		s.eta_t = s.dispatch_t + (d / cfg("heli_speed", 30) + 6) * 1000
+		sqs[#sqs + 1] = s
+		st.heli_busy = s.key
+	end
+
+	-- the radio: the caller's voice, the squawk, his line on the HUD; the base's answer reply_delay s later
+	local title = c.title
+	local text, snd = pick_line(c.comm, step == 1 and "call" or "call_again")
+	if caller then
+		radio_say(snd, caller, eye_of(caller), 60, false)
+	end
+	hud_line(string.format("Рация • %s%s", title, c.caller_name and (" • " .. c.caller_name) or ""), "«" .. (text or "Нас атакуют!") .. "»", 6000)
+	local foot, heli = 0, false
+	for _, s in ipairs(sqs) do
+		if s.kind == "foot" then
+			foot = foot + #s.plan
+		else
+			heli = true
+		end
+	end
+	c.pending_reply = { t = now + cfg("reply_delay", 4) * 1000, where = vector():set(where), caller = c.caller_id, foot = foot,
+		heli = heli, eta = eta_s, step = step, none = #sqs == 0 }
+	trace("CALL %s [%s] step %d (%s): caller %s, attacker %s, casualties %d; squad %d men%s from %s, dispatch in %.0f s, eta %s s",
+		c.name, c.comm, step, why, tostring(c.caller_name), tostring(c.attacker_id), c.casualties, foot, heli and " + Mi-24" or "",
+		sp and sp.what or "-", delay, tostring(eta_s))
+	emit("call", { camp = c.id, name = c.name, step = step, foot = foot, heli = heli, eta = eta_s, caller = c.caller_id })
+end
+
+local function reply_step(c, now)
+	local r = c.pending_reply
+	if not r or now < r.t then
+		return
+	end
+	c.pending_reply = nil
+	c.state = "called"
+	local text, snd
+	if r.none then
+		text, snd = pick_line(c.comm, "reply_none")
+	elseif r.heli then
+		text, snd = pick_line(c.comm, "reply_heli")
+	else
+		text, snd = pick_line(c.comm, r.step == 1 and "reply" or "reply_again")
+	end
+	local caller = r.caller and level.object_by_id(r.caller)
+	local obj = caller and caller:alive() and caller or nil
+	radio_say(snd, nil, obj and eye_of(obj) or r.where, 45, true) -- the base's voice out of the caller's set
+	local info = ""
+	if not r.none then
+		local parts = {}
+		if r.foot > 0 then
+			parts[#parts + 1] = string.format("%d чел.", r.foot)
+		end
+		if r.heli then
+			parts[#parts + 1] = "Ми-24"
+		end
+		info = string.format("\\n%%c[255,160,160,160]подкрепление: %s%s", table.concat(parts, " + "),
+			r.eta and string.format(", ~%d с", r.eta) or "")
+	end
+	hud_line("Рация • " .. (BASE[c.comm] or "База"), "«" .. (text or "Принял.") .. "»" .. info, 7000, "255,200,190,120")
+end
+
+------------------------------------------------------------------------------------------------------- the squads
+local function release_obj(id)
+	local so = alife():object(id)
+	if so then
+		pcall(function() alife():release(so, true) end)
+	end
+end
+
+local function hostile_to(o, att)
+	if att and att:alive() then
+		pcall(function() o:set_relation(game_object.enemy, att) end)
+	end
+end
+
+-- under script to p, running with the weapon ready (calm: walking, weapon down - the way home). The action must carry a
+-- move: with none the engine never updates a scripted stalker's movement (CScriptEntity::bfAssignMovement returns at
+-- once and CAI_Stalker's never calls movement().update) - take reinforce_01/02: a look alone, they stood.
+local function run_to(o, p, calm)
+	local lv = vertex_at(p) or level.vertex_id(p)
+	if not valid_lv(lv) then
+		return false
+	end
+	if not o:get_script() then
+		o:script(true, script_name())
+	end
+	local dest = level.vertex_position(lv)
+	o:reset_action_queue()
+	pcall(function() o:set_path_type(game_object.level_path) end)
+	pcall(function() o:set_dest_level_vertex_id(lv) end)
+	action(o, move(move.standing, calm and move.walk or move.run, move.line, dest),
+		look(look.point, vector():set(dest):add(v3(0, 1.5, 0))), anim(calm and anim.free or anim.danger),
+		cond(cond.move_end))
+	return true
+end
+
+local function let_go(o, att)
+	if o:get_script() then
+		o:script(false, script_name())
+	end
+	hostile_to(o, att)
+	if att and att:alive() then
+		pcall(function() o:make_object_visible_somewhen(att) end)
+	end
+end
+
+local function spawn_foot(s, c)
+	local base = s.spawn
+	local gv = db.actor:game_vertex_id()
+	local n = #s.plan
+	for i, sec in ipairs(s.plan) do
+		local ang = (i / n) * 2 * math.pi
+		local r = i == 1 and 0 or 2.2
+		local q = v3(base.x + math.sin(ang) * r, base.y, base.z + math.cos(ang) * r)
+		local lv = vertex_at(q) or s.spawn_lv or level.vertex_id(base)
+		if valid_lv(lv) then
+			local se = alife():create(sec, level.vertex_position(lv), lv, gv)
+			if se then
+				pcall(function() alife():set_switch_offline(se.id, false) end)
+				pcall(function() alife():set_switch_online(se.id, true) end)
+				s.ids[#s.ids + 1] = se.id
+				c.called_ids[#c.called_ids + 1] = se.id
+			end
+		end
+	end
+	s.phase = "spawn"
+	s.t = time_global()
+	trace("SQUAD %s for %s: %d spawned at %s (%s): %s", s.key, c.name, #s.ids, vs(base), s.from, table.concat(s.plan, " "))
+	emit("dispatch", { key = s.key, camp = c.id, kind = "foot", ids = s.ids })
+end
+
+local function spawn_heli(s, c)
+	local tgt = s.target
+	local dir = vector():sub(s.spawn, tgt)
+	dir.y = 0
+	if dir:magnitude() < 1 then
+		dir = v3(0, 0, 1)
+	end
+	dir:normalize()
+	local d = math.max(flat_dist(s.spawn, tgt), cfg("heli_distance", 320))
+	local p = vector():set(tgt):add(vector():set(dir):mul(d))
+	local g = ground_y(v3(p.x, tgt.y + 300, p.z), 0) or tgt.y
+	p.y = math.max(g, tgt.y) + cfg("heli_height", 45)
+	local a = db.actor
+	local se = alife():create(cfg("heli_section", "helicopter"), p, a:level_vertex_id(), a:game_vertex_id())
+	if not se then
+		trace("HELI spawn failed")
+		return
+	end
+	pcall(function() alife():set_switch_offline(se.id, false) end)
+	pcall(function() alife():set_switch_online(se.id, true) end)
+	s.ids = { se.id }
+	c.called_ids[#c.called_ids + 1] = se.id
+	s.spawn = vector():set(p)
+	s.phase = "spawn"
+	s.t = time_global()
+	trace("HELI %s for %s: spawned %d at %s, %.0f m from the fight", s.key, c.name, se.id, vs(p), d)
+	emit("dispatch", { key = s.key, camp = c.id, kind = "heli", ids = s.ids })
+end
+
+local HELI_CLS = {}
+for _, k in ipairs({ "script_heli", "helicopter" }) do
+	local ok, v = pcall(function() return clsid[k] end)
+	if ok and v then
+		HELI_CLS[v] = true
+	end
+end
+
+local function heli_of(o)
+	if not o or not HELI_CLS[o:clsid()] then
+		return nil
+	end
+	local ok, h = pcall(function() return o:get_helicopter() end)
+	return ok and h or nil
+end
+
+-- a helicopter spawned without [logic] has no binder (bind_heli): its fire and its death are ours, as the binder's
+local function heli_health(h)
+	if h.m_dead then
+		return
+	end
+	local hp = h:GetfHealth()
+	if hp < cfg("heli_flame", 0.3) and not h.m_flame_started then
+		h:StartFlame()
+	end
+	if hp <= 0.005 then
+		h:Die()
+	end
+end
+
+-- the middle of the helicopter's circle over the fight: the engine flies the circle at the middle's height, so it is
+-- put heli_attack_height over the highest ground (and roofs: rays from above) round the circle
+local function round_center(tgt)
+	local r = cfg("heli_round", 50)
+	local top = tgt.y
+	for i = 0, 11 do
+		local ang = i * math.pi / 6
+		local g = ground_y(v3(tgt.x + math.sin(ang) * r, tgt.y + 120, tgt.z + math.cos(ang) * r), 0)
+		if g and g > top then
+			top = g
+		end
+	end
+	return v3(tgt.x, top + cfg("heli_attack_height", 30), tgt.z)
+end
+
+local function squad_target(s, c, att)
+	if att and att:alive() then
+		return att:position()
+	end
+	return c and (c.fight or c.pos) or s.target
+end
+
+local function step_foot(s, c, now)
+	local att = c and attacker_obj(c)
+	local alive = 0
+	local first_arrive = false
+	if s.phase == "spawn" then
+		local all = true
+		for _, id in ipairs(s.ids) do
+			if not level.object_by_id(id) then
+				all = false
+			end
+		end
+		if all or now - s.t > 8000 then
+			s.phase = "move"
+			s.t = now
+			s.order_t = 0
+		else
+			return
+		end
+	end
+	if s.phase == "move" and c and not c.alert and now - (c.last_seen_t or 0) > cfg("calm_time", 75) * 1000 then
+		s.phase = "return"
+		s.phase_set = true
+		s.t = now
+	end
+	local tgt = squad_target(s, c, att)
+	s.target = vector():set(tgt)
+	-- their ways are set again when the attacker has moved 6 m, or every 8 s
+	local reorder = now >= (s.order_t or 0) or not s.order_tgt or flat_dist(s.order_tgt, tgt) > 6
+	if reorder then
+		s.order_t = now + 8000
+		s.order_tgt = vector():set(tgt)
+	end
+	local near_n, dmin = 0, 1e9
+	for k, id in ipairs(s.ids) do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			alive = alive + 1
+			local d = o:position():distance_to(tgt)
+			dmin = math.min(dmin, d)
+			if s.phase == "move" or s.phase == "fight" then
+				s.freed = s.freed or {}
+				s.mode = s.mode or {}
+				s.prog = s.prog or {}
+				if not s.freed[id] then
+					-- under script until he sees the attacker or is close: then his own AI fights. One who does not move
+					-- under script (6 s without 1.5 m) is left to his own AI with the attacker in his memory: the
+					-- stalker's combat goes to him by itself.
+					local sees = att and att:alive() and o:see(att)
+					local pos = o:position()
+					local pr = s.prog[id]
+					if sees or d < cfg("engage_dist", 40) then
+						let_go(o, att)
+						s.freed[id] = true
+						near_n = near_n + 1
+						trace("SQUAD %s: %d at the fight (%.0f m off, %s, %s)", s.key, id, d, sees and "sees him" or "close",
+							s.mode[id] or "script")
+					elseif s.mode[id] == "ai" then
+						if now >= (pr.memo or 0) then
+							pr.memo = now + 4000
+							hostile_to(o, att)
+							if att and att:alive() then
+								pcall(function() o:make_object_visible_somewhen(att) end)
+							end
+						end
+					else
+						if reorder or not o:get_script() then
+							-- each man to a spot round the target (spread, so they do not file up)
+							local ang = (k / #s.ids) * 2 * math.pi + (s.seed or 0)
+							local q = v3(tgt.x + math.sin(ang) * 7, tgt.y, tgt.z + math.cos(ang) * 7)
+							if not run_to(o, q) then
+								run_to(o, tgt)
+							end
+							hostile_to(o, att)
+						end
+						if not pr then
+							s.prog[id] = { p = vector():set(pos), t = now }
+						elseif pos:distance_to(pr.p) > 1.5 then
+							pr.p, pr.t, pr.moved = vector():set(pos), now, true
+						elseif now - pr.t > cfg("stuck_time", 6) * 1000 then
+							trace("SQUAD %s: %d stands under script (%s, %.0f m off): to his own AI", s.key, id,
+								pr.moved and "stopped" or "never moved", d)
+							let_go(o, att)
+							s.mode[id] = "ai"
+						end
+					end
+				else
+					if o:get_script() then
+						let_go(o, att)
+					end
+					if att and att:alive() and now >= (s.memo_t or 0) then
+						pcall(function() o:make_object_visible_somewhen(att) end) -- the radio keeps them on him
+					end
+				end
+			elseif s.phase == "return" then
+				if s.phase_set or reorder then
+					-- home, unless he sees an enemy now (then his own AI fights; the one remembered from the fight
+					-- does not hold him)
+					local e = o:best_enemy()
+					if e and e:alive() and o:see(e) then
+						if o:get_script() then
+							o:script(false, script_name())
+						end
+					else
+						run_to(o, s.spawn, true)
+					end
+				end
+				local far = o:position():distance_to(db.actor:position())
+				if (o:position():distance_to(s.spawn) < 12 or now - s.t > cfg("return_time", 300) * 1000) and
+					far > cfg("despawn_dist", 90) and not seen_by_actor(o:position()) then
+					trace("SQUAD %s: %d back, released", s.key, id)
+					release_obj(id)
+				end
+			end
+		elseif not o then
+			-- offline (far from the player) while going back: gone
+			local so = alife():object(id)
+			if so and so.alive and so:alive() then
+				if s.phase == "return" then
+					release_obj(id)
+				else
+					alive = alive + 1
+				end
+			end
+		end
+	end
+	s.phase_set = false
+	if now >= (s.memo_t or 0) then
+		s.memo_t = now + 10000
+	end
+	if (s.phase == "move" or s.phase == "fight") and now >= (s.diag_t or 0) then
+		-- where each man is (the lab reads this: under script / his own AI / at the fight, metres off)
+		s.diag_t = now + 5000
+		local parts = {}
+		for _, id in ipairs(s.ids) do
+			local o = level.object_by_id(id)
+			if o and o:alive() then
+				parts[#parts + 1] = string.format("%d:%.0fm,%s%s", id, o:position():distance_to(tgt),
+					s.freed and s.freed[id] and "fight" or (s.mode and s.mode[id] or "script"), o:get_script() and "*" or "")
+			end
+		end
+		trace("SQUAD %s %s: %s", s.key, s.phase, table.concat(parts, " "))
+	end
+	if s.phase == "move" and near_n > 0 and not s.arrived then
+		s.arrived = now
+		s.phase = "fight"
+		first_arrive = true
+	end
+	if s.phase == "fight" and c and not c.alert and now - (c.last_seen_t or 0) > cfg("calm_time", 75) * 1000 then
+		s.phase = "return"
+		s.phase_set = true
+		s.t = now
+		trace("SQUAD %s: the alert is over, %d go back", s.key, alive)
+	end
+	s.alive = alive
+	s.dist = dmin < 1e8 and dmin or nil
+	if s.phase == "move" then
+		s.eta_t = now + ((s.dist or 0) * 1.25 / cfg("run_speed", 4.2)) * 1000
+	end
+	if first_arrive and c then
+		emit("arrive", { key = s.key, camp = c.id, kind = "foot" })
+		hud_line("Рация • " .. (BASE[s.comm] or "База"), "«" .. (pick_line(s.comm, "arrive") or "Мы на месте!") .. "»", 4500, "255,200,190,120")
+	end
+	if alive == 0 and s.phase ~= "spawn" then
+		trace("SQUAD %s: nobody left (%s)", s.key, s.phase)
+		if c and s.phase ~= "return" then
+			c.squads_lost = (c.squads_lost or 0) + 1 -- killed, not gone home
+		end
+		s.phase = "gone"
+	end
+end
+
+local function step_heli(s, c, now)
+	local id = s.ids[1]
+	local o = id and level.object_by_id(id)
+	local h = heli_of(o)
+	if s.phase == "spawn" then
+		if not h then
+			if now - s.t > 8000 then
+				trace("HELI %s never came online", s.key)
+				s.phase = "gone"
+			end
+			return
+		end
+		h:TurnEngineSound(true)
+		h.m_use_rocket_on_attack = false
+		h.m_use_mgun_on_attack = false
+		h:ClearEnemy()
+		h:SetMaxVelocity(cfg("heli_speed", 30))
+		local t = s.target
+		h:SetDestPosition(v3(t.x, math.max(o:position().y - 10, t.y + cfg("heli_attack_height", 30)), t.z))
+		h:SetSpeedInDestPoint(cfg("heli_speed", 30) * 0.5)
+		s.phase = "inbound"
+		s.t = now
+		return
+	end
+	if not h then
+		if s.phase ~= "gone" then
+			local so = id and alife():object(id)
+			if not so then
+				s.phase = "gone"
+				st.heli_busy = nil
+			end
+		end
+		return
+	end
+	if h.m_dead or h:GetfHealth() <= 0.005 then
+		if not h.m_dead then
+			h:Die()
+		end
+		if s.phase ~= "down" then
+			trace("HELI %s down", s.key)
+			emit("heli_down", { key = s.key, camp = s.camp })
+			s.phase = "down"
+			st.heli_busy = nil
+			if c then
+				c.squads_lost = (c.squads_lost or 0) + 1
+			end
+		end
+		return
+	end
+	if h:piloted() then -- the player took it (E44): not ours any more
+		trace("HELI %s taken by the player", s.key)
+		s.phase = "gone"
+		st.heli_busy = nil
+		return
+	end
+	heli_health(h)
+	local att = c and attacker_obj(c)
+	local tgt = squad_target(s, c, att)
+	local pos = o:position()
+	s.alive = 1
+	s.dist = flat_dist(pos, tgt)
+	if s.phase == "inbound" then
+		s.eta_t = now + (math.max(s.dist - cfg("heli_engage", 140), 0) / cfg("heli_speed", 30)) * 1000
+		if now >= (s.order_t or 0) then
+			s.order_t = now + 3000
+			h:SetDestPosition(round_center(tgt))
+		end
+		if s.dist < cfg("heli_engage", 140) then
+			s.phase = "attack"
+			s.t = now
+			s.arrived = now
+			h.m_use_rocket_on_attack = true
+			h.m_use_mgun_on_attack = true
+			h:SetMaxVelocity(cfg("heli_round_speed", 16))
+			if att and att:alive() then
+				h:SetEnemy(att)
+			end
+			h:GoPatrolByRoundPath(round_center(tgt), cfg("heli_round", 50), true)
+			s.round_c = vector():set(tgt)
+			trace("HELI %s over the fight (%.0f m), enemy %s", s.key, s.dist, tostring(att and att:id()))
+			emit("arrive", { key = s.key, camp = s.camp, kind = "heli" })
+			hud_line("Рация • Ми-24", "«" .. (pick_line("military", "heli_arrive") or "Вижу цель, работаю.") .. "»", 4500, "255,200,190,120")
+		end
+		return
+	end
+	if s.phase == "attack" then
+		if now >= (s.order_t or 0) then
+			s.order_t = now + 2000
+			if att and att:alive() then
+				h:SetEnemy(att)
+				if flat_dist(s.round_c, tgt) > 25 then
+					h:GoPatrolByRoundPath(round_center(tgt), cfg("heli_round", 50), true)
+					s.round_c = vector():set(tgt)
+				end
+			else
+				h:ClearEnemy()
+			end
+		end
+		if (c and not c.alert and now - (c.last_seen_t or 0) > cfg("calm_time", 75) * 1000) or (att and not att:alive()) or
+			now - s.t > cfg("heli_time", 240) * 1000 then
+			s.phase = "leave"
+			s.phase_set = true
+		end
+	end
+	if s.phase == "leave" then
+		if s.phase_set then
+			s.phase_set = false
+			h:ClearEnemy()
+			h.m_use_rocket_on_attack = false
+			h.m_use_mgun_on_attack = false
+			h:SetMaxVelocity(cfg("heli_speed", 30))
+			h:SetDestPosition(v3(s.spawn.x, math.max(s.spawn.y, pos.y), s.spawn.z))
+			h:SetSpeedInDestPoint(cfg("heli_speed", 30))
+			s.t = now
+			trace("HELI %s leaves", s.key)
+		end
+		local far = pos:distance_to(db.actor:position())
+		if (flat_dist(pos, s.spawn) < 30 or now - s.t > 90000) and far > 250 then
+			trace("HELI %s gone, released", s.key)
+			release_obj(id)
+			s.phase = "gone"
+			st.heli_busy = nil
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------- the scan
+local function enemy_ok(e)
+	if not e or not e:alive() then
+		return false
+	end
+	if e:id() == db.actor:id() then
+		return true
+	end
+	return cfg("monsters", 0) ~= 0 or IsStalker(e)
+end
+
+local function is_reinforcement(id)
+	for _, s in pairs(st.squads) do
+		for _, i in ipairs(s.ids) do
+			if i == id then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- camps of one faction standing within group_dist of each other are one post (Cordon's checkpoint and the Spetsnaz' camp
+-- 30 m from it): one alert, one radio, one count of the dead. The post is the biggest of them (by members when first
+-- seen), kept for the level.
+local function lead_of(k, cand)
+	if st.lead[k.id] then
+		return st.lead[k.id]
+	end
+	local best, bn = k.id, k.n
+	for _, o in ipairs(cand) do
+		if o.id ~= k.id and o.comm == k.comm and flat_dist(o.strn.position, k.strn.position) < cfg("group_dist", 80) then
+			if st.lead[o.id] then
+				best = st.lead[o.id]
+				break
+			end
+			if o.n > bn or (o.n == bn and o.id < best) then
+				best, bn = o.id, o.n
+			end
+		end
+	end
+	st.lead[k.id] = best
+	return best
+end
+
+local function scan(now)
+	local a = db.actor
+	local ap = a:position()
+	local lst = level_camps()
+	local R = cfg("scan_radius", 260)
+	local see = cfg("see_dist", 100)
+	st.lead = st.lead or {}
+	local cand = {}
+	for id, strn in pairs(lst) do
+		if not strn.disabled and strn.position and flat_dist(strn.position, ap) < R + 120 + cfg("group_dist", 80) then
+			local comm = camp_community(strn)
+			if comm and TITLE[comm] and comm ~= "ecolog" and comm ~= "zombied" and comm ~= "trader" then
+				local n = 0
+				for _ in pairs(camp_members(strn)) do
+					n = n + 1
+				end
+				cand[#cand + 1] = { id = id, strn = strn, comm = comm, n = n }
+			end
+		end
+	end
+	local parts = {}
+	for _, k in ipairs(cand) do
+		local l = lead_of(k, cand)
+		parts[l] = parts[l] or {}
+		table.insert(parts[l], k.strn)
+	end
+	for _, k in ipairs(cand) do
+		local id, strn, comm = k.id, k.strn, k.comm
+		if st.lead[id] == id and flat_dist(strn.position, ap) < R + 120 then
+			do
+				local c = camp_of(strn)
+				c.comm = comm
+				c.title = c.title or camp_title(c.name, c.gtype, comm)
+				c.seeing = {}
+				local seen_any, att = false, nil
+				local n_online = 0
+				local members = {}
+				for _, ps in ipairs(parts[id] or { strn }) do
+					for mid, info in pairs(camp_members(ps)) do
+						members[mid] = info
+					end
+				end
+				c.parts = #(parts[id] or {})
+				for mid in pairs(members) do
+					local o = level.object_by_id(mid)
+					if o and IsStalker(o) and o:alive() then
+						n_online = n_online + 1
+						c.alive[mid] = true
+						local e = o:best_enemy()
+						if enemy_ok(e) and not is_reinforcement(e:id()) and o:position():distance_to(e:position()) < see and o:see(e) then
+							seen_any = true
+							c.seeing[mid] = true
+							if not att or e:id() == a:id() then
+								att = e
+							end
+						end
+					end
+				end
+				-- the dead: the game takes a man out of his camp (npc_info) the moment he dies (smart_terrain.on_death), so
+				-- whoever was alive here and is no longer in it is looked at - dead, or only gone to another camp
+				for mid in pairs(c.alive) do
+					local o = level.object_by_id(mid)
+					local dead = o and not o:alive()
+					if not o then
+						local se = alife():object(mid)
+						local ok, alive = pcall(function() return se and se:alive() end)
+						dead = not se or (ok and alive == false)
+					end
+					if dead then
+						c.alive[mid] = nil
+						c.casualties = c.casualties + 1
+						c.dead_t = now
+						trace("CAMP %s: %s dead (%d dead this alert)", c.name, o and o:name() or tostring(mid), c.casualties)
+					elseif not members[mid] then
+						c.alive[mid] = nil
+					end
+				end
+				c.online = n_online
+				if seen_any then
+					c.last_seen_t = now
+					c.attacker_id = att:id()
+					c.fight = vector():set(att:position())
+					if not c.alert then
+						c.alert = true
+						c.alert_t = now
+						c.casualties = 0
+						c.cas_at_call = 0
+						c.calls = 0
+						c.squads_lost = 0
+						c.state = "alert"
+						c.call_at = now + cfg("radio_delay", 2.5) * 1000
+						trace("ALERT %s [%s] (%s): attacker %s %s at %.0f m", c.name, comm, c.title, att:name(), vs(att:position()),
+							flat_dist(att:position(), c.pos))
+						emit("alert", { camp = c.id, name = c.name, attacker = att:id() })
+					end
+				end
+				if c.alert then
+					local quiet = now - c.last_seen_t > cfg("calm_time", 75) * 1000
+					local wiped = n_online == 0 and c.casualties > 0
+					if quiet or (wiped and now - c.last_seen_t > 20000) then
+						c.alert = false
+						c.state = c.calls > 0 and "cooldown" or "calm"
+						if c.calls > 0 then
+							c.cooldown_until = now + cfg("cooldown", 600) * 1000
+						end
+						trace("CALM %s: %d calls, %d dead%s", c.name, c.calls, c.casualties, wiped and " (wiped out)" or "")
+						emit("calm", { camp = c.id, name = c.name, calls = c.calls, casualties = c.casualties })
+						st.dirty = true
+					elseif enabled() and now >= c.cooldown_until and not c.pending_reply then
+						-- the first call once someone has seen him radio_delay s; the next ones as the dead mount up
+						local caller_ok = next(c.seeing) ~= nil or now - c.last_seen_t < 8000
+						if c.calls == 0 and c.call_at and now >= c.call_at and caller_ok then
+							make_call(c, "attacked")
+							st.dirty = true
+						elseif c.calls > 0 and c.calls < cfg("max_calls", 3) and now - c.last_call_t > cfg("min_call_gap", 40) * 1000 and
+							(c.casualties - c.cas_at_call >= cfg("escalate_kills", 2) or (c.squads_lost or 0) >= c.calls) and caller_ok then
+							make_call(c, string.format("%d more dead", c.casualties - c.cas_at_call))
+							st.dirty = true
+						end
+					end
+				elseif c.state == "cooldown" and now >= c.cooldown_until then
+					c.state = "calm"
+				end
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------- the hooks
+-- the level goes (portal_mod.on_actor_destroy): the radio's sounds are stopped and let go while the sound engine is
+-- still there (not at the Lua state's end, after it)
+function destroy()
+	if st then
+		for _, s in ipairs(st.sounds or {}) do
+			pcall(function() s:stop() end)
+		end
+		st.sounds, st.stops = {}, {}
+		collectgarbage("collect")
+	end
+end
+
+function reset()
+	st = nil
+end
+
+function update()
+	local a = db.actor
+	if not a or not db.storage[a:id()] then
+		return
+	end
+	if not st then
+		st = { camps = {}, squads = {}, saved_camps = {}, seq = 0, sounds = {}, stops = {}, next_scan = 0, sweep = { next = 1, changers = {}, strns = {} } }
+		load_state()
+		math.randomseed(time_global())
+	end
+	local now = time_global()
+	if not st.sweep.done then
+		sweep_step()
+	end
+	for i = #st.stops, 1, -1 do -- the radio's hiss ends with its message
+		if now >= st.stops[i].t then
+			pcall(function() st.stops[i].s:stop() end)
+			table.remove(st.stops, i)
+		end
+	end
+	local on = enabled()
+	if now >= st.next_scan then
+		st.next_scan = now + cfg("scan_ms", 500)
+		if on then
+			scan(now)
+		end
+		for _, c in pairs(st.camps) do
+			if on then
+				reply_step(c, now)
+			else
+				c.pending_reply = nil
+			end
+		end
+		for key, s in pairs(st.squads) do
+			local c = st.camps[s.camp]
+			if s.phase == "dispatch" then
+				if not on then
+					s.phase = "gone"
+				elseif now >= s.dispatch_t then
+					if s.kind == "foot" then
+						spawn_foot(s, c)
+					else
+						spawn_heli(s, c)
+					end
+					st.dirty = true
+				end
+			elseif s.phase ~= "gone" then
+				if not on then
+					-- My Mods: switched off - the men are left to their own AI, the helicopter flies off
+					if s.kind == "foot" then
+						for _, id in ipairs(s.ids) do
+							local o = level.object_by_id(id)
+							if o and o:alive() and o:get_script() then
+								o:script(false, script_name())
+							end
+						end
+						s.phase = "gone"
+					elseif s.phase ~= "leave" and s.phase ~= "down" then
+						s.phase = "leave"
+						s.phase_set = true
+					end
+				end
+				if s.kind == "foot" and s.phase ~= "gone" then
+					step_foot(s, c, now)
+				elseif s.kind == "heli" then
+					step_heli(s, c, now)
+				end
+				if s.phase == "gone" then
+					st.dirty = true
+				end
+			end
+			if s.phase == "gone" and now - (s.t or 0) > 1000 then
+				st.squads[key] = nil
+			end
+		end
+		if st.dirty then
+			st.dirty = false
+			save_state()
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------- the bot's API
+local function eta_of(s, now)
+	if s.phase == "dispatch" or s.phase == "spawn" or s.phase == "move" or s.phase == "inbound" then
+		return s.eta_t and math.max(0, math.floor((s.eta_t - now) / 1000 + 0.5)) or nil
+	end
+	return s.arrived and 0 or nil
+end
+
+local function squad_info(s, now)
+	local ids = {}
+	for _, id in ipairs(s.ids) do
+		ids[#ids + 1] = id
+	end
+	return { key = s.key, camp = s.camp, community = s.comm, kind = s.kind, phase = s.phase, step = s.step, ids = ids,
+		alive = s.kind == "foot" and (s.phase == "dispatch" and #(s.plan or {}) or (s.alive or #ids)) or (s.phase == "down" and 0 or 1),
+		eta = eta_of(s, now), from = s.from, spawn = vector():set(s.spawn), target = vector():set(s.target), dist = s.dist }
+end
+
+local function camp_info(c, now)
+	local eta = nil
+	local sq = {}
+	for _, key in ipairs(c.squads) do
+		local s = st.squads[key]
+		if s then
+			local si = squad_info(s, now)
+			sq[#sq + 1] = si
+			if si.eta and (not eta or si.eta < eta) then
+				eta = si.eta
+			end
+		end
+	end
+	local state = c.state or "calm"
+	if not c.alert and now < c.cooldown_until then
+		state = "cooldown"
+	end
+	return { id = c.id, name = c.name, title = c.title, community = c.comm, type = c.gtype, pos = vector():set(c.pos),
+		alert = c.alert, state = state, attacker = c.attacker_id, calls = c.calls, casualties = c.casualties,
+		online = c.online or 0, caller = c.caller_id, caller_name = c.caller_name,
+		cooldown = math.max(0, math.floor((c.cooldown_until - now) / 1000)), eta = eta, squads = sq,
+		called = called(c.id) }
+end
+
+-- every watched camp of this level (those the player has come within scan_radius of)
+function camps()
+	local t = {}
+	if not st then
+		return t
+	end
+	local now = time_global()
+	for _, c in pairs(st.camps) do
+		if c.comm then
+			t[#t + 1] = camp_info(c, now)
+		end
+	end
+	return t
+end
+
+function camp(id_or_name)
+	local c = find_camp(id_or_name)
+	return c and camp_info(c, time_global()) or nil
+end
+
+function squads()
+	local t = {}
+	if not st then
+		return t
+	end
+	local now = time_global()
+	for _, s in pairs(st.squads) do
+		t[#t + 1] = squad_info(s, now)
+	end
+	return t
+end
+
+-- the ids of everyone called for a camp (alive or dead, the helicopter too)
+function called(id_or_name)
+	local c = find_camp(id_or_name)
+	local t = {}
+	if c then
+		for _, id in ipairs(c.called_ids) do
+			t[#t + 1] = id
+		end
+	end
+	return t
+end
+
+-- seconds until the camp's nearest help arrives (0: there; nil: none coming)
+function eta(id_or_name)
+	local c = find_camp(id_or_name)
+	return c and camp_info(c, time_global()).eta or nil
+end
+
+-- a call now (for scenes and the bot): the camp radios as if attacked by attacker_id (default: the player)
+function call(id_or_name, attacker_id)
+	local c = find_camp(id_or_name)
+	if not c or not c.comm then
+		return false
+	end
+	local now = time_global()
+	local att = level.object_by_id(attacker_id or db.actor:id())
+	c.attacker_id = att and att:id() or db.actor:id()
+	c.fight = vector():set(att and att:position() or c.pos)
+	c.last_seen_t = now
+	if not c.alert then
+		c.alert, c.alert_t, c.casualties, c.cas_at_call, c.calls, c.squads_lost = true, now, 0, 0, 0, 0
+	end
+	c.seeing = c.seeing or {}
+	make_call(c, "script")
+	return true
+end
+
+-- every camp of this level, watched or not (once the level's objects have been swept, a few frames after the start):
+-- { id, name, type, community, title, pos, members }
+function all_camps()
+	local t = {}
+	if not st then
+		return t
+	end
+	for id, strn in pairs(level_camps()) do
+		local comm = camp_community(strn)
+		local n = 0
+		for _ in pairs(camp_members(strn)) do
+			n = n + 1
+		end
+		local gt = strn.gparams and strn.gparams.type
+		t[#t + 1] = { id = id, name = strn:name(), type = gt, community = comm, title = comm and camp_title(strn:name(), gt, comm),
+			pos = vector():set(strn.position), members = n }
+	end
+	return t
+end
+
+function ready()
+	return st ~= nil and st.sweep.done == true
+end
+
+-- a setting changed for this game session (scenes, the lab): any key of [pm_reinforce]; dispatch_scale multiplies
+-- every faction's dispatch delay
+function tune(key, value)
+	cfgc[key] = value
+end
+
+-- fn(event, data): "alert", "call", "dispatch", "arrive", "heli_down", "calm"
+function subscribe(fn)
+	listeners[#listeners + 1] = fn
+end
+
+function unsubscribe(fn)
+	for i, f in ipairs(listeners) do
+		if f == fn then
+			table.remove(listeners, i)
+			return
+		end
+	end
+end

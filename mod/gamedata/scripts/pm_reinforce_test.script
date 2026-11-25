@@ -1,0 +1,581 @@
+-- Lab scenario "reinforce" (patch E73, scripts/pm_reinforce.script).
+--   reinforce:probe  logs this level's camps (smart terrains: name, type, faction, members, where) and level changers,
+--                    then quits - to pick a post and its bases.
+--   reinforce        save "all" (Cordon): the military's post (esc_blokpost, else the nearest military camp) attacked
+--                    by the player from 55-80 m with an AK-74: a soldier who sees him radios (his voice, the squawk,
+--                    the radio line on the HUD), the HQ answers; the squad comes from the level's edge and runs in;
+--                    two more soldiers killed bring the second call - more men and a Mi-24 that circles the post with its
+--                    gun and rockets. Filmed: the player's own view for the shooting and the radio lines, a camera by
+--                    the squad's path as it comes, a camera on the helicopter over the post.
+-- PASS: an alert, call 1 with a squad of 3+ spawned out of the player's sight and 1+ of them at the fight; call 2 with
+-- a Mi-24 that reached the post and took the player as its enemy. Logs "RFT" lines and pm_reinforce's own.
+
+local st = nil
+
+local function trace(fmt, ...)
+	portal_mod.trace("RFT " .. string.format(fmt, ...))
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(p)
+	return string.format("(%.1f, %.1f, %.1f)", p.x, p.y, p.z)
+end
+
+local DOWN = v3(0, -1, 0)
+
+local function wait(ms, cond)
+	local t = time_global() + ms
+	while time_global() < t do
+		if cond and cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function ground_at(p)
+	local top = v3(p.x, p.y + 40, p.z)
+	local rq = level.ray_query(top, DOWN, 120, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+local function eye()
+	return vector():set(db.actor:bone_position("bip01_head")):add(v3(0, 0.08, 0))
+end
+
+local function look_at(p)
+	local d = vector():sub(p, device().cam_pos)
+	d:normalize()
+	db.actor:set_actor_direction(-d:getH())
+	local c = actor_camera(0)
+	c.yaw = -d:getH()
+	c.pitch = -d:getP()
+end
+
+local function clear(a, b)
+	local d = vector():sub(b, a)
+	local len = d:magnitude()
+	d:normalize()
+	local rq = level.ray_query(a, d, len, rq_target.rqtStatic, db.actor)
+	return not rq.result
+end
+
+local function press(bind, ms)
+	local dik = bind_to_dik(bind)
+	level.send_event_key_press(dik)
+	wait(ms or 80)
+	level.send_event_key_release(dik)
+end
+
+local function to_slot(section, slot)
+	local a = db.actor
+	local item = a:object(section)
+	if not item then
+		return false
+	end
+	local held = a:item_in_slot(slot)
+	if held and held:id() ~= item:id() then
+		a:move_to_ruck(held)
+	end
+	a:move_to_slot(item, false)
+	a:activate_slot(slot)
+	return true
+end
+
+local function cam(p, at, fov)
+	level.cine_cam(p, vector():sub(at, p), fov or 55)
+end
+
+local function cam_off()
+	level.cine_cam_off()
+end
+
+------------------------------------------------------------------------------------------------------------- probe
+local function probe()
+	wait(1500)
+	wait(20000, function() return pm_reinforce.ready() end)
+	local a = db.actor
+	trace("PROBE level %s actor %s lv %d gv %d", level.name(), vs(a:position()), a:level_vertex_id(), a:game_vertex_id())
+	local bb = level.get_bounding_volume()
+	trace("PROBE bounds %s .. %s", vs(bb.min), vs(bb.max))
+	for _, c in ipairs(pm_reinforce.all_camps()) do
+		trace("PROBE camp %d %s type %s [%s] '%s' members %d at %s, %.0f m from the player", c.id, c.name, tostring(c.type),
+			tostring(c.community), tostring(c.title), c.members, vs(c.pos), c.pos:distance_to(a:position()))
+	end
+	return "DONE"
+end
+
+------------------------------------------------------------------------------------------------------------- main
+local function members_of(camp_id)
+	local strn = alife():object(camp_id)
+	local t = {}
+	if strn and strn.npc_info then
+		for id in pairs(strn.npc_info) do
+			local o = level.object_by_id(id)
+			if o and IsStalker(o) and o:alive() then
+				t[#t + 1] = o
+			end
+		end
+	end
+	return t
+end
+
+-- a spot 55-80 m from the post with a clear line from the eye to one of its men (and the ground walkable)
+local function attack_spot(post, men)
+	local ap = db.actor:position()
+	local away = math.atan2(ap.x - post.x, ap.z - post.z) -- from the player's side first
+	for _, r in ipairs({ 65, 55, 75, 85 }) do
+		for _, da in ipairs({ 0, 25, -25, 50, -50, 80, -80, 115, -115, 150, -150, 180 }) do
+			local ang = away + math.rad(da)
+			local q = v3(post.x + math.sin(ang) * r, post.y, post.z + math.cos(ang) * r)
+			local g = ground_at(v3(q.x, post.y + 30, q.z))
+			if g then
+				q.y = g
+				local lv = level.vertex_id(q)
+				if lv < 4294967295 and level.vertex_position(lv):distance_to(q) < 1.5 then
+					local e = v3(q.x, q.y + 1.6, q.z)
+					local n = 0
+					for _, o in ipairs(men) do
+						if clear(e, o:bone_position("bip01_spine2")) then
+							n = n + 1
+						end
+					end
+					if n >= 1 then
+						return level.vertex_position(lv), n
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function visible_target(men)
+	local e = eye()
+	local best, bd = nil, 1e9
+	for _, o in ipairs(men) do
+		if o:alive() then
+			local p = o:bone_position("bip01_spine2")
+			if clear(e, p) then
+				local d = p:distance_to(e)
+				if d < bd then
+					best, bd = o, d
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- the player fires at a man until he falls (bursts at his chest; after six bursts a round of his own is put in him by
+-- script - the shooting is the take's set, the radio is the test)
+local function kill(o, tag)
+	local w = db.actor:active_item()
+	for burst = 1, 6 do
+		if not o:alive() then
+			break
+		end
+		w = db.actor:active_item()
+		if w and w:get_ammo_in_magazine() == 0 then
+			press(key_bindings.kWPN_RELOAD, 80)
+			wait(2600)
+		end
+		look_at(o:bone_position("bip01_spine2"))
+		wait(250)
+		look_at(o:bone_position("bip01_spine2"))
+		press(key_bindings.kWPN_FIRE, 420)
+		st.bursts = st.bursts + 1
+		wait(600)
+	end
+	if o:alive() then
+		local h = hit()
+		h.power = 10
+		h.impulse = 200
+		h.draftsman = db.actor
+		h.direction = vector():sub(o:position(), db.actor:position()):normalize()
+		h.type = hit.fire_wound
+		h:bone("bip01_spine2")
+		o:hit(h)
+		wait(300)
+		if o:alive() then
+			pcall(function() o:kill(db.actor) end) -- (a wounded man of SoC's lies on through hits)
+		end
+		trace("%s %s: put down by script", tag, o:name())
+	end
+	trace("%s %s dead %s (bursts so far %d)", tag, o:name(), tostring(not o:alive()), st.bursts)
+end
+
+local function ev(e, d)
+	st.events[#st.events + 1] = { e = e, d = d, t = time_global() }
+	trace("EVENT %s %s (camp %s)", e, d and (d.key or d.name or "") or "", tostring(d and d.camp))
+	if not st.camp or not d or d.camp ~= st.camp.id then
+		return -- another camp's (counted only for the post under attack)
+	end
+	if e == "call" then
+		st.calls = st.calls + 1
+		st.call_info[d.step] = d
+	elseif e == "dispatch" then
+		st.dispatch[#st.dispatch + 1] = d
+	elseif e == "arrive" then
+		if d.kind == "heli" then
+			st.heli_arrived = true
+		else
+			st.foot_arrived = true
+		end
+	end
+end
+
+local function squad_men()
+	local t = {}
+	for _, s in ipairs(pm_reinforce.squads()) do
+		if s.kind == "foot" and s.camp == st.camp.id then
+			for _, id in ipairs(s.ids) do
+				local o = level.object_by_id(id)
+				if o and o:alive() then
+					t[#t + 1] = o
+				end
+			end
+		end
+	end
+	return t
+end
+
+local function heli_obj()
+	for _, s in ipairs(pm_reinforce.squads()) do
+		if s.kind == "heli" and s.camp == st.camp.id and s.ids[1] then
+			return level.object_by_id(s.ids[1]), s
+		end
+	end
+	return nil
+end
+
+local function log_state(tag)
+	local c = pm_reinforce.camp(st.camp.id)
+	if c then
+		trace("%s camp %s state %s alert %s calls %d dead %d eta %s cooldown %d called [%s]", tag, c.name, c.state, tostring(c.alert),
+			c.calls, c.casualties, tostring(c.eta), c.cooldown, table.concat(c.called, " "))
+		for _, s in ipairs(c.squads) do
+			trace("%s   squad %s %s %s step %d alive %s eta %s dist %s from %s", tag, s.key, s.kind, s.phase, s.step, tostring(s.alive),
+				tostring(s.eta), s.dist and string.format("%.0f", s.dist) or "-", tostring(s.from))
+		end
+	end
+end
+
+-- a camera beside the squad's way in: 14 m to the side of the leader, 3 m up, looking at him
+local function squad_cam()
+	local men = squad_men()
+	if #men == 0 then
+		return false
+	end
+	local o = men[1]
+	local p = o:position()
+	local to = vector():sub(st.post, p)
+	to.y = 0
+	to:normalize()
+	local side = v3(to.z, 0, -to.x)
+	for _, k in ipairs({ 1, -1 }) do
+		local c = vector():set(p):add(vector():set(to):mul(10)):add(vector():set(side):mul(9 * k))
+		local g = ground_at(v3(c.x, p.y + 20, c.z))
+		if g then
+			c.y = g + 2.2
+			if clear(c, v3(p.x, p.y + 1.2, p.z)) then
+				cam(c, v3(p.x, p.y + 1.0, p.z), 50)
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function run()
+	local a = db.actor
+	st.t0 = time_global()
+	st.start_pos = vector():set(a:position())
+	get_console():execute("g_god on") -- lab only: the player lives through the take
+	pm_cinema.set_hour(12)
+	pm_reinforce.tune("dispatch_scale", 0.5) -- the take: the squad sets out sooner (15 s instead of 30 for the military)
+	pm_reinforce.tune("spawn_max", 300)
+	pm_reinforce.subscribe(ev)
+	wait(2000)
+	wait(20000, function() return pm_reinforce.ready() end)
+	-- the post (every camp of the level logged first, as reinforce:probe does)
+	for _, c in ipairs(pm_reinforce.all_camps()) do
+		trace("camp %d %s type %s [%s] '%s' members %d at %s, %.0f m", c.id, c.name, tostring(c.type), tostring(c.community),
+			tostring(c.title), c.members, vs(c.pos), c.pos:distance_to(a:position()))
+	end
+	local best, bd = nil, 1e9
+	for _, c in ipairs(pm_reinforce.all_camps()) do
+		if c.community == "military" and c.members > 0 then
+			local d = c.pos:distance_to(a:position()) - (c.type == "esc_blokpost" and 10000 or 0)
+			if d < bd then
+				best, bd = c, d
+			end
+		end
+	end
+	if not best then
+		return "FAIL no military camp"
+	end
+	st.camp = best
+	st.post = vector():set(best.pos)
+	-- the ground behind the post, away from the Zone (where the military might come from): walkable or not
+	for _, dz in ipairs({ -40, -70, -100, -130, -160 }) do
+		for _, dx in ipairs({ -30, 0, 30 }) do
+			local q = v3(st.post.x + dx, st.post.y + 30, st.post.z + dz)
+			local g = ground_at(q)
+			local lv = g and level.vertex_id(v3(q.x, g, q.z)) or 4294967295
+			trace("behind the post %+d,%+d: ground %s, vertex %s", dx, dz, g and string.format("%.1f", g) or "-",
+				lv < 4294967295 and string.format("%d (%.1f m off)", lv, level.vertex_position(lv):distance_to(v3(q.x, g, q.z))) or "none")
+		end
+	end
+	trace("post %d %s (%s) at %s, %d members", best.id, best.name, tostring(best.type), vs(best.pos), best.members)
+	-- 100 m from it on the player's side, so its men come online
+	local ap = a:position()
+	local dir = vector():sub(ap, st.post)
+	dir.y = 0
+	dir:normalize()
+	local moved = false
+	for _, r in ipairs({ 100, 90, 110, 80, 120 }) do
+		local near = vector():set(st.post):add(vector():set(dir):mul(r))
+		local g = ground_at(v3(near.x, st.post.y + 30, near.z))
+		if g then
+			near.y = g
+			local lv = level.vertex_id(near)
+			if lv < 4294967295 and level.vertex_position(lv):distance_to(near) < 3 then
+				a:set_actor_position(level.vertex_position(lv))
+				moved = true
+				break
+			end
+		end
+	end
+	trace("moved near the post %s, %.0f m from it", tostring(moved), a:position():distance_to(st.post))
+	wait(6000)
+	local men = members_of(best.id)
+	trace("%d of its men online", #men)
+	local spot, n = attack_spot(st.post, men)
+	if not spot then
+		return "FAIL no spot"
+	end
+	a:set_actor_position(spot)
+	trace("attack spot %s, %d men in sight, %.0f m from the post", vs(spot), n, spot:distance_to(st.post))
+	portal_mod.give("wpn_ak74")
+	for i = 1, 8 do
+		portal_mod.give("ammo_5.45x39_fmj")
+	end
+	wait(1200)
+	to_slot("wpn_ak74", 2)
+	wait(1500)
+	local tgt = visible_target(members_of(best.id))
+	if tgt then
+		look_at(tgt:bone_position("bip01_spine2"))
+	end
+	trace("AUTOTEST armed (reinforce) level " .. level.name())
+	portal_mod.trace("AUTOTEST armed (reinforce) level " .. level.name())
+	wait(1500)
+
+	-- S1: the first shots - the post sees him and radios
+	st.bursts = 0
+	tgt = visible_target(members_of(best.id))
+	if tgt then
+		kill(tgt, "S1")
+	end
+	wait(15000, function() return st.calls >= 1 end)
+	trace("S1 calls %d after %.1f s", st.calls, (time_global() - st.t0) / 1000)
+	log_state("S1")
+	if st.calls < 1 then
+		-- nobody saw him: a few more bursts
+		for i = 1, 2 do
+			tgt = visible_target(members_of(best.id))
+			if tgt then
+				kill(tgt, "S1b")
+			end
+		end
+		wait(15000, function() return st.calls >= 1 end)
+	end
+	if st.calls < 1 then
+		log_state("S1 fail")
+		return "FAIL no call"
+	end
+	wait(5000) -- the HQ's answer on the HUD
+	log_state("S1 reply")
+
+	-- S2: two more killed - the second call (more men, the Mi-24)
+	for i = 1, 3 do
+		if st.calls >= 2 then
+			break
+		end
+		tgt = visible_target(members_of(best.id))
+		if tgt then
+			kill(tgt, "S2")
+		end
+		wait(2500)
+	end
+	wait(45000, function() return st.calls >= 2 end)
+	trace("S2 calls %d after %.1f s", st.calls, (time_global() - st.t0) / 1000)
+	log_state("S2")
+	wait(5000)
+
+	-- S3: the squad coming in, from beside its way; then the post from the player's eyes
+	wait(60000, function() return #squad_men() > 0 end)
+	local sq_n = #squad_men()
+	st.squad_n = sq_n
+	local hidden = nil
+	for _, s in ipairs(pm_reinforce.squads()) do
+		if s.kind == "foot" and s.camp == st.camp.id then
+			hidden = not clear(eye(), v3(s.spawn.x, s.spawn.y + 1.4, s.spawn.z)) or s.spawn:distance_to(a:position()) > 160
+			trace("S3 squad %s spawned at %s (%s), %.0f m from the player, hidden %s", s.key, vs(s.spawn), tostring(s.from),
+				s.spawn:distance_to(a:position()), tostring(hidden))
+			break
+		end
+	end
+	st.hidden = hidden
+	wait(4000)
+	local t_cam = time_global() + 9000
+	while time_global() < t_cam and not st.foot_arrived do
+		squad_cam()
+		coroutine.yield()
+	end
+	cam_off()
+	log_state("S3")
+	wait(90000, function()
+		if not st.foot_arrived then
+			local tg = visible_target(squad_men())
+			if tg and time_global() > (st.look_t or 0) then
+				st.look_t = time_global() + 1500
+				look_at(tg:bone_position("bip01_spine2"))
+			end
+		end
+		return st.foot_arrived
+	end)
+	trace("S3 squad at the fight %s after %.1f s", tostring(st.foot_arrived), (time_global() - st.t0) / 1000)
+	log_state("S3 arrived")
+	-- a while in the fight from the player's eyes, the squad in view
+	local t_f = time_global() + 8000
+	while time_global() < t_f do
+		local tg = visible_target(squad_men())
+		if tg and time_global() > (st.look_t or 0) then
+			st.look_t = time_global() + 2000
+			look_at(tg:bone_position("bip01_spine2"))
+		end
+		coroutine.yield()
+	end
+
+	-- S4: the Mi-24 over the post
+	wait(90000, function() return st.heli_arrived or not heli_obj() and st.calls >= 2 and #st.dispatch >= 3 end)
+	local ho, hs = heli_obj()
+	trace("S4 heli %s arrived %s", tostring(ho and ho:id()), tostring(st.heli_arrived))
+	if ho then
+		local h = ho:get_helicopter()
+		st.heli_enemy = h:GetHuntState() == CHelicopter.eEnemyEntity
+		local t_h = time_global() + 16000
+		local sw = 0
+		while time_global() < t_h do
+			local hp = ho:position()
+			if time_global() > sw then
+				sw = time_global() + 8000
+			end
+			-- from the player's side, low, looking up at it
+			local ap = a:position()
+			local back = vector():sub(ap, hp)
+			back.y = 0
+			back:normalize()
+			local cpos = vector():set(ap):add(vector():set(back):mul(6)):add(v3(0, 1.7, 0))
+			cam(cpos, hp, 50)
+			st.heli_enemy = st.heli_enemy or h:GetHuntState() == CHelicopter.eEnemyEntity
+			coroutine.yield()
+		end
+		cam_off()
+		trace("S4 heli hunt state %d (enemy entity %s), health %.2f, %.0f m from the player", h:GetHuntState(), tostring(st.heli_enemy),
+			h:GetfHealth(), ho:position():distance_to(a:position()))
+		-- and from the player's eyes: up at it
+		local t_e = time_global() + 6000
+		while time_global() < t_e do
+			look_at(ho:position())
+			coroutine.yield()
+		end
+	end
+	log_state("S4 end")
+
+	-- S5: the player gone (back where the save began), nobody sees him: the alert ends (calm_time 6 s for the take), the
+	-- squads walk back the way they came, the Mi-24 flies off
+	pm_reinforce.tune("calm_time", 6)
+	a:set_actor_position(st.start_pos)
+	local back0 = {}
+	for _, s in ipairs(pm_reinforce.squads()) do
+		if s.kind == "foot" and s.camp == st.camp.id then
+			for _, id in ipairs(s.ids) do
+				local o = level.object_by_id(id)
+				if o and o:alive() then
+					back0[id] = { d = o:position():distance_to(s.spawn), spawn = vector():set(s.spawn), key = s.key }
+				end
+			end
+		end
+	end
+	local t5 = time_global()
+	wait(40000, function()
+		local best = 0
+		for id, b in pairs(back0) do
+			local o = level.object_by_id(id)
+			if o and o:alive() then
+				best = math.max(best, b.d - o:position():distance_to(b.spawn))
+			elseif not o and not alife():object(id) then
+				best = math.max(best, 1000) -- released at home
+			end
+		end
+		st.back = best
+		if time_global() > (st.back_t or 0) then
+			st.back_t = time_global() + 5000
+			local ph = {}
+			for _, s in ipairs(pm_reinforce.squads()) do
+				if s.camp == st.camp.id then
+					ph[#ph + 1] = s.key .. ":" .. s.phase
+				end
+			end
+			trace("S5 %.0f s: nearer home by %.0f m; %s", (time_global() - t5) / 1000, best, table.concat(ph, " "))
+		end
+		return best >= 15
+	end)
+	st.walked_home = (st.back or 0) >= 15
+	log_state("END")
+	local ok = st.calls >= 2 and (st.squad_n or 0) >= 3 and st.foot_arrived and st.hidden ~= false and st.heli_arrived and st.heli_enemy
+	trace("verdict: calls %d, squad %d (hidden %s), at the fight %s, heli over the post %s, heli enemy %s, home by %.0f m (%s)",
+		st.calls, st.squad_n or 0, tostring(st.hidden), tostring(st.foot_arrived), tostring(st.heli_arrived),
+		tostring(st.heli_enemy), st.back or 0, tostring(st.walked_home))
+	return ok and "PASS" or "FAIL"
+end
+
+function update()
+	if not st then
+		if not db.actor or not db.storage[db.actor:id()] then
+			return
+		end
+		local sc = portal_mod.setting("autotest") or ""
+		st = { part = sc:match("^[^:]+:(.+)$") or "", events = {}, calls = 0, call_info = {}, dispatch = {} }
+		st.co = coroutine.create(st.part == "probe" and probe or run)
+		trace("scenario %s", sc)
+		if st.part == "probe" then
+			portal_mod.trace("AUTOTEST armed (reinforce probe) level " .. level.name())
+		end
+	end
+	if st.done then
+		return
+	end
+	if db.actor.health < 0.9 then
+		db.actor.health = 1
+	end
+	local ok, res = coroutine.resume(st.co)
+	if not ok then
+		trace("error: %s", tostring(res))
+		res = "FAIL error"
+	end
+	if coroutine.status(st.co) == "dead" or not ok then
+		st.done = true
+		pm_reinforce.unsubscribe(ev)
+		pcall(cam_off)
+		portal_mod.trace("AUTOTEST RESULT " .. tostring(res))
+		portal_mod.finish_autotest()
+	end
+end

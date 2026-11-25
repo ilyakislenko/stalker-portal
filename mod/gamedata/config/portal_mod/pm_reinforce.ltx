@@ -1,0 +1,604 @@
+; Radio reinforcements (scripts\pm_reinforce.script, patch E73). Included from portal_mod.ltx. UTF-8 in the repo, cp1251 in
+; the game (deploy.py).
+; A camp or post (a smart terrain's gulag) whose people see an attacker radios for help; a squad of that faction comes
+; from the nearest base of theirs or the level's edge and runs to the fight; the military on Cordon and Agroprom send a
+; Mi-24 with the second call. The camp calls again while the attacker keeps killing; then it is quiet for a while.
+
+[pm_reinforce]
+scan_ms             = 500       ; how often the camps near the player are looked at
+scan_radius         = 260       ; m: camps farther from the player are not watched (their people are offline anyway)
+see_dist            = 100       ; m: a camp's man must see the attacker within this to raise the alert
+monsters            = 0         ; 1: mutants attacking a camp raise it too (0: only people - the player or stalkers)
+radio_delay         = 2.5       ; s from the first sight to the call
+reply_delay         = 4         ; s from the call to the base's answer
+dispatch            = 25        ; s from the call until the squad sets out (per faction: dispatch_<community> below)
+calm_time           = 75        ; s with nobody of the camp seeing an enemy: the alert ends
+cooldown            = 600       ; s after an alert that called: no new call from that camp
+min_call_gap        = 40        ; s between two calls of one alert
+escalate_kills      = 2         ; the camp's dead since the last call that bring the next call (or the last squad wiped out)
+max_calls           = 3         ; calls in one alert
+max_alive           = 18        ; reinforcements alive on the level at once
+run_speed           = 4.2       ; m/s, for the ETA
+engage_dist         = 40        ; m from the fight: let go to their own AI (or as soon as they see the attacker)
+spawn_min           = 110       ; m: a squad's starting point at least this far from the fight...
+spawn_max           = 420       ; ...and at most this far
+despawn_dist        = 90        ; m: a man going back is released this far from the player, out of his sight
+return_time         = 300       ; s: going back longer than this, he is released where he is (out of sight)
+heli_from_call      = 2         ; the military's Mi-24 comes with this call (where [pm_reinforce_<level>] heli = true)
+heli_section        = helicopter
+heli_distance       = 320       ; m: it appears at least this far from the fight
+heli_height         = 45        ; m over the ground where it appears
+heli_speed          = 30        ; m/s on the way
+heli_engage         = 140       ; m: here it takes the attacker as its enemy and circles
+heli_round          = 50        ; m: the circle's radius
+heli_round_speed    = 16        ; m/s on the circle
+heli_attack_height  = 30        ; m over the highest ground round the circle
+heli_time           = 240       ; s over the fight at most
+heli_flame          = 0.3       ; it burns under this health (as bind_heli does for the game's own)
+snd_radio_on        = script_replics\radio\message\radio_turn_on_1
+snd_radio_noise     = script_replics\radio\message\radio_noise_1
+snd_radio_off       = script_replics\radio\message\radio_turn_off_1
+
+; What a call sends, by level and community: "section:count, ..." for the first call | the second | the third (the last
+; one repeats). The sections are the level's own respawn sections (config\creatures\spawn_sections.ltx: their character
+; profiles give the outfits and guns the game gives that faction there); pm_rf_<section> below is the same man with
+; [smart_terrains] none = true, so the ALife does not hand him to some camp's job on his way. dispatch_<community>: s
+; from the call until they set out. from_<community> = x,y,z ~ x,y,z: where they come from (else the faction's other
+; camps on the level, the level changers, a ring out of sight). heli = true: the military may send a Mi-24 here.
+
+[pm_reinforce_default]
+dispatch_military   = 30
+dispatch_bandit     = 20
+dispatch_stalker    = 25
+dispatch_dolg       = 25
+dispatch_freedom    = 25
+dispatch_killer     = 20
+dispatch_monolith   = 15
+
+[pm_reinforce_l01_escape]
+heli                = true
+military            = esc_soldier_respawn_1:3, esc_soldier_respawn_specnaz:1 | esc_soldier_respawn_1:2, esc_soldier_respawn_specnaz:2 | esc_soldier_respawn_specnaz:4
+bandit              = esc_bandit_respawn_1:2, esc_bandit_respawn_2:1 | esc_bandit_respawn_1:2, esc_bandit_respawn_2:2 | esc_bandit_respawn_2:4
+stalker             = esc_stalker_respawn_1:2 | esc_stalker_respawn_1:1, esc_stalker_respawn_2:2 | esc_stalker_respawn_2:3
+
+[pm_reinforce_l02_garbage]
+bandit              = gar_bandit_respawn_1:2, gar_bandit_respawn_2:1 | gar_bandit_respawn_1:2, gar_bandit_respawn_2:2 | gar_bandit_respawn_2:4
+stalker             = gar_stalker_respawn_1:2 | gar_stalker_respawn_1:1, gar_stalker_respawn_2:2 | gar_stalker_respawn_2:3
+dolg                = gar_dolg_respawn_1:3, gar_dolg_respawn_2:1 | gar_dolg_respawn_1:2, gar_dolg_respawn_2:3 | gar_dolg_respawn_2:5
+
+[pm_reinforce_l03_agroprom]
+heli                = true
+military            = agr_soldier_regular:3, agr_soldier_veteran:1 | agr_soldier_regular:2, agr_soldier_veteran:2 | agr_soldier_veteran:4
+stalker             = agr_stalker_regular:2 | agr_stalker_regular:2, agr_stalker_veteran:1 | agr_stalker_veteran:3
+bandit              = agr_bandit_respawn_1:2, agr_bandit_respawn_2:1 | agr_bandit_respawn_1:2, agr_bandit_respawn_2:2 | agr_bandit_respawn_2:4
+
+[pm_reinforce_l04_darkvalley]
+bandit              = val_bandit_respawn_1:2, val_bandit_respawn_2:2 | val_bandit_respawn_2:2, val_bandit_respawn_3:2 | val_bandit_respawn_3:2, val_bandit_respawn_4:3
+military            = val_soldier_respawn_1:3 | val_soldier_respawn_1:4 | val_soldier_respawn_1:5
+
+[pm_reinforce_l05_bar]
+dolg                = bar_dolg_respawn_1:3, bar_dolg_respawn_2:1 | bar_dolg_respawn_2:2, bar_dolg_respawn_3:2 | bar_dolg_respawn_3:5
+stalker             = bar_stalker_respawn_1:2 | bar_stalker_respawn_2:2, bar_stalker_respawn_3:1 | bar_stalker_respawn_3:2, bar_stalker_respawn_4:2
+
+[pm_reinforce_l06_rostok]
+killer              = ros_killer_respawn_1:2, ros_killer_respawn_2:1 | ros_killer_respawn_2:2, ros_killer_respawn_3:2 | ros_killer_respawn_3:2, ros_killer_respawn_4:3
+bandit              = ros_bandit_respawn_3:3 | ros_bandit_respawn_3:2, ros_bandit_respawn_4:2 | ros_bandit_respawn_4:4
+
+[pm_reinforce_l07_military]
+freedom             = mil_freedom_respawn_1:2, mil_freedom_respawn_2:1 | mil_freedom_respawn_2:2, mil_freedom_respawn_3:2 | mil_freedom_respawn_3:4, mil_freedom_respawn_sniper:1
+killer              = mil_killer_respawn_1:2, mil_killer_respawn_3:1 | mil_killer_respawn_1:2, mil_killer_respawn_2:1, mil_killer_respawn_3:1 | mil_killer_respawn_4:5
+stalker             = mil_stalker_respawn_1:2 | mil_stalker_respawn_2:3 | mil_stalker_respawn_3:4
+
+[pm_reinforce_l10_radar]
+freedom             = rad_freedom_respawn_1:3 | rad_freedom_respawn_2:4 | rad_freedom_respawn_3:5
+monolith            = rad_monolith_respawn_1:3 | rad_monolith_respawn_2:4 | rad_monolith_respawn_3:5
+military            = rad_specnaz_respawn_specnaz:3 | rad_specnaz_respawn_specnaz:2, rad_soldier_master:2 | rad_soldier_master:4
+
+[pm_reinforce_l11_pripyat]
+monolith            = pri_monolith_respawn_1:3 | pri_monolith_respawn_2:4 | pri_monolith_respawn_3:5
+
+; the camps' titles on the radio line, by the gulag's type (or the smart terrain's name)
+[pm_reinforce_titles]
+esc_blokpost            = "Блокпост на дороге"
+esc_bridge              = "Пост на мосту"
+esc_specnaz             = "Спецназ"
+esc_lager               = "Деревня новичков"
+esc_fabrika_bandit      = "Бандиты на заводе"
+esc_killers             = "Наёмники"
+esc_assault             = "Штурмовая группа"
+esc_stalker_camp        = "Сталкеры у костра"
+gar_dolg_blokpost       = "Блокпост Долга"
+gar_bandit_post         = "Пост бандитов"
+gar_bandit_stroyka      = "Бандиты на стройке"
+gar_bandit_agr          = "Бандиты у Агропрома"
+gar_bandit_ambush       = "Засада бандитов"
+gar_seryi_bandits       = "Бандиты у ангара"
+gar_angar               = "Сталкеры в ангаре"
+agr_nii                 = "НИИ Агропром"
+agr_factory_defence     = "Сталкеры на заводе"
+agr_factory_hold        = "Сталкеры на заводе"
+agr_factory_assault     = "Штурм завода"
+agr_road_patrol1        = "Патруль на дороге"
+agr_road_patrol2        = "Патруль на дороге"
+val_lager_bandits       = "База Борова"
+val_watchtower          = "Вышка бандитов"
+val_soldiers_raid       = "Военные"
+bar_dolg_general        = "Штаб Долга"
+bar_dolg_veterans       = "Ветераны Долга"
+bar_dolg_bunker         = "Бункер Долга"
+bar_zastava             = "Застава Долга"
+bar_zastava_2           = "Застава Долга"
+bar_visitors            = "Бар «100 рентген»"
+mil_freedom             = "База Свободы"
+mil_fblockpost          = "Блокпост Свободы"
+mil_fneutral            = "Свобода"
+mil_dolg                = "Отряд Долга"
+mil_village             = "Деревня кровососов"
+rad_entrance            = "Вход на Радар"
+
+; the radio's lines: "text | sound", "~" between the choices (";" starts a comment in an ltx), "a + b": sounds one after
+; another. A sound under characters_voice\ or script_replics\ is played as it is; any other is the caller's own voice set
+; + it (characters_voice\human_02\bandit\ + help\not_wounded\help_4). The base's answers come out of the caller's radio,
+; under its hiss. call: the first call; call_again: the next; reply: the base's answer; reply_again; reply_heli (the
+; military with the Mi-24); reply_none (nobody to send); arrive: the squad at the fight; heli_arrive.
+[pm_reinforce_radio]
+call                = "Нас атакуют! Помогите!" | help\not_wounded\help_3 ~ "Братва, выручай! Тут стрельба!" | help\not_wounded\help_4
+call_again          = "Наших кладут! Помогите!" | help\not_wounded\help_5 ~ "Спасите! Не удержим!" | help\not_wounded\help_2
+reply               = "Держитесь, идём!"
+reply_again         = "Ещё людей шлём, держитесь!"
+reply_none          = "Некого послать. Держитесь сами."
+arrive              = "Мы на месте!"
+
+; the game's own radio commander (script_replics\radio\commander\radio_commander_N): 14 "Приём, база!", 1 "База!",
+; 6 "Нас атакуют!", 20 "У нас перестрелка!", 15 "Пришлите поддержку!", 21 "У нас потери!", 7 "Не справляемся!",
+; 12 "Отвечаю.", 13 "Повторите!", 18 "Вас не слышно!"; radio\message\radio_voice_2: the pilots' chatter for the Mi-24
+[pm_reinforce_radio_military]
+call                = "Приём, база! Нас атакуют!" | script_replics\radio\commander\radio_commander_14 + script_replics\radio\commander\radio_commander_6 ~ "База! У нас перестрелка! Пришлите поддержку!" | script_replics\radio\commander\radio_commander_1 + script_replics\radio\commander\radio_commander_20 + script_replics\radio\commander\radio_commander_15
+call_again          = "Приём, база! У нас потери! Не справляемся!" | script_replics\radio\commander\radio_commander_14 + script_replics\radio\commander\radio_commander_21 + script_replics\radio\commander\radio_commander_7 ~ "База! У нас потери! Пришлите поддержку!" | script_replics\radio\commander\radio_commander_1 + script_replics\radio\commander\radio_commander_21 + script_replics\radio\commander\radio_commander_15
+reply               = "Отвечаю. Держитесь, высылаю отделение." | script_replics\radio\commander\radio_commander_12
+reply_again         = "Отвечаю. Высылаю второе отделение." | script_replics\radio\commander\radio_commander_12
+reply_heli          = "Отвечаю. Группа выходит, вертушка взлетает." | script_replics\radio\commander\radio_commander_12 + script_replics\radio\message\radio_voice_2
+reply_none          = "Повторите! Вас не слышно!" | script_replics\radio\commander\radio_commander_13 + script_replics\radio\commander\radio_commander_18
+arrive              = "Отделение на месте, вступаем в бой!"
+heli_arrive         = "Вижу цель, работаю."
+
+[pm_reinforce_radio_bandit]
+call                = "Братва, выручай! Тут замес!" | help\not_wounded\help_4
+call_again          = "Мочат наших! Помогите!" | help\not_wounded\help_5 ~ "Спасите! Всех кладут!" | help\not_wounded\help_2
+reply               = "Щас будем, держитесь!"
+reply_again         = "Ещё пацанов шлём!"
+arrive              = "Мы тут, пацаны!"
+
+[pm_reinforce_radio_dolg]
+call                = "Пост Долга атакован! Помогите!" | help\not_wounded\help_3
+call_again          = "Несём потери! Помогите!" | help\not_wounded\help_5
+reply               = "Принял. Группа выходит."
+reply_again         = "Высылаю второй отряд."
+arrive              = "Долг на месте!"
+
+[pm_reinforce_radio_freedom]
+call                = "Братва, выручай! Нас прижали!" | help\not_wounded\help_4
+call_again          = "Наших кладут! Помогите!" | help\not_wounded\help_5
+reply               = "Держитесь, братья, идём!"
+arrive              = "Свобода на месте!"
+
+[pm_reinforce_radio_killer]
+call                = "Контакт! Помогите!" | help\not_wounded\help_3
+call_again          = "Теряем людей! Помогите!" | help\not_wounded\help_5
+reply               = "Принял. Группа выходит."
+arrive              = "На позиции."
+
+[pm_reinforce_radio_monolith]
+call                = "Враг у святыни! Помогите, братья!" | help\not_wounded\help_3
+call_again          = "Братья гибнут!" | help\not_wounded\help_5
+reply               = "Монолит посылает своих воинов."
+arrive              = "Мы здесь, брат."
+
+; our copies of the respawn sections (config\creatures\spawn_sections.ltx): the same men - the same character
+; profile, rank and faction - kept out of the camps' jobs on their way ([smart_terrains] none = true in their
+; custom_data). Written out in full: this file is read before spawn_sections.ltx, so it cannot inherit from them.
+[pm_rf_esc_soldier_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\esc_soldier_respawn_1"
+character_profile   = sim_soldier_regular
+spec_rank           = regular
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_esc_soldier_respawn_specnaz]:stalker
+$spawn              = "portal_mod\reinforce\esc_soldier_respawn_2"
+character_profile   = sim_soldier_specnaz
+spec_rank           = veteran
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_esc_bandit_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\esc_bandit_respawn_1"
+character_profile   = sim_bandit_novice
+spec_rank           = novice
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_esc_bandit_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\esc_bandit_respawn_2"
+character_profile   = sim_bandit_general
+spec_rank           = regular
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_esc_stalker_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\esc_stalker_respawn_1"
+character_profile   = sim_stalker_novice
+spec_rank           = novice
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_esc_stalker_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\esc_stalker_respawn_2"
+character_profile   = sim_stalker_general
+spec_rank           = regular
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_gar_bandit_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\gar_bandit_respawn_1"
+character_profile   = sim_bandit_novice
+spec_rank           = novice
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_gar_bandit_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\gar_bandit_respawn_2"
+character_profile   = sim_bandit_general
+spec_rank           = regular
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_gar_stalker_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\gar_stalker_respawn_1"
+character_profile   = sim_stalker_novice
+spec_rank           = novice
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_gar_stalker_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\gar_stalker_respawn_2"
+character_profile   = sim_stalker_general
+spec_rank           = regular
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_gar_dolg_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\gar_dolg_respawn_1"
+character_profile   = sim_dolg_regular
+spec_rank           = regular
+community           = dolg
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_gar_dolg_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\gar_dolg_respawn_2"
+character_profile   = sim_dolg_veteran
+spec_rank           = regular
+community           = dolg
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_agr_soldier_regular]:stalker
+$spawn              = "portal_mod\reinforce\agr2_respawn_nii"
+character_profile   = agr_soldier_regular
+spec_rank           = regular
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_agr_soldier_veteran]:stalker
+$spawn              = "portal_mod\reinforce\agr2_respawn_nii2"
+character_profile   = sim_soldier_specnaz
+spec_rank           = veteran
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_agr_stalker_regular]:stalker
+$spawn              = "portal_mod\reinforce\agr2_respawn_factory"
+character_profile   = agr_stalker_general
+spec_rank           = regular
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_agr_stalker_veteran]:stalker
+$spawn              = "portal_mod\reinforce\agr2_respawn_factory1"
+character_profile   = sim_stalker_veteran
+spec_rank           = veteran
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_agr_bandit_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\agr_bandit_respawn_1"
+character_profile   = sim_bandit_novice
+spec_rank           = novice
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_agr_bandit_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\agr_bandit_respawn_2"
+character_profile   = sim_bandit_general
+spec_rank           = regular
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_val_bandit_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\val_bandit_respawn_1"
+character_profile   = sim_bandit_novice
+spec_rank           = novice
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_val_bandit_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\val_bandit_respawn_2"
+character_profile   = sim_bandit_general
+spec_rank           = regular
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_val_bandit_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\val_bandit_respawn_3"
+character_profile   = sim_bandit_veteran
+spec_rank           = veteran
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_val_bandit_respawn_4]:stalker
+$spawn              = "portal_mod\reinforce\val_bandit_respawn_4"
+character_profile   = sim_bandit_master
+spec_rank           = master
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_val_soldier_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\val_soldier_respawn_1"
+character_profile   = sim_soldier_specnaz
+spec_rank           = veteran
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_dolg_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\bar_dolg_respawn_1"
+character_profile   = sim_dolg_regular
+spec_rank           = regular
+community           = dolg
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_dolg_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\bar_dolg_respawn_2"
+character_profile   = sim_dolg_veteran
+spec_rank           = veteran
+community           = dolg
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_dolg_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\bar_dolg_respawn_3"
+character_profile   = sim_dolg_master
+spec_rank           = master
+community           = dolg
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_stalker_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\bar_stalker_respawn_1"
+character_profile   = sim_stalker_veteran
+spec_rank           = veteran
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_stalker_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\bar_stalker_respawn_2"
+character_profile   = sim_stalker_master
+spec_rank           = master
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_stalker_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\bar_stalker_respawn_3"
+character_profile   = sim_stalker_novice
+spec_rank           = novice
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_bar_stalker_respawn_4]:stalker
+$spawn              = "portal_mod\reinforce\bar_stalker_respawn_4"
+character_profile   = sim_stalker_general
+spec_rank           = regular
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_ros_killer_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\ros_killer_respawn_1"
+character_profile   = sim_killer_veteran
+spec_rank           = veteran
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_ros_killer_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\ros_killer_respawn_2"
+character_profile   = sim_killer_sniper
+spec_rank           = veteran
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_ros_killer_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\ros_killer_respawn_3"
+character_profile   = sim_killer_general
+spec_rank           = regular
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_ros_killer_respawn_4]:stalker
+$spawn              = "portal_mod\reinforce\ros_killer_respawn_4"
+character_profile   = sim_killer_master
+spec_rank           = master
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_ros_bandit_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\ros_bandit_respawn_3"
+character_profile   = sim_bandit_veteran
+spec_rank           = veteran
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_ros_bandit_respawn_4]:stalker
+$spawn              = "portal_mod\reinforce\ros_bandit_respawn_4"
+character_profile   = sim_bandit_master
+spec_rank           = master
+community           = bandit
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_freedom_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\mil_freedom_respawn_1"
+character_profile   = mil_Svoboda_specnaz
+spec_rank           = veteran
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_freedom_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\mil_freedom_respawn_2"
+character_profile   = mil_Svoboda_regular
+spec_rank           = regular
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_freedom_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\mil_freedom_respawn_3"
+character_profile   = mil_Svoboda_master
+spec_rank           = master
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_freedom_respawn_sniper]:stalker
+$spawn              = "portal_mod\reinforce\mil_freedom_respawn_sniper"
+character_profile   = sim_Svoboda_sniper
+spec_rank           = veteran
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_killer_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\mil_killer_respawn_1"
+character_profile   = sim_killer_veteran
+spec_rank           = veteran
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_killer_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\mil_killer_respawn_3"
+character_profile   = sim_killer_general
+spec_rank           = regular
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_killer_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\mil_killer_respawn_2"
+character_profile   = sim_killer_sniper
+spec_rank           = veteran
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_killer_respawn_4]:stalker
+$spawn              = "portal_mod\reinforce\mil_killer_respawn_4"
+character_profile   = sim_killer_master
+spec_rank           = master
+community           = killer
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_stalker_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\mil_stalker_respawn_1"
+character_profile   = sim_stalker_general
+spec_rank           = regular
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_stalker_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\mil_stalker_respawn_2"
+character_profile   = sim_stalker_veteran
+spec_rank           = veteran
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_mil_stalker_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\mil_stalker_respawn_3"
+character_profile   = sim_stalker_master
+spec_rank           = master
+community           = stalker
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_freedom_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\rad_freedom_respawn_1"
+character_profile   = mil_Stalker_veteran
+spec_rank           = veteran
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_freedom_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\rad_freedom_respawn_2"
+character_profile   = mil_Svoboda_regular
+spec_rank           = regular
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_freedom_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\rad_freedom_respawn_3"
+character_profile   = mil_Svoboda_master
+spec_rank           = master
+community           = freedom
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_monolith_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\rad_monolith_respawn_1"
+character_profile   = sim_monolith_regular
+spec_rank           = regular
+community           = monolith
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_monolith_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\rad_monolith_respawn_2"
+character_profile   = sim_monolith_specnaz
+spec_rank           = veteran
+community           = monolith
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_monolith_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\rad_monolith_respawn_3"
+character_profile   = sim_monolith_master
+spec_rank           = master
+community           = monolith
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_specnaz_respawn_specnaz]:stalker
+$spawn              = "portal_mod\reinforce\rad_specnaz_respawn_specnaz"
+character_profile   = sim_soldier_specnaz
+spec_rank           = veteran
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_rad_soldier_master]:stalker
+$spawn              = "portal_mod\reinforce\rad_soldier_master"
+character_profile   = sim_Soldier_master
+spec_rank           = master
+community           = military
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_pri_monolith_respawn_1]:stalker
+$spawn              = "portal_mod\reinforce\pri_monolith_respawn_1"
+character_profile   = sim_monolith_regular
+spec_rank           = regular
+community           = monolith
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_pri_monolith_respawn_2]:stalker
+$spawn              = "portal_mod\reinforce\pri_monolith_respawn_2"
+character_profile   = sim_monolith_specnaz
+spec_rank           = veteran
+community           = monolith
+custom_data         = scripts\pm_reinforce_cd.ltx
+
+[pm_rf_pri_monolith_respawn_3]:stalker
+$spawn              = "portal_mod\reinforce\pri_monolith_respawn_3"
+character_profile   = sim_monolith_master
+spec_rank           = master
+community           = monolith
+custom_data         = scripts\pm_reinforce_cd.ltx
