@@ -9,3 +9,11 @@ _gen/
 _frames/
 _frames/
 __pycache__/
+_bikes/
+_dl/
+_old/
+_recon/
+/_build_*.log
+# the channel's YouTube research, not part of the mod
+reports/
+research_notes/
