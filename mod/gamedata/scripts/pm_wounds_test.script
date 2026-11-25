@@ -1,0 +1,707 @@
+-- Lab scenario "wounds" (engine E71, scripts\pm_wounds.script): NPC wounds by body part. Any level; the scenario looks
+-- for open flat ground near the save's spot with no stalker within 90 m and plays there, the player in god mode, the
+-- HUD off, a cine camera beside the stalker it films. Logs "WTEST" lines.
+--   W1 limp       a loner walks on his own (no script control: the game's own path), the player far off; after 6 s
+--                 of walking a round of an AK's power (a script hit, the game's own damage) in his left calf, given as
+--                 his own so he does not turn to fight: he goes on limping (SoC's dmg_norm_ walk) - his speed before
+--                 and after is logged; PASS when the engine says legs=1 and he is slower by a fifth or more;
+--   W2 down       a bandit fighting the player 16 m off takes rounds in his right thigh until his leg goes (two):
+--                 the critical-hit animation, he drops his weapon, goes down to the ground and sits wounded (SoC's
+--                 own wounded scheme); a comrade 9 m from him hears his call; PASS when 4 s after he sat his pelvis is
+--                 under 0.5 m over the ground (standing 0.86), nothing in his hands, alive;
+--   W3 arm        a bandit with a PM given to him (beside his own gun) takes a round in his right forearm: what he
+--                 holds falls to the ground; PASS when it lies there and in 14 s he holds a weapon again (drawn or
+--                 picked up);
+--   W4 surrender  a bandit takes rounds in the chest until he gives up (the chance set to 1 for the lab): he drops
+--                 his weapon and lies pleading; PASS when he is still lying wounded and alive 14 s later, the player
+--                 standing in his sight the whole time.
+--   W5 switch     My Mods' NPC Wounds switched off: a loner's leg round leaves him walking as before, the engine
+--                 records nothing; PASS when so and the switch back on reaches the engine;
+--   W6 save       saved while a loner limps and loaded: wounds are not saved; PASS when after the load the engine and
+--                 the script know none and a new round lames him again.
+-- wounds:limp, wounds:down, wounds:arm, wounds:surrender, wounds:switch, wounds:save run one part.
+
+local st = nil
+local SEC = "esc_bandit_respawn_1"
+-- the power of an AK-74 round (w_ak74 hit_power, its first value: what an NPC's AK hits with, and the player's on master);
+-- the bandit's jacket takes 0.15 off it (bones_koeff_protection), a weaker hit is cut to a tenth (hit_fraction)
+local AK = 0.35
+local DOWN = vector():set(0, -1, 0)
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(v)
+	return string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+end
+
+local function trace(fmt, ...)
+	portal_mod.trace("WTEST " .. string.format(fmt, ...))
+end
+
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function ground_at(p)
+	local top = v3(p.x, p.y + 40, p.z)
+	local rq = level.ray_query(top, DOWN, 90, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or p.y
+end
+
+local function cam(p, at, fov)
+	level.cine_cam(p, vector():sub(at, p), fov or 55)
+end
+
+local function look_at(p)
+	local e = vector():set(db.actor:bone_position("bip01_head"))
+	local d = vector():sub(p, e)
+	local yaw, pitch = math.atan2(d.x, d.z), math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+	db.actor:set_actor_direction(yaw)
+	local c = actor_camera(0)
+	c.yaw = yaw
+	c.pitch = -pitch
+end
+
+local function stalkers_near(p, r)
+	local n = 0
+	for id, _ in pairs(db.storage) do
+		local o = level.object_by_id(id)
+		if o and IsStalker(o) and id ~= db.actor:id() and o:alive() and o:position():distance_to(p) < r then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+-- a vertex dist from lv in the yaw a (radians), its position
+local function vert(lv, a, dist)
+	local v = level.vertex_in_direction(lv, v3(math.sin(a), 0, math.cos(a)), dist)
+	if not v or v >= 4294967295 then
+		return nil
+	end
+	return v, level.vertex_position(v)
+end
+
+-- open flat ground for the four parts: reachable and within 2.5 m of its height 11 m to either side (the limp's line),
+-- 17 m ahead (the player) and 8 m behind; no stalker within 90 m (else the flat spot with the
+-- fewest stalkers near, its count logged)
+local ROOM = { { math.pi / 2, 11 }, { -math.pi / 2, 11 }, { 0, 17 }, { math.pi, 8 } }
+local function open_spot()
+	local a0 = db.actor:position()
+	local why = { novertex = 0, notflat = 0, people = 0 }
+	local best, best_n = nil, 1000
+	for r = 0, 260, 20 do
+		for k = 0, (r == 0 and 0 or 15) do
+			local a = k * math.pi / 8
+			local p = v3(a0.x + math.sin(a) * r, a0.y, a0.z + math.cos(a) * r)
+			local lv = level.vertex_id(p)
+			if not lv or lv >= 4294967295 then
+				p.y = ground_at(p)
+				lv = level.vertex_id(p)
+			end
+			local vp = lv and lv < 4294967295 and level.vertex_position(lv)
+			if vp and math.sqrt((vp.x - p.x) ^ 2 + (vp.z - p.z) ^ 2) < 4 then
+				local flat = true
+				for _, d in ipairs(ROOM) do
+					local _, q = vert(lv, d[1], d[2])
+					if not (q and q:distance_to(vp) > d[2] - 2 and math.abs(q.y - vp.y) < 2.5) then
+						flat = false
+						break
+					end
+				end
+				if not flat then
+					why.notflat = why.notflat + 1
+				else
+					local n = stalkers_near(vp, 90)
+					if n == 0 then
+						return lv, vp
+					end
+					why.people = why.people + 1
+					if n < best_n then
+						best, best_n = { lv, vp }, n
+					end
+				end
+			else
+				why.novertex = why.novertex + 1
+			end
+		end
+	end
+	trace("open ground: none clear (%d no vertex, %d not flat, %d with stalkers near)", why.novertex, why.notflat, why.people)
+	if best then
+		trace("open ground: the flat spot with the fewest stalkers within 90 m (%d)", best_n)
+		return best[1], best[2]
+	end
+	return nil
+end
+
+local function spawn(p, lv, sec)
+	local se = alife():create(sec or SEC, p, lv, db.actor:game_vertex_id())
+	local t_end = time_global() + 15000
+	local o
+	repeat
+		wait(200)
+		o = level.object_by_id(se.id)
+	until o or time_global() > t_end
+	if o then
+		wait(500) -- his first updates (as pm_lights_test does)
+	end
+	return o, se.id
+end
+
+local function give(npc, sec)
+	alife():create(sec, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id())
+end
+
+-- a round of the game's own kind where a part of him is: the hit goes through CAI_Stalker::Hit as a bullet's does
+local function shoot(npc, bone, power)
+	local h = hit()
+	h.type = hit.fire_wound
+	h.power = power
+	h.impulse = 60
+	h.draftsman = db.actor
+	h:bone(bone)
+	local d = vector():sub(npc:bone_position(bone), db.actor:bone_position("bip01_head"))
+	d:normalize()
+	h.direction = d
+	npc:hit(h)
+end
+
+local function info(npc)
+	return pm_wounds.state(npc) or {}
+end
+
+-- the player 16 m from p, toward the camera's side, looking at it (god mode: the bandits shoot him)
+local function place_player(lv, a)
+	local v, q = vert(lv, a, 16)
+	if q then
+		db.actor:set_actor_position(q)
+		wait(300)
+	end
+	return q
+end
+
+-- the camera beside a stalker: d m from him, at right angles to where he faces the player, eye height
+local function side_cam(npc, a, d, fov)
+	local p = npc:position()
+	local c = v3(p.x + math.sin(a) * d, p.y + 1.5, p.z + math.cos(a) * d)
+	c.y = math.max(c.y, ground_at(c) + 1.2)
+	cam(c, v3(p.x, p.y + 0.9, p.z), fov)
+	return c
+end
+
+local function follow(npc, c, fov)
+	local p = npc:position()
+	cam(c, v3(p.x, p.y + 0.8, p.z), fov)
+end
+
+-- the living released; the dead are left lying (take 20: a loner killed and released at once, the next one spawned took
+-- his id and the late release took that one's server object too - smart_terrain.on_death crashed on his death)
+local function cleanup(ids)
+	for _, id in ipairs(ids) do
+		local o = level.object_by_id(id)
+		local se = alife():object(id)
+		if se and not (o and not o:alive()) then
+			alife():release(se, true)
+		end
+	end
+	wait(3000)
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- W1: a loner walking on his own (the alife sends a new one to a smart terrain - no script control: a held stalker
+-- would not walk in this engine - a move to a position resolves to the patrol overload and crashed, take 09; built by
+-- its setters it stayed on the stalker's own game path, takes 11-14; a move to an object took one step, take 10; a
+-- patrol stretch took 1 m in 30 s, take 15). The player is 45 m off out of the way; the round comes from himself (the
+-- hit memory ignores it, so he does not turn to fight and walks on).
+local function shoot_self(npc, bone, power)
+	local h = hit()
+	h.type = hit.fire_wound
+	h.power = power
+	h.impulse = 20
+	h.draftsman = npc
+	h:bone(bone)
+	h.direction = vector():set(npc:direction())
+	npc:hit(h)
+end
+
+-- his speed over the last ms (from his track)
+local function track_speed(tr, ms)
+	local n = #tr
+	if n < 2 then
+		return 0
+	end
+	local last = tr[n]
+	for k = n - 1, 1, -1 do
+		if last.t - tr[k].t >= ms then
+			return last.p:distance_to(tr[k].p) / ((last.t - tr[k].t) / 1000)
+		end
+	end
+	return 0
+end
+
+-- the player as far off as the ground lets him (of 8 headings), out of the way
+local function far_player(lv, vp)
+	local pp, far = nil, 0
+	for k = 0, 7 do
+		local _, q = vert(lv, k * math.pi / 4, 60)
+		if q and q:distance_to(vp) > far then
+			pp, far = q, q:distance_to(vp)
+		end
+	end
+	if pp then
+		db.actor:set_actor_position(pp)
+		wait(300)
+	end
+end
+
+local function limp_part(lv, vp)
+	trace("W1 limp")
+	far_player(lv, vp)
+	-- a loner of the Garbage's own (neutral: he walks his way and does not turn on the player)
+	local npc, id = spawn(vp, lv, "gar_stalker_respawn_1")
+	if not npc then
+		return "FAIL W1 no npc"
+	end
+	trace("W1 %s [%d] online at %s, the player %.0f m off", npc:name(), id, vs(npc:position()), db.actor:position():distance_to(npc:position()))
+	local tr = {}
+	local side, c = nil, nil
+	local t0 = time_global()
+	local walk_t, speed0, speed1, hit_t, n = nil, nil, nil, nil, 0
+	local dbg_t = 0
+	while time_global() - t0 < 60000 and npc:alive() do
+		local now = time_global()
+		local p = vector():set(npc:position())
+		tr[#tr + 1] = { t = now, p = p }
+		local v = track_speed(tr, 1000)
+		if now > dbg_t then
+			dbg_t = now + 2000
+			trace("W1 %.1f s: at %s, %.2f m/s, move %s body %s mental %s, enemy %s", (now - t0) / 1000, vs(p), v, tostring(npc:movement_type()),
+				tostring(npc:body_state()), tostring(npc:mental_state()), npc:best_enemy() and npc:best_enemy():name() or "none")
+		end
+		-- the camera beside his way: 8 m off at right angles to where he walks (his heading over the last second, so it
+		-- follows his turns), on the side it already is
+		if v > 0.6 then
+			local back = tr[1]
+			for k = #tr - 1, 1, -1 do
+				if now - tr[k].t >= 1000 then
+					back = tr[k]
+					break
+				end
+			end
+			local d = vector():sub(p, back.p)
+			d.y = 0
+			if d:magnitude() > 0.3 then
+				d:normalize()
+				local s = v3(d.z, 0, -d.x)
+				if c and (c.x - p.x) * s.x + (c.z - p.z) * s.z < 0 then
+					s = v3(-s.x, 0, -s.z)
+				end
+				side = s
+			end
+		end
+		if side then
+			local want = v3(p.x + side.x * 8, p.y + 1.6, p.z + side.z * 8)
+			c = c and v3(c.x + (want.x - c.x) * 0.05, c.y + (want.y - c.y) * 0.05, c.z + (want.z - c.z) * 0.05) or want
+			cam(c, v3(p.x, p.y + 0.9, p.z), 40)
+		else
+			side_cam(npc, -math.pi / 2, 8, 40)
+		end
+		if not walk_t and v > 0.6 then
+			walk_t = now
+		elseif walk_t and v < 0.3 and not hit_t then
+			walk_t = nil -- (stopped: start again)
+		end
+		if walk_t and not hit_t and now - walk_t > 6000 then
+			speed0 = track_speed(tr, 4000)
+			trace("W1 walking at %.2f m/s for 6 s: a round in his left calf", speed0)
+			repeat
+				shoot_self(npc, "bip01_l_calf", AK)
+				n = n + 1
+				wait(150)
+			until (info(npc).legs or 0) >= 1 or n >= 6
+			hit_t = time_global()
+			trace("W1 after %d round(s): %s, health %.2f", n, level.pm_wound_info(id), npc.health)
+		end
+		if hit_t and not speed1 and now - hit_t > 7500 then
+			speed1 = track_speed(tr, 6000)
+			trace("W1 limping at %.2f m/s (6 s)", speed1)
+		end
+		if speed1 and now - hit_t > 10000 then
+			break
+		end
+		wait(30)
+	end
+	local i = info(npc)
+	trace("W1 legs=%s speed before %.2f, after %.2f m/s", tostring(i.legs), speed0 or -1, speed1 or -1)
+	cleanup({ id })
+	if not walk_t and not hit_t then
+		return "FAIL W1 he never walked"
+	end
+	if i.legs == 1 and speed0 and speed1 and speed1 < speed0 * 0.8 then
+		return "PASS"
+	end
+	return "FAIL W1"
+end
+
+local function down_part(lv, vp)
+	trace("W2 down")
+	local pp = place_player(lv, 0)
+	local npc, id = spawn(vp, lv)
+	local _, cp = vert(lv, math.pi / 2, 9)
+	local mate, mid = nil, nil
+	if cp then
+		mate, mid = spawn(cp, level.vertex_id(cp))
+	end
+	if not npc then
+		return "FAIL W2 no npc"
+	end
+	look_at(npc:position())
+	-- in the fight first (the critical-hit animation needs it)
+	local t0 = time_global()
+	while time_global() - t0 < 12000 and not (npc:best_enemy() and npc:best_enemy():id() == db.actor:id()) do
+		side_cam(npc, -math.pi / 2, 8, 55)
+		wait(100)
+	end
+	trace("W2 enemy: %s after %.1f s; comrade's enemy: %s", npc:best_enemy() and npc:best_enemy():name() or "none", (time_global() - t0) / 1000,
+		mate and mate:best_enemy() and mate:best_enemy():name() or "none")
+	wait(1500)
+	local c = side_cam(npc, -math.pi / 2, 9, 55)
+	local p_hit = vector():set(npc:position())
+	local n = 0
+	repeat
+		shoot(npc, "bip01_r_thigh", AK)
+		n = n + 1
+		wait(250)
+	until (info(npc).legs or 0) >= 2 or n >= 10 or not npc:alive()
+	trace("W2 after %d round(s): %s, health %.2f", n, level.pm_wound_info(id), npc.health)
+	local c2 = side_cam(npc, -math.pi / 2, 5, 50) -- (closer: he goes down where he is)
+	local phases, sat_t, low, dropped = {}, nil, nil, false
+	local t1 = time_global()
+	while time_global() - t1 < 16000 and npc:alive() do
+		follow(npc, c2, 50)
+		local s = info(npc)
+		local ph = s.phase or "none"
+		if phases[#phases] ~= ph then
+			phases[#phases + 1] = ph
+			trace("W2 %.1f s: phase %s at %s (%.1f m from where he was hit), holds %s", (time_global() - t1) / 1000, ph, vs(npc:position()),
+				npc:position():distance_to(p_hit), npc:active_item() and npc:active_item():section() or "nothing")
+		end
+		dropped = dropped or (ph == "sit" and not npc:active_item())
+		if ph == "sit" then
+			sat_t = sat_t or time_global()
+			if time_global() - sat_t > 4000 then
+				-- on the ground: his pelvis over his feet's level (standing 0.86 m, SoC's wounded_idle_0 0.27 m)
+				low = npc:bone_position("bip01_pelvis").y - npc:position().y
+				break
+			end
+		end
+		wait(30)
+	end
+	trace("W2 phases %s, pelvis %.2f m over the ground, weapon dropped %s, alive %s, wounded %s; comrade's enemy now: %s",
+		table.concat(phases, " > "), low or -1, tostring(dropped), tostring(npc:alive()), tostring(npc:wounded()),
+		mate and mate:alive() and mate:best_enemy() and mate:best_enemy():name() or "none")
+	local alive = npc:alive()
+	wait(2000)
+	cleanup({ id, mid })
+	if low and low < 0.5 and dropped and alive then
+		return "PASS"
+	end
+	return "FAIL W2"
+end
+
+local function arm_part(lv, vp)
+	trace("W3 arm")
+	place_player(lv, 0)
+	local npc, id = spawn(vp, lv)
+	if not npc then
+		return "FAIL W3 no npc"
+	end
+	give(npc, "wpn_pm")
+	give(npc, "ammo_9x18_fmj")
+	look_at(npc:position())
+	local t0 = time_global()
+	while time_global() - t0 < 12000 and not (npc:best_enemy() and npc:best_enemy():id() == db.actor:id() and npc:active_item()) do
+		side_cam(npc, -math.pi / 2, 6, 50)
+		wait(100)
+	end
+	wait(1500)
+	local held = npc:active_item()
+	trace("W3 he holds %s", held and held:section() or "nothing")
+	local c = side_cam(npc, -math.pi / 2, 6, 50)
+	local n = 0
+	repeat
+		shoot(npc, "bip01_r_forearm", AK)
+		n = n + 1
+		wait(200)
+	until (info(npc).arms or 0) >= 1 or n >= 6 or not npc:alive()
+	trace("W3 after %d round(s): %s, health %.2f", n, level.pm_wound_info(id), npc.health)
+	local dropped_id = held and held:id()
+	local on_ground, later = false, nil
+	local t1 = time_global()
+	while time_global() - t1 < 14000 and npc:alive() do
+		follow(npc, c, 50)
+		local w = dropped_id and level.object_by_id(dropped_id)
+		if w and w:parent() == nil and not on_ground then
+			on_ground = true
+			trace("W3 %.1f s: %s on the ground at %s, %.1f m from him", (time_global() - t1) / 1000, w:section(), vs(w:position()),
+				w:position():distance_to(npc:position()))
+		end
+		local a = npc:active_item()
+		if on_ground and a and a:id() ~= (later and later:id()) then
+			later = a
+			trace("W3 %.1f s: he holds %s", (time_global() - t1) / 1000, a:section())
+		end
+		wait(30)
+	end
+	cleanup({ id })
+	if on_ground and later then
+		return "PASS"
+	end
+	return "FAIL W3"
+end
+
+local function surrender_part(lv, vp)
+	trace("W4 surrender")
+	place_player(lv, 0)
+	local npc, id = spawn(vp, lv)
+	if not npc then
+		return "FAIL W4 no npc"
+	end
+	look_at(npc:position())
+	local t0 = time_global()
+	while time_global() - t0 < 12000 and not (npc:best_enemy() and npc:best_enemy():id() == db.actor:id()) do
+		side_cam(npc, math.pi / 2, 7, 50)
+		wait(100)
+	end
+	wait(1500)
+	local c = side_cam(npc, math.pi / 2, 7, 50)
+	pm_wounds.lab_chance = 1 -- the lab: the first hit under surrender_health does it
+	local n = 0
+	repeat
+		shoot(npc, "bip01_spine1", AK)
+		n = n + 1
+		wait(700)
+	until pm_wounds.surrendered(npc) or n >= 12 or not npc:alive()
+	pm_wounds.lab_chance = nil
+	trace("W4 after %d round(s): %s, health %.2f", n, level.pm_wound_info(id), npc.health)
+	c = side_cam(npc, math.pi / 2, 4.5, 45) -- (he moved while fighting: the camera close to where he lies)
+	local t1 = time_global()
+	local ok = pm_wounds.surrendered(npc)
+	while time_global() - t1 < 14000 and npc:alive() do
+		follow(npc, c, 50)
+		look_at(npc:position())
+		wait(30)
+	end
+	local low = npc:alive() and npc:bone_position("bip01_pelvis").y - npc:position().y or -1
+	local still = npc:alive() and pm_wounds.surrendered(npc) and npc:wounded() and low < 0.5
+	trace("W4 surrendered %s, 14 s later: alive %s, wounded %s, holds %s, health %.2f, pelvis %.2f m over the ground", tostring(ok),
+		tostring(npc:alive()), tostring(npc:wounded()), npc:active_item() and npc:active_item():section() or "nothing", npc.health, low)
+	cleanup({ id })
+	return (ok and still) and "PASS" or "FAIL W4"
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- W5, W6: a loner walking on his own; after 5 s of walking a round of an AK's power in his left calf (his own); his
+-- speed before, 6 s after, and the engine's wound line just after the round
+local function walk_and_hit(npc, tag)
+	local tr, t0, walk_t, hit_t, v0, v1, line = {}, time_global(), nil, nil, nil, nil, nil
+	while time_global() - t0 < 45000 and npc:alive() do
+		local now = time_global()
+		tr[#tr + 1] = { t = now, p = vector():set(npc:position()) }
+		local v = track_speed(tr, 1000)
+		side_cam(npc, -math.pi / 2, 8, 45)
+		if not walk_t and v > 0.6 then
+			walk_t = now
+		elseif walk_t and not hit_t and v < 0.3 then
+			walk_t = nil
+		end
+		if walk_t and not hit_t and now - walk_t > 5000 then
+			v0 = track_speed(tr, 4000)
+			shoot_self(npc, "bip01_l_calf", AK)
+			hit_t = now
+			wait(200)
+			line = level.pm_wound_info(npc:id())
+			trace("%s walking at %.2f m/s: a round in his left calf -> %s, health %.2f", tag, v0, line == "" and "(no wound)" or line,
+				npc.health)
+		end
+		if hit_t and time_global() - hit_t > 7000 then
+			v1 = track_speed(tr, 5000)
+			break
+		end
+		wait(30)
+	end
+	return v0, v1, line
+end
+
+-- W5: My Mods' NPC Wounds switched off (mod_manager.set_enabled, as Apply does: the file and the engine): the round
+-- leaves him walking as he did, the engine records nothing; switched on again, the engine is on
+-- (W5, W6) open ground again, away from where the fights drew the Garbage's bandits
+local function fresh_spot(lv, vp, tag)
+	local lv2, vp2 = open_spot()
+	if lv2 then
+		trace("%s on open ground at %s, %.0f m from the first", tag, vs(vp2), vp2:distance_to(vp))
+		return lv2, vp2
+	end
+	return lv, vp
+end
+
+local function switch_part(lv, vp)
+	trace("W5 switch")
+	if not (mod_manager and mod_manager.set_enabled and level.pm_wounds_on) then
+		return "FAIL W5 no My Mods switch"
+	end
+	lv, vp = fresh_spot(lv, vp, "W5")
+	far_player(lv, vp)
+	mod_manager.set_enabled("npc_wounds", false)
+	local eng_off = level.pm_wounds_on()
+	local scr_off = pm_wounds.enabled()
+	local npc, id = spawn(vp, lv, "gar_stalker_respawn_1")
+	local v0, v1, line = nil, nil, nil
+	if npc then
+		v0, v1, line = walk_and_hit(npc, "W5 (switched off)")
+	end
+	mod_manager.set_enabled("npc_wounds", true)
+	local eng_on = level.pm_wounds_on()
+	trace("W5 switched off: engine %s, script %s, wound %s, speed %.2f -> %.2f; on again: engine %s, script %s",
+		eng_off and "on" or "off", scr_off and "on" or "off", line == "" and "none" or tostring(line), v0 or -1, v1 or -1,
+		eng_on and "on" or "off", pm_wounds.enabled() and "on" or "off")
+	cleanup({ id })
+	if npc and eng_off == false and not scr_off and eng_on == true and line == "" and v0 and v1 and v1 > 0.85 * v0 then
+		return "PASS"
+	end
+	return "FAIL W5"
+end
+
+-- W6: saved while a loner limps and loaded (the scenario goes on from the actor's pstor): wounds are not saved - after
+-- the load the engine and the script know none; a new round lames him again
+local PSTOR = "pm_wounds_test"
+local function save_part(lv, vp, res)
+	trace("W6 save")
+	lv, vp = fresh_spot(lv, vp, "W6")
+	far_player(lv, vp)
+	local npc, id = spawn(vp, lv, "gar_stalker_respawn_1")
+	if not npc then
+		return "FAIL W6 no npc"
+	end
+	local v0, v1 = walk_and_hit(npc, "W6")
+	local legs = info(npc).legs or 0
+	if legs < 1 then
+		cleanup({ id })
+		return "FAIL W6 no limp before the save"
+	end
+	xr_logic.pstor_store(db.actor, PSTOR, string.format("%d|%s", id, table.concat(res, ", ")))
+	wait(300)
+	trace("W6 limping (legs %d, %.2f -> %.2f m/s): saving as %s and loading it", legs, v0 or -1, v1 or -1, PSTOR)
+	get_console():execute("save " .. PSTOR)
+	wait(2500)
+	get_console():execute("load " .. PSTOR)
+	wait(60000)
+	return "FAIL W6 the load did not happen"
+end
+
+local function after_load(saved)
+	local id, prev = saved:match("^(%d+)|(.*)$")
+	id = tonumber(id)
+	wait(3000)
+	get_console():execute("g_god on")
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	local t0 = time_global()
+	local npc = nil
+	repeat
+		npc = id and level.object_by_id(id)
+		wait(200)
+	until npc or time_global() - t0 > 10000
+	local r = "FAIL W6"
+	if npc then
+		local line0, s0 = level.pm_wound_info(id), pm_wounds.state(npc)
+		trace("W6 loaded: %s [%d] alive %s, health %.2f, the engine's wound %s, the script's %s", npc:name(), id, tostring(npc:alive()),
+			npc.health, line0 == "" and "none" or line0, s0 and "some" or "none")
+		side_cam(npc, -math.pi / 2, 8, 45)
+		wait(1000)
+		shoot_self(npc, "bip01_l_calf", AK)
+		wait(300)
+		local line1 = level.pm_wound_info(id)
+		trace("W6 a new round in his left calf -> %s", line1 == "" and "(no wound)" or line1)
+		if npc:alive() and line0 == "" and s0 == nil and (info(npc).legs or 0) >= 1 then
+			r = "PASS"
+		end
+		wait(4000)
+		cleanup({ id })
+	end
+	trace("save: %s", r)
+	local all = r == "PASS" and (prev or ""):find("FAIL") == nil
+	return (all and "PASS " or "FAIL ") .. ((prev and prev ~= "") and prev .. ", " or "") .. "save " .. r
+end
+
+local function run()
+	wait(3000)
+	get_console():execute("g_god on")
+	get_console():execute("hud_draw 0")
+	get_console():execute("hud_crosshair 0")
+	local lv, vp = open_spot()
+	if not lv then
+		return "FAIL no open ground"
+	end
+	trace("open ground at %s (lv %d), the save's spot %s", vs(vp), lv, vs(db.actor:position()))
+	db.actor:set_actor_position(vp)
+	wait(1500)
+	local parts = { limp = limp_part, down = down_part, arm = arm_part, surrender = surrender_part, switch = switch_part,
+		save = save_part }
+	local order = { "limp", "down", "arm", "surrender", "switch", "save" } -- (save last: the load ends this run)
+	local res = {}
+	for _, k in ipairs(order) do
+		if st.part == "" or st.part == k then
+			local ok, r = pcall(parts[k], lv, vp, res)
+			if not ok then
+				trace("%s error: %s", k, tostring(r))
+				r = "FAIL " .. k .. " error"
+			end
+			trace("%s: %s", k, r)
+			res[#res + 1] = k .. " " .. r
+		end
+	end
+	local all = true
+	for _, r in ipairs(res) do
+		all = all and r:find("PASS") ~= nil
+	end
+	return (all and "PASS " or "FAIL ") .. table.concat(res, ", ")
+end
+
+function update()
+	if not st then
+		if not db.actor or not db.storage[db.actor:id()] then
+			return
+		end
+		local sc = portal_mod.setting("autotest") or ""
+		local saved = xr_logic.pstor_retrieve(db.actor, PSTOR, "")
+		xr_logic.pstor_store(db.actor, PSTOR, "") -- once
+		local fn = run
+		if saved ~= "" then
+			fn = function() return after_load(saved) end
+		end
+		st = { part = sc:match("^[^:]+:(.+)$") or "", co = coroutine.create(fn) }
+		portal_mod.trace("AUTOTEST armed (wounds" .. (saved ~= "" and ", after the load" or "") .. ") level=" .. level.name())
+	end
+	if st.done then
+		return
+	end
+	local ok, res = coroutine.resume(st.co)
+	if not ok then
+		trace("error: %s", tostring(res))
+		res = "FAIL error"
+	end
+	if coroutine.status(st.co) == "dead" or not ok then
+		st.done = true
+		portal_mod.trace("AUTOTEST RESULT " .. tostring(res))
+		get_console():execute("hud_draw 1")
+		get_console():execute("hud_crosshair 1")
+		level.cine_cam_off()
+		portal_mod.finish_autotest()
+	end
+end

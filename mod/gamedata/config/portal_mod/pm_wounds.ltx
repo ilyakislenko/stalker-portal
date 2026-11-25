@@ -1,0 +1,30 @@
+; NPC wounds by body part (engine E71, xrGame/portal_mod_wounds.cpp; scripts\pm_wounds.script).
+; Read by the script (ini_file) and pushed into the engine (level.pm_wound_tune); not included from portal_mod.ltx.
+; Damage is the game's own: these are the health a part has taken (1.0 = a whole life) before a reaction starts.
+; One AK round into a bandit in a jacket (0.35 less its 0.15, by the bone's scale): 0.2 in a leg, 0.1 in the chest,
+; 0.04 in the forearm - one round lames him, two put him down; a weaker hit is cut to a tenth (hit_fraction).
+[pm_wounds]
+; --- the engine
+limp_damage         = 0.05      ; one leg has taken this: he limps (SoC's own dmg_norm_ walk and run), slower
+down_damage         = 0.32      ; both legs together: he goes down - to the ground, sits wounded
+down_single         = 0.25      ; or one round to a leg this hard
+down_both           = 0.12      ; or each leg this much
+arm_damage          = 0.015     ; one round to an arm (or the hand) this hard: he drops his weapon (an AK round: 0.04 in the forearm, 0.02 in the hand)
+arm_cooldown        = 15        ; s before an arm hit drops a weapon again
+limp_walk           = 0.62      ; a limp's speed against the normal: walking
+limp_run            = 0.55      ; running
+crawl_speed         = 0.45      ; m/s of the engine's creep (walk_fwd_crawl_0; only a script sets it: level.pm_wound_set(id, "crawl", 1))
+debug               = false     ; a log line for every wound
+
+; --- the script
+drop_delay          = 0.25      ; s after the arm hit the weapon leaves his hand
+surrender_health    = 0.35      ; under this health a hit may make him give up
+surrender_chance    = 0.25      ; the chance a hit then does it
+surrender_legs      = 0.30      ; more when he is down on his legs
+surrender_unarmed   = 0.25      ; more with nothing in his hands
+surrender_low       = 0.15      ; health under which ...
+surrender_low_bonus = 0.25      ; ... the chance grows by this
+never_surrender     = monolith, zombied
+help_radius         = 40        ; m: comrades who hear a wounded one's call
+call_cooldown       = 10        ; s between one stalker's calls
+heal_jump           = 0.25      ; health gained at once (a medkit): the wounds are healed

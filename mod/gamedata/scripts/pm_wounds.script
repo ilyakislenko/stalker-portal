@@ -1,0 +1,484 @@
+-- NPC wounds by body part (engine E71, xrGame/portal_mod_wounds.cpp). The engine puts every round that hits a stalker
+-- down to the part it hit and shows the limp (SoC's own dmg_norm_ walk and run); this
+-- script takes its events (level.pm_wound_events) and does the rest with the game's own means:
+--   limp      - he calls for cover (his own "cover fire" line), his comrades near hear it and go for the shooter;
+--   down      - a badly hurt leg: when the critical-hit animation is over he drops his weapon, goes down to the ground
+--               (SoC's idle_to_wounded_0) and sits wounded (wounded_idle_0), moaning for help - SoC's own wounded scheme
+--               (xr_wounded) carries it, so he is out of the fight and his enemies may come to finish him;
+--   arm       - a round in an arm: his weapon leaves his hand and falls; the game's AI then draws his pistol or goes
+--               to pick the weapon up (or runs, with nothing);
+--   surrender - under surrender_health a hit may make him give up: he drops what he holds and lies down pleading
+--               (SoC's wounded_heavy animations, its "help_heavy" lines) until a medkit heals him or someone kills him.
+-- A medkit (the game's own help dialog, or his own when it is unlocked) heals every wound. Wounds are not saved.
+-- Bot API (README "NPC wounds"): pm_wounds.state(npc_or_id), legs(o), arms(o), surrendered(o), list(), surrender(o),
+-- down(o), heal(o). My Mods row "npc_wounds".
+
+local CFG = "portal_mod\\pm_wounds.ltx"
+local ENGINE_KEYS = { "limp_damage", "down_damage", "down_single", "down_both", "arm_damage", "arm_cooldown", "limp_walk",
+	"limp_run", "crawl_speed", "debug" }
+
+local cfg = nil -- the script's settings
+local st = {} -- id -> { phase = "fall" | "sit" | "surr", ... } for stalkers this script moves
+local pending_drop = {} -- id -> time the weapon leaves the hand
+local last_call = {} -- id -> time of his last call for help
+local health_seen = {} -- id -> health at the last look (a medkit's jump heals)
+local pushed_on = nil
+local tuned_level = nil
+local hooked = false
+
+local function trace(fmt, ...)
+	portal_mod.trace("WOUNDS " .. string.format(fmt, ...))
+end
+
+local function vs(v)
+	return string.format("(%.1f, %.1f, %.1f)", v.x, v.y, v.z)
+end
+
+local function load_cfg()
+	if cfg then
+		return cfg
+	end
+	local ini = ini_file(CFG)
+	local function num(k, d)
+		if ini and ini:section_exist("pm_wounds") and ini:line_exist("pm_wounds", k) then
+			return tonumber(ini:r_string("pm_wounds", k)) or d
+		end
+		return d
+	end
+	local function str(k, d)
+		if ini and ini:section_exist("pm_wounds") and ini:line_exist("pm_wounds", k) then
+			return ini:r_string("pm_wounds", k) or d
+		end
+		return d
+	end
+	cfg = {
+		drop_delay = num("drop_delay", 0.25),
+		surrender_health = num("surrender_health", 0.35), surrender_chance = num("surrender_chance", 0.25),
+		surrender_legs = num("surrender_legs", 0.3), surrender_unarmed = num("surrender_unarmed", 0.25),
+		surrender_low = num("surrender_low", 0.15), surrender_low_bonus = num("surrender_low_bonus", 0.25),
+		help_radius = num("help_radius", 40), call_cooldown = num("call_cooldown", 10), heal_jump = num("heal_jump", 0.25),
+		never = {}, engine = {},
+	}
+	for c in string.gmatch(str("never_surrender", "monolith, zombied"), "[%w_]+") do
+		cfg.never[c] = true
+	end
+	for _, k in ipairs(ENGINE_KEYS) do
+		local v = str(k, nil)
+		if v == "true" or v == "on" then
+			v = 1
+		elseif v == "false" or v == "off" then
+			v = 0
+		end
+		cfg.engine[k] = tonumber(v)
+	end
+	return cfg
+end
+
+function enabled()
+	return not mod_manager or mod_manager.enabled("npc_wounds")
+end
+
+local function engine()
+	return level and level.pm_wound_info ~= nil
+end
+
+local function obj(o)
+	if type(o) == "number" then
+		return level.object_by_id(o)
+	end
+	return o
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- SoC's wounded scheme (xr_wounded) carries the fallen and the surrendered: its wound manager is asked first whether this
+-- script forces a state on him, so a later hit does not stand him up again.
+local function forced(npc)
+	local s = npc and st[npc:id()]
+	if not s then
+		return nil
+	end
+	if s.phase == "sit" then
+		return "pm_wounded_down", (db.actor and npc:see(db.actor)) and "help_see" or "help_heavy"
+	elseif s.phase == "surr" then
+		return s.lie or "wounded_heavy", "help_heavy"
+	end
+	return nil
+end
+
+local function hook()
+	if hooked then
+		return
+	end
+	hooked = true
+	-- down where he is: SoC's own "wounded" (idle_to_wounded_0 takes him from his feet to the ground, wounded_idle_0 sits),
+	-- the weapon dropped. (No crawl: SoC has none - walk_fwd_crawl_0, never played, is a hunched creep with the pelvis at
+	-- 0.76-0.83 m, a walk's height; and under xr_wounded a stalker sent to a vertex built no path, take wounds_18.)
+	state_lib.states.pm_wounded_down = { weapon = "drop", movement = move.stand, mental = anim.danger, bodystate = move.crouch,
+		direction = look.cur_dir, animstate = "stand", animation = "wounded" }
+	local C = xr_wounded.Cwound_manager
+	local hp, fight = C.process_hp_wound, C.process_fight
+	C.process_hp_wound = function(self, h)
+		local s, snd = forced(self.npc)
+		if s then
+			return s, snd
+		end
+		return hp(self, h)
+	end
+	C.process_fight = function(self, h)
+		if forced(self.npc) then
+			return "false"
+		end
+		return fight(self, h)
+	end
+	trace("xr_wounded hooked")
+end
+
+local function can_force(npc)
+	local s = db.storage[npc:id()]
+	return s and s.wounded and s.wounded.wound_manager and s.wounded.wounded_set
+end
+
+-- the wound manager worked out again (and its pstor values written) at once
+local function refresh(npc)
+	if can_force(npc) then
+		local wm = db.storage[npc:id()].wounded.wound_manager
+		wm:update()
+		-- the evaluator reads these; written here too in case the class hook does not reach an older instance
+		local s, snd = forced(npc)
+		if s then
+			xr_logic.pstor_store(npc, "wounded_state", s)
+			xr_logic.pstor_store(npc, "wounded_sound", snd)
+			xr_logic.pstor_store(npc, "wounded_fight", "false")
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------------------------
+local function drop_weapon(npc, why)
+	local item = npc:active_item()
+	if item then
+		npc:drop_item(item)
+		trace("%s [%d] drops %s (%s)", npc:name(), npc:id(), item:section(), why)
+		return item:id()
+	end
+	return nil
+end
+
+-- a comrade: alive, online, not him, of his community or his friend, not lying wounded himself
+local function comrades(npc, radius)
+	local out = {}
+	local p = npc:position()
+	local comm = npc:character_community()
+	for id, _ in pairs(db.storage) do
+		local o = id ~= npc:id() and level.object_by_id(id)
+		if o and IsStalker(o) and o:id() ~= (db.actor and db.actor:id()) and o:alive() and o:position():distance_to(p) <= radius
+			and not o:wounded() and not st[id]
+			and (o:character_community() == comm or o:relation(npc) == game_object.friend)
+			and o:relation(npc) ~= game_object.enemy then
+			out[#out + 1] = o
+		end
+	end
+	table.sort(out, function(a, b) return a:position():distance_to(p) < b:position():distance_to(p) end)
+	return out
+end
+
+-- a wounded one calls; his comrades in help_radius hear it: the shooter goes into their memory (they turn on him), the
+-- nearest answers
+function call_help(npc, who_id, kind)
+	local c = load_cfg()
+	local now = time_global()
+	if last_call[npc:id()] and now - last_call[npc:id()] < c.call_cooldown * 1000 then
+		return 0
+	end
+	last_call[npc:id()] = now
+	if kind ~= "down" and kind ~= "surr" then -- (down and surrendered call through the wounded scheme's lines)
+		npc:play_sound(stalker_ids.sound_need_backup)
+	end
+	local list = comrades(npc, c.help_radius)
+	local who = who_id and who_id >= 0 and who_id ~= npc:id() and level.object_by_id(who_id) -- (not himself)
+	local n = 0
+	for i, o in ipairs(list) do
+		if who and who:alive() and level.pm_wound_alert(o:id(), who_id) then
+			n = n + 1
+		end
+		if i == 1 then
+			o:play_sound(stalker_ids.sound_backup)
+		end
+	end
+	trace("%s [%d] calls for help (%s): %d comrades within %d m, %d told of %s", npc:name(), npc:id(), kind, #list, c.help_radius, n,
+		who and who:name() or "nobody")
+	return #list
+end
+
+-- the fall is over: the weapon out of his hand, down to the ground and sitting wounded
+local function sit_down(npc, s)
+	s.phase = "sit"
+	s.t = time_global()
+	drop_weapon(npc, "down")
+	trace("%s [%d] down: sits wounded", npc:name(), npc:id())
+	refresh(npc)
+end
+
+local function go_down(npc, who_id)
+	if not can_force(npc) then
+		trace("%s [%d] down: no wounded scheme, only limps", npc:name(), npc:id())
+		return false
+	end
+	local s = st[npc:id()]
+	if s and (s.phase == "surr" or s.phase == "sit") then
+		return false
+	end
+	local who = who_id and who_id >= 0 and who_id ~= npc:id() and level.object_by_id(who_id)
+	st[npc:id()] = { phase = "fall", t = time_global(), from = who and vector():set(who:position()) or (db.actor and vector():set(db.actor:position())),
+		who = who_id }
+	health_seen[npc:id()] = health_seen[npc:id()] or npc.health
+	call_help(npc, who_id, "down")
+	return true
+end
+
+local function give_up(npc, why)
+	if not can_force(npc) then
+		return false
+	end
+	local s = st[npc:id()]
+	if s and s.phase == "surr" then
+		return false
+	end
+	local lie = ({ [0] = "wounded_heavy", [1] = "wounded_heavy_2", [2] = "wounded_heavy_3" })[math.mod(npc:id(), 3)]
+	st[npc:id()] = { phase = "surr", t = time_global(), lie = lie }
+	health_seen[npc:id()] = health_seen[npc:id()] or npc.health
+	drop_weapon(npc, "surrender")
+	level.pm_wound_set(npc:id(), "surrender", 1)
+	refresh(npc)
+	trace("%s [%d] surrenders (%s), health %.2f, lies as %s", npc:name(), npc:id(), why, npc.health, lie)
+	call_help(npc, nil, "surr")
+	return true
+end
+
+local function may_surrender(npc, health)
+	local c = load_cfg()
+	if health > c.surrender_health or c.never[npc:character_community()] or npc:get_script() then
+		return false
+	end
+	local s = st[npc:id()]
+	if s and s.phase == "surr" then
+		return false
+	end
+	local chance = c.surrender_chance
+	if s and (s.phase == "sit" or s.phase == "fall") then
+		chance = chance + c.surrender_legs
+	end
+	if not npc:active_item() then
+		chance = chance + c.surrender_unarmed
+	end
+	if health < c.surrender_low then
+		chance = chance + c.surrender_low_bonus
+	end
+	chance = lab_chance or chance -- (the lab scenario sets pm_wounds.lab_chance)
+	return math.random() < chance, chance
+end
+
+local function release(id, why)
+	local s = st[id]
+	st[id] = nil
+	pending_drop[id] = nil
+	if engine() then
+		level.pm_wound_set(id, "crawl", 0) -- (the engine's creep, if a bot set it)
+	end
+	local npc = level.object_by_id(id)
+	if npc and npc:alive() then
+		refresh(npc)
+	end
+	if s then
+		trace("[%d] released from %s (%s)", id, s.phase, why)
+	end
+end
+
+local function on_event(id, kind, part, who, dmg, health)
+	local npc = level.object_by_id(id)
+	if not npc or not npc:alive() or not IsStalker(npc) or npc:id() == db.actor:id() then
+		return
+	end
+	if not health_seen[id] then
+		health_seen[id] = npc.health
+	end
+	if kind == "hit" then
+		local yes, chance = may_surrender(npc, health)
+		if yes then
+			give_up(npc, string.format("%s hit, chance %.2f", part, chance))
+		end
+	elseif kind == "limp" then
+		trace("%s [%d] limps (%s %.3f, health %.2f)", npc:name(), id, part, dmg, health)
+		call_help(npc, who, "limp")
+	elseif kind == "down" then
+		trace("%s [%d] goes down (%s %.3f, health %.2f)", npc:name(), id, part, dmg, health)
+		go_down(npc, who)
+	elseif kind == "arm" then
+		local s = st[id]
+		if not s then
+			pending_drop[id] = time_global() + load_cfg().drop_delay * 1000
+			trace("%s [%d] hit in the arm (%s %.3f, health %.2f)", npc:name(), id, part, dmg, health)
+			call_help(npc, who, "arm")
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- From portal_mod.on_update.
+function update()
+	if not engine() or not db.actor then
+		return
+	end
+	local on = enabled()
+	if on ~= pushed_on then
+		level.pm_wounds_switch(on)
+		pushed_on = on
+		if not on then
+			for id, _ in pairs(st) do
+				release(id, "switched off")
+			end
+		end
+	end
+	if tuned_level ~= level.name() then
+		tuned_level = level.name()
+		for k, v in pairs(load_cfg().engine) do
+			level.pm_wound_tune(k, v)
+		end
+	end
+	local events = level.pm_wound_events()
+	if not on then
+		return
+	end
+	if events ~= "" then
+		hook()
+		for e in string.gmatch(events, "([^;]+);") do
+			local id, kind, part, who, dmg, health = e:match("^(%d+) (%a+) ([%w_]+) (%-?%d+) ([%d%.%-]+) ([%d%.%-]+)$")
+			if id then
+				on_event(tonumber(id), kind, part, tonumber(who), tonumber(dmg), tonumber(health))
+			end
+		end
+	end
+	local now = time_global()
+	for id, t in pairs(pending_drop) do
+		local npc = level.object_by_id(id)
+		if not npc or not npc:alive() then
+			pending_drop[id] = nil
+		elseif now >= t and not npc:critically_wounded() then
+			pending_drop[id] = nil
+			if not st[id] then
+				drop_weapon(npc, "arm hit")
+			end
+		end
+	end
+	-- a medkit heals every wound (a jump of heal_jump in health); the dead and the gone are forgotten
+	for id, h0 in pairs(health_seen) do
+		local npc = level.object_by_id(id)
+		if not npc or not npc:alive() then
+			health_seen[id] = nil
+			st[id] = nil
+		else
+			local h = npc.health
+			if h - h0 >= load_cfg().heal_jump then
+				trace("%s [%d] healed (health %.2f -> %.2f)", npc:name(), id, h0, h)
+				level.pm_wound_set(id, "clear", 1)
+				release(id, "healed")
+				health_seen[id] = nil
+			else
+				health_seen[id] = h
+			end
+		end
+	end
+	for id, s in pairs(st) do
+		local npc = level.object_by_id(id)
+		if not npc or not npc:alive() then
+			st[id] = nil
+		elseif s.phase == "fall" and (not npc:critically_wounded() or now - s.t > 4000) then
+			sit_down(npc, s)
+		end
+	end
+end
+
+-- A new game, a loaded save or a level change: nothing this script moved is left (the engine forgets with the level).
+function reset()
+	st, pending_drop, last_call, health_seen = {}, {}, {}, {}
+	pushed_on, tuned_level = nil, nil
+end
+
+------------------------------------------------------------------------------------------------------------------------
+-- Bot API. state(npc_or_id): nil when he has no wounds, else
+--   { legs = 0 | 1 (limps) | 2 (down: sitting wounded), arms = 0 | 1 (hit: his weapon dropped),
+--     surrendered = bool, crawling = bool (the engine's hunched creep, set only by level.pm_wound_set(id, "crawl", 1)),
+--     parts = { head, torso, arm_l, arm_r, leg_l, leg_r } (health each took), last = the part hit last,
+--     who = id of who hit him last (-1 none), phase = nil | "fall" | "sit" | "surr" }
+function state(o)
+	local npc = obj(o)
+	if not npc or not engine() then
+		return nil
+	end
+	local s = level.pm_wound_info(npc:id())
+	if s == "" then
+		return nil
+	end
+	local t = {}
+	for k, v in s:gmatch("([%w_]+)=(%S+)") do
+		t[k] = tonumber(v) or v
+	end
+	return { legs = t.legs or 0, arms = t.arms or 0, surrendered = t.surr == 1, crawling = t.crawl == 1,
+		parts = { head = t.head, torso = t.torso, arm_l = t.arm_l, arm_r = t.arm_r, leg_l = t.leg_l, leg_r = t.leg_r },
+		last = t.last, who = t.who, phase = st[npc:id()] and st[npc:id()].phase or nil }
+end
+
+function legs(o)
+	local s = state(o)
+	return s and s.legs or 0
+end
+
+function arms(o)
+	local s = state(o)
+	return s and s.arms or 0
+end
+
+function surrendered(o)
+	local s = state(o)
+	return s ~= nil and s.surrendered
+end
+
+-- every wounded stalker this script knows of on the level: { [id] = state }
+function list()
+	local out = {}
+	for id, _ in pairs(db.storage) do
+		local o = level.object_by_id(id)
+		if o and IsStalker(o) and o:alive() then
+			local s = state(o)
+			if s then
+				out[id] = s
+			end
+		end
+	end
+	return out
+end
+
+-- For scenes and the lab: make him give up / go down now (true when it started), or heal him.
+function surrender(o)
+	local npc = obj(o)
+	hook()
+	return npc and npc:alive() and give_up(npc, "script") or false
+end
+
+function down(o, from_id)
+	local npc = obj(o)
+	hook()
+	if not npc or not npc:alive() then
+		return false
+	end
+	level.pm_wound_set(npc:id(), "legs", 2)
+	return go_down(npc, from_id)
+end
+
+function heal(o)
+	local npc = obj(o)
+	if npc then
+		level.pm_wound_set(npc:id(), "clear", 1)
+		release(npc:id(), "script")
+	end
+end
