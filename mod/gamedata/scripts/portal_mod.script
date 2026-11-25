@@ -155,6 +155,18 @@ function on_update(delta)
 	end
 end
 
+-- The engine's replay (E53) calls this every frame while a replay is open. The scheduler stands then (no on_update),
+-- so a lab scenario drives its cameras from here: its module's replay_update(dt), dt in real seconds.
+function on_replay_frame(dt)
+	local scenario = setting("autotest")
+	if scenario then
+		local m = _G[SCENARIOS[scenario] or SCENARIOS[scenario:match("^[^:]+")] or "pm_test"]
+		if m and m.replay_update then
+			m.replay_update(dt)
+		end
+	end
+end
+
 -- Lab scenarios end here: flush the log, then quit if [portal_mod] autotest_quit.
 function finish_autotest()
 	get_console():execute("flush")

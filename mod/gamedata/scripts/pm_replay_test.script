@@ -1,0 +1,599 @@
+-- Lab scenario "replay": the replay for filming (engine E53, portal_mod_replay.cpp). A short fight is recorded - an AK
+-- burst at three bandits who shoot back, then an explosive barrel next to them - and played back from six cameras:
+--   S1  the live take's own camera (C0) at 1x, for a side-by-side check against the original;
+--   S2  an orbit round the explosion in slow motion (x0.25);
+--   S3  through the eyes of the bandit who dies last (checked: the camera at his eyes);
+--   S4  from far away with a long lens (FOV 30), looking at the player (checked: the player in the frame's centre);
+--   S5  a flight through camera keys (one stretch with the time stopped), saved to slot 1, cleared, loaded, played;
+--   S6  pause, scrubbing back (the particles re-simulate), forward again;
+--   S7  (E53b, E53c) the first bullet that hits a bandit, through the bullet camera (B): it rides with the bullet from
+--       its shot to the hit, the replay slowing down by itself (without a hit or the camera: x1/256 from 5 m beside).
+-- The live part runs from update() (the actor binder); the replay part from replay_update(dt), which
+-- portal_mod.on_replay_frame calls every frame while a replay is open (the scheduler stands then). Logs "REPLAYTEST"
+-- lines with level.replay_clock() (a wall clock) so the live frames and S1's can be matched in the video.
+-- Save "all" (Cordon).
+
+local st = nil
+local DOWN = vector():set(0, -1, 0)
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function along(p, dir, k)
+	return vector():set(p):add(vector():set(dir):mul(k))
+end
+
+local function vs(v)
+	return string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+end
+
+local function trace(fmt, ...)
+	portal_mod.trace("REPLAYTEST " .. string.format(fmt, ...))
+end
+
+local function go(stage, wait_ms)
+	st.stage = stage
+	st.t = time_global() + (wait_ms or 0)
+end
+
+local function ground_at(p)
+	local top = v3(p.x, p.y + 30, p.z)
+	local rq = level.ray_query(top, DOWN, 80, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or p.y
+end
+
+local function eye()
+	return vector():set(db.actor:bone_position("bip01_head")):add(v3(0, 0.08, 0)) -- (the cine camera is not the eyes)
+end
+
+local function look_at(p)
+	local d = vector():sub(p, eye())
+	local yaw, pitch = math.atan2(d.x, d.z), math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+	db.actor:set_actor_direction(yaw)
+	local c = actor_camera(0)
+	c.yaw = yaw
+	c.pitch = -pitch
+end
+
+local function report(verdict)
+	portal_mod.trace("AUTOTEST RESULT " .. verdict)
+	st.stage = "done"
+	level.cine_cam_off()
+	portal_mod.finish_autotest()
+end
+
+local function to_slot(section, slot)
+	local a = db.actor
+	local item = a:object(section)
+	if not item then
+		return false
+	end
+	local held = a:item_in_slot(slot)
+	if held and held:id() ~= item:id() then
+		a:move_to_ruck(held)
+	end
+	a:move_to_slot(item, false)
+	a:activate_slot(slot)
+	return true
+end
+
+local function fire(on)
+	local dik = bind_to_dik(key_bindings.kWPN_FIRE)
+	if on and not st.firing then
+		level.send_event_key_press(dik)
+	elseif on then
+		level.send_event_key_hold(dik)
+	elseif st.firing then
+		level.send_event_key_release(dik)
+	end
+	st.firing = on
+end
+
+local function bandit_alive()
+	local best, bd
+	for _, id in ipairs(st.bandits) do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			local d = o:position():distance_to(db.actor:position())
+			if not bd or d < bd then
+				best, bd = o, d
+			end
+		end
+	end
+	return best
+end
+
+-- a direction from p0 with 26 m of open, fairly flat ground (and 9 m clear on its right for the side camera)
+local function open_dir(p0)
+	local e = v3(p0.x, p0.y + 1.5, p0.z)
+	local function clear(d, len)
+		local rq = level.ray_query(e, d, len, rq_target.rqtStatic, db.actor)
+		return not (rq.result and rq.range < len)
+	end
+	for k = 0, 35 do
+		local a = k * math.pi / 18
+		local d = v3(math.sin(a), 0, math.cos(a))
+		if clear(d, 26) and clear(v3(d.z, 0, -d.x), 9) then
+			local flat = true
+			for m = 4, 24, 4 do
+				if math.abs(ground_at(along(p0, d, m)) - p0.y) > 1.5 then
+					flat = false
+					break
+				end
+			end
+			if flat then
+				return d
+			end
+		end
+	end
+end
+
+-- a walkable spot with open ground: here, the field west of the Cordon's car park, then random spots round here
+local function find_spot()
+	local here = db.actor:position()
+	local cands = { here, v3(46.5, -6, -14), v3(30, -6, 10) }
+	for _ = 1, 60 do
+		cands[#cands + 1] = v3(here.x + math.random(-160, 160), here.y, here.z + math.random(-160, 160))
+	end
+	for _, c in ipairs(cands) do
+		local lv = level.vertex_id(v3(c.x, ground_at(c), c.z))
+		if lv and lv < 4294967295 then
+			local p = level.vertex_position(lv)
+			local d = open_dir(p)
+			if d then
+				return p, d
+			end
+		end
+	end
+end
+
+local function spawn_at(section, p)
+	p.y = ground_at(p)
+	local lv = level.vertex_id(p)
+	if not lv or lv >= 4294967295 then
+		return nil
+	end
+	local se = alife():create(section, level.vertex_position(lv), lv, db.actor:game_vertex_id())
+	return se and se.id
+end
+
+-- Mutants around would join in: gone.
+local function clear_monsters()
+	level.iterate_nearest(db.actor:position(), 150, function(o)
+		if IsMonster(o) and o:alive() then
+			local se = alife():object(o:id())
+			if se then
+				alife():release(se, true)
+			end
+		end
+		return false
+	end)
+end
+
+-- per-frame rows for the check (tools: the session's replay_check.py): "L" live while recording, "P" in the replay's
+-- S1 - the positions of the player and the bandits at the take's time t
+local function frame_row(tag, t, pos_of)
+	local parts = { string.format("REPLAYTEST %s t=%.4f", tag, t) }
+	for _, id in ipairs(st.row_ids) do
+		local v = pos_of(id)
+		parts[#parts + 1] = v and string.format("%d=%.3f,%.3f,%.3f", id, v.x, v.y, v.z) or string.format("%d=-", id)
+	end
+	portal_mod.trace(table.concat(parts, " "))
+end
+
+function update()
+	local a = db.actor
+	if not a then
+		return
+	end
+	if not st then
+		st = { bandits = {}, marks = {}, death = {} }
+		go("setup", 4000)
+		portal_mod.trace("AUTOTEST armed (replay) level=" .. level.name())
+		trace("armed clock=%.3f", level.replay_clock())
+		return
+	end
+	if st.stage == "replay" or st.stage == "done" then
+		return
+	end
+	if st.track then
+		st.track()
+	end
+	if st.rec_clock and not st.take then
+		local t = level.replay_clock() - st.rec_clock
+		frame_row("L", t, function(id)
+			local o = level.object_by_id(id)
+			return o and o:position()
+		end)
+		for _, id in ipairs(st.bandits) do -- S3 looks through the eyes of the one who dies last (eyes are recorded while alive)
+			local b = level.object_by_id(id)
+			if not st.death[id] and not (b and b:alive()) then
+				st.death[id] = t
+				trace("death id=%d t=%.2f", id, t)
+			end
+		end
+	end
+	if time_global() < st.t then
+		return
+	end
+
+	if st.stage == "setup" then
+		if not level.replay_open then
+			return report("ERROR no replay in this engine (E53)")
+		end
+		clear_monsters()
+		get_console():execute("g_god on")
+		get_console():execute("g_unlimitedammo on")
+		portal_mod.give("wpn_ak74")
+		for _ = 1, 4 do
+			portal_mod.give("ammo_5.45x39_fmj")
+		end
+		pm_cinema.set_hour(13) -- the save loads at dawn: dark
+		local p, d = find_spot()
+		if not p then
+			return report("ERROR no open ground round here")
+		end
+		a:set_actor_position(p, false)
+		st.fwd = d
+		trace("spot %s fwd %s (from %s)", vs(p), vs(d), vs(a:position()))
+		go("place", 2500)
+	elseif st.stage == "place" then
+		clear_monsters()
+		to_slot("wpn_ak74", 2)
+		local d = st.fwd
+		local p0 = a:position()
+		local side = v3(d.z, 0, -d.x)
+		st.zone = along(p0, d, 16)
+		for k, off in ipairs({ { 15, -2.5 }, { 17, 0.5 }, { 16, 3 } }) do
+			local id = spawn_at("esc_bandit_respawn_1", along(along(p0, d, off[1]), side, off[2]))
+			if id then
+				table.insert(st.bandits, id)
+			end
+		end
+		local barrel
+		for _, sec in ipairs({ "explosive_barrel", "explosive_tank", "explosive_fuelcan" }) do
+			if system_ini():section_exist(sec) then
+				barrel = sec
+				break
+			end
+		end
+		st.barrel_id = barrel and spawn_at(barrel, along(along(p0, d, 14), side, 0.8))
+		-- C0: from the side and a little behind, high enough to see over the grass
+		local mid = along(p0, d, 10)
+		st.c0 = { p = v3(0, 0, 0), t = v3(mid.x, ground_at(mid) + 1.0, mid.z), fov = 55 }
+		st.c0.p = along(along(p0, side, 10), d, -4)
+		st.c0.p.y = ground_at(st.c0.p) + 4.0
+		level.cine_cam(st.c0.p, vector():sub(st.c0.t, st.c0.p), st.c0.fov)
+		trace("placed: actor %s fwd %s bandits %d barrel %s C0 %s", vs(p0), vs(d), #st.bandits, tostring(barrel), vs(st.c0.p))
+		go("wait_online", 2500)
+	elseif st.stage == "wait_online" then
+		local o = st.barrel_id and level.object_by_id(st.barrel_id)
+		st.barrel_pos = o and o:position() or along(st.zone, st.fwd, -2)
+		look_at(v3(st.zone.x, st.zone.y + 1.2, st.zone.z))
+		st.row_ids = { a:id() }
+		for _, id in ipairs(st.bandits) do
+			st.row_ids[#st.row_ids + 1] = id
+		end
+		level.replay_record(true)
+		st.rec_clock = level.replay_clock()
+		trace("rec start clock=%.3f", st.rec_clock)
+		go("fight", 800)
+	elseif st.stage == "fight" then
+		st.fight_end = time_global() + 4500
+		st.hp = {}
+		st.track = function()
+			local o = bandit_alive()
+			if o and time_global() < st.fight_end then
+				look_at(o:bone_position("bip01_spine2"))
+				if not st.fire_t then
+					st.fire_t = level.replay_clock() - st.rec_clock
+					st.fire_from, st.fire_to = eye(), vector():set(o:bone_position("bip01_spine2"))
+					trace("first shot t=%.3f at bandit %d %s", st.fire_t, o:id(), vs(st.fire_to))
+				end
+				if not st.hit_t then -- S7 looks at the first bullet that hits a bandit (his health drops by a bullet's
+					-- worth in this frame, 15 ms or more after the first shot; small drops come from elsewhere)
+					local now = level.replay_clock() - st.rec_clock
+					for _, id in ipairs(st.bandits) do
+						local b = level.object_by_id(id)
+						if b then
+							local h, was = b.health, st.hp[id]
+							st.hp[id] = h
+							if was and was - h > 0.001 then
+								trace("bandit %d health %.3f -> %.3f at t=%.3f", id, was, h, now)
+							end
+							if was and was - h > 0.02 and now > st.fire_t + 0.015 then
+								st.hit_t = now
+								st.hit_from, st.hit_to = eye(), vector():set(b:bone_position("bip01_spine2"))
+								trace("first hit t=%.3f on bandit %d %s", st.hit_t, id, vs(st.hit_to))
+								break
+							end
+						end
+					end
+				end
+				fire(true)
+			else
+				fire(false)
+			end
+		end
+		go("barrel", 4700)
+	elseif st.stage == "barrel" then
+		st.track = nil
+		fire(false)
+		local o = st.barrel_id and level.object_by_id(st.barrel_id)
+		if o then
+			st.barrel_pos = o:position()
+			look_at(v3(st.barrel_pos.x, st.barrel_pos.y + 0.5, st.barrel_pos.z))
+			st.track = function()
+				fire(true)
+			end
+		end
+		go("detonate", 1200)
+	elseif st.stage == "detonate" then
+		st.track = nil
+		fire(false)
+		local o = st.barrel_id and level.object_by_id(st.barrel_id)
+		if o then
+			pcall(function()
+				o:explode(0)
+			end)
+		end
+		st.expl_clock = level.replay_clock()
+		trace("explosion clock=%.3f (t=%.2f) at %s", st.expl_clock, st.expl_clock - st.rec_clock, vs(st.barrel_pos))
+		go("stop", 3500)
+	elseif st.stage == "stop" then
+		local alive = 0
+		for _, id in ipairs(st.bandits) do
+			local b = level.object_by_id(id)
+			if b and b:alive() then
+				alive = alive + 1
+			end
+		end
+		st.take = level.replay_record(false)
+		trace("rec stop clock=%.3f take=%s bandits alive %d; ring: %s", level.replay_clock(), tostring(st.take), alive, level.replay_info())
+		if not st.take or st.take == "" then
+			return report("ERROR nothing recorded")
+		end
+		st.actor_id = a:id()
+		st.eye_id, st.eye_until = st.bandits[1], -1
+		for _, id in ipairs(st.bandits) do
+			local t = st.death[id] or 1e9
+			if t > st.eye_until then
+				st.eye_id, st.eye_until = id, t
+			end
+		end
+		trace("eye: bandit %d, dies at %s", st.eye_id, st.death[st.eye_id] and string.format("%.2f", st.death[st.eye_id]) or "-")
+		if not level.replay_open(st.take) then
+			return report("ERROR the take did not open")
+		end
+		st.stage = "replay"
+		st.r = { shot = "warm", t0 = level.replay_clock() }
+		trace("open %s: %s", st.take, level.replay_info())
+	end
+end
+
+-- the replay's shots -------------------------------------------------------------------------------------------------
+local function shot(name)
+	st.r.shot = name
+	st.r.t0 = level.replay_clock()
+	st.r.n, st.r.ok, st.r.cnt, st.r.worst = 0, 0, 0, 0
+	trace("%s start clock=%.3f replay_t=%.2f", name, st.r.t0, level.replay_time())
+end
+
+local function since()
+	return level.replay_clock() - st.r.t0
+end
+
+local function orbit_cam(center, radius, height, angle, fov)
+	local p = v3(center.x + radius * math.sin(angle), center.y + height, center.z + radius * math.cos(angle))
+	level.replay_cam(p, vector():sub(v3(center.x, center.y + 0.8, center.z), p), fov, 0)
+end
+
+function replay_update(dt)
+	if not st or st.stage ~= "replay" or not level.replay_active() then
+		return
+	end
+	local R = st.r
+	local texpl = st.expl_clock - st.rec_clock
+	local len = level.replay_length()
+	if R.shot == "warm" then
+		-- a second at t = 0 paused: the puppets made, the particles run in
+		level.replay_hint(1)
+		level.replay_pause(true)
+		level.replay_seek(0)
+		level.replay_cam(st.c0.p, vector():sub(st.c0.t, st.c0.p), st.c0.fov, 0)
+		if since() > 1.0 then
+			level.replay_pause(false)
+			level.replay_speed(1)
+			shot("S1")
+		end
+	elseif R.shot == "S1" then
+		level.replay_cam(st.c0.p, vector():sub(st.c0.t, st.c0.p), st.c0.fov, 0)
+		frame_row("P", level.replay_time(), function(id)
+			local v = level.replay_object_pos(id)
+			return (v.x ~= 0 or v.y ~= 0 or v.z ~= 0) and v or nil
+		end)
+		if level.replay_time() >= len - 0.05 then
+			trace("S1 end: %s", level.replay_info())
+			level.replay_seek(math.max(0, texpl - 1.0))
+			level.replay_speed(0.25)
+			level.replay_pause(false)
+			shot("S2")
+		end
+	elseif R.shot == "S2" then
+		orbit_cam(st.barrel_pos, 9, 2.5, since() * 0.45, 60)
+		if level.replay_time() >= math.min(len, texpl + 2.0) then
+			level.replay_speed(1)
+			level.replay_seek(0)
+			level.replay_eye(st.eye_id)
+			shot("S3")
+			R.len = math.max(0.5, math.min(4.0, st.eye_until - 0.15)) -- ends as he dies (the eyes are recorded while alive)
+		end
+	elseif R.shot == "S3" then
+		-- the camera's mode is set again every frame in S3, S4 and S6: any mouse move frees the camera, and the lab's game
+		-- reads the mouse while its window is in front - the user's own mouse on the shared desktop
+		level.replay_eye(st.eye_id)
+		R.n = R.n + 1
+		if R.n > 3 then -- replay_cam_pos is the last frame's camera: the eyes, about 1.5 m over the bandit's feet
+			local c, o = level.replay_cam_pos(), level.replay_object_pos(st.eye_id)
+			local dh, dy = math.sqrt((c.x - o.x) ^ 2 + (c.z - o.z) ^ 2), c.y - o.y
+			R.cnt = R.cnt + 1
+			if dh < 0.6 and dy > 1.0 and dy < 2.0 then
+				R.ok = R.ok + 1
+			end
+		end
+		if since() > R.len then
+			st.res_s3 = { ok = R.ok, n = R.cnt }
+			trace("S3 eye: camera at the bandit's eyes in %d of %d frames (%.1f s)", R.ok, R.cnt, R.len)
+			-- far away, long lens, looking at the player
+			local p0 = level.replay_object_pos(st.actor_id)
+			local side = v3(st.fwd.z, 0, -st.fwd.x)
+			local p = along(along(p0, side, -26), st.fwd, -18)
+			p.y = p0.y + 9
+			level.replay_cam(p, vector():sub(p0, p), 30, 0)
+			level.replay_look_at(st.actor_id)
+			level.replay_seek(1.0)
+			shot("S4")
+		end
+	elseif R.shot == "S4" then
+		level.replay_look_at(st.actor_id)
+		R.n = R.n + 1
+		if R.n > 3 then -- the last frame's camera against the player's chest (the look-at aims 3/4 of the way to the eyes)
+			local c, d, o = level.replay_cam_pos(), level.replay_cam_dir(), level.replay_object_pos(st.actor_id)
+			local to = vector():sub(v3(o.x, o.y + 1.25, o.z), c):normalize()
+			local ang = math.deg(math.acos(math.max(-1, math.min(1, d:dotproduct(to)))))
+			R.worst = math.max(R.worst, ang)
+			R.cnt = R.cnt + 1
+		end
+		if since() > 5.0 then
+			st.res_s4 = { worst = R.worst, n = R.cnt }
+			trace("S4 look-at: the player off the frame's centre by %.2f deg at most over %d frames", R.worst, R.cnt)
+			level.replay_look_at(-1)
+			-- keys: a dolly along the fight, a stretch with the time stopped going round the explosion, a pull back
+			level.replay_key_clear()
+			local p0 = level.replay_object_pos(st.actor_id)
+			local side = v3(st.fwd.z, 0, -st.fwd.x)
+			local function key(u, t, p, at, fov)
+				level.replay_key_add(u, t, p, vector():sub(at, p), fov, 0)
+			end
+			local b = st.barrel_pos
+			local up = function(p, h) return v3(p.x, p.y + h, p.z) end
+			key(0, 1.0, up(along(along(p0, side, -3), st.fwd, -4), 1.8), up(st.zone, 1), 60)
+			key(2.5, math.max(1.5, texpl - 0.6), up(along(along(p0, side, 5), st.fwd, 6), 2.2), up(b, 0.8), 55)
+			-- (14 m out: at 7 m the stopped fireball filled the frame white - take replay_06)
+			key(4.5, texpl + 0.15, up(along(b, side, 14), 4.0), up(b, 1.5), 55)
+			key(6.5, texpl + 0.15, up(along(b, st.fwd, 14), 4.5), up(b, 1.5), 55)
+			-- the pull back goes on away behind the barrel (back to the front it crossed the fireball - replay_08)
+			key(8.5, math.min(len, texpl + 2.5), up(along(along(b, st.fwd, 22), side, 8), 7), up(b, 1.0), 62)
+			local saved = level.replay_path_save(1)
+			level.replay_key_clear()
+			local loaded = level.replay_path_load(1)
+			trace("S5 path: saved %s, loaded %s, keys %d", tostring(saved), tostring(loaded), level.replay_key_count())
+			level.replay_pause(false)
+			level.replay_path_play(true)
+			shot("S5")
+		end
+	elseif R.shot == "S5" then
+		if not level.replay_path_playing() and since() > 0.5 then
+			-- S6: from the side, pause, back x2, forward
+			local p0 = level.replay_object_pos(st.actor_id)
+			local side = v3(st.fwd.z, 0, -st.fwd.x)
+			local p = along(along(p0, side, 10), st.fwd, 9)
+			p.y = p0.y + 3
+			level.replay_cam(p, vector():sub(st.barrel_pos, p), 60, 0)
+			level.replay_speed(1)
+			level.replay_seek(math.min(len, texpl + 1.5))
+			level.replay_pause(true)
+			shot("S6")
+			R.cam = p
+		end
+	elseif R.shot == "S6" then
+		level.replay_cam(R.cam, vector():sub(st.barrel_pos, R.cam), 60, 0)
+		local s = since()
+		if s < 1.0 then
+			level.replay_pause(true)
+		elseif s < 3.0 then
+			level.replay_pause(true)
+			level.replay_seek(math.max(0, level.replay_time() - 2 * dt)) -- back at x2
+		elseif s < 4.5 then
+			level.replay_pause(false)
+		else
+			st.s6_info = level.replay_info()
+			trace("S6 end: %s", st.s6_info)
+			-- S7: the first bullet that hit a bandit at x1/256 for 6 s (0.023 s of the take): the camera 5 m to the side
+			-- of its way, looking at the point 2.5 m short of the bandit, from 0.025 s before the hit was seen by the
+			-- script (the puff shows ~0.01 s before that, the shot ~0.025 s before the puff); without a hit, the first
+			-- shot at x1/64 for 4 s from beside and behind the player
+			local from, to, t0
+			if st.hit_t then
+				from, to, t0 = st.hit_from, st.hit_to, st.hit_t - 0.025
+				R.s7_speed, R.s7_len = 1 / 256, 6.0
+			else
+				from, to, t0 = st.fire_from or level.replay_object_pos(st.actor_id), st.fire_to or st.zone, (st.fire_t or 1.0) - 0.01
+				R.s7_speed, R.s7_len = 1 / 64, 4.0
+			end
+			local d = vector():sub(to, from):normalize()
+			local side = v3(d.z, 0, -d.x):normalize()
+			if st.hit_t then
+				local m = vector():set(to):add(vector():set(d):mul(-2.5))
+				R.cam = vector():set(m):add(vector():set(side):mul(5.0))
+				R.cam.y = R.cam.y + 0.3
+				R.dir = vector():sub(m, R.cam)
+			else
+				R.cam = vector():set(from):add(vector():set(side):mul(1.1)):add(vector():set(d):mul(-1.6))
+				R.cam.y = R.cam.y + 0.25
+				R.dir = vector():sub(to, R.cam)
+			end
+			level.replay_cam(R.cam, R.dir, 40, 0)
+			level.replay_seek(math.max(0, t0))
+			level.replay_speed(R.s7_speed)
+			level.replay_pause(false)
+			-- E53c: the bullet camera rides with that bullet from its shot (it slows the replay down by itself and lets
+			-- go after the hit); the side view above is what S7 shows without it
+			R.bcam = st.hit_t and level.replay_bullet_cam_at and level.replay_bullet_cam_at(st.hit_t, st.hit_to) or false
+			R.bn, R.bmodel, R.bmax, R.blog = 0, 0, 0, -1
+			trace("S7 bullet camera on the hit at t=%.3f: %s", st.hit_t or -1, tostring(R.bcam))
+			shot("S7")
+		end
+	elseif R.shot == "S7" then
+		local info = level.replay_info()
+		if R.bcam then
+			local state = level.replay_bullet_cam_state()
+			local models = tonumber(info:match("models_now=(%d+)")) or 0
+			R.bn = R.bn + (state > 0 and 1 or 0)
+			R.bmodel = R.bmodel + ((state > 0 and models > 0) and 1 or 0)
+			R.bmax = math.max(R.bmax, since())
+			if since() - R.blog >= 0.25 then -- what the camera does, four times a second
+				R.blog = since()
+				local p, d = level.replay_cam_pos(), level.replay_cam_dir()
+				trace("S7 bcam %.2f s: state %d t=%.5f rate=%s models=%d ammo=%s model=%s cam %s dir %s", since(), state, level.replay_time(),
+					info:match("bcam_rate=([%d%.]+)") or "?", models, info:match("bcam_ammo=(%S+)") or "?", info:match("bcam_model=(%S+)") or "?",
+					vs(p), vs(d))
+			end
+		else
+			level.replay_cam(R.cam, R.dir, 40, 0)
+		end
+		local drawn = tonumber(info:match("drawn=(%d+)")) or 0
+		R.n = R.n + 1
+		R.cnt = math.max(R.cnt, drawn)
+		if drawn > 0 then
+			R.ok = R.ok + 1
+		end
+		local over = R.bcam and (level.replay_bullet_cam_state() == 0 and since() > 0.5 or since() > 40) or (not R.bcam and since() > (R.s7_len or 4.0))
+		if over then
+			trace("S7 bullets: drawn in %d of %d frames, at most %d pieces; replay_t=%.4f", R.ok, R.n, R.cnt, level.replay_time())
+			if R.bcam then
+				trace("S7 bullet camera: %d frames riding, the model in %d of them, %.1f s", R.bn, R.bmodel, R.bmax)
+			end
+			local info = st.s6_info
+			level.replay_close()
+			st.stage = "done"
+			local ok = info:match("objs=(%d+)") and tonumber(info:match("objs=(%d+)")) > 3 and tonumber(info:match(" ps=(%d+)")) > 0 and
+				tonumber(info:match("snd=(%d+)")) > 0 and tonumber(info:match("bullets=(%d+)")) > 0
+			local s3, s4 = st.res_s3 or { ok = 0, n = 0 }, st.res_s4 or { worst = 180, n = 0 }
+			ok = ok and s3.n > 0 and s3.ok >= 0.9 * s3.n and s4.n > 0 and s4.worst < 1.0 and R.ok > 0 and (not R.bcam or R.bmodel > 0)
+			report(string.format("%s | take %s, eyes %d/%d, look-at off %.2f deg, S7 bullets in %d/%d frames, bullet camera %s (model in %d/%d frames) | %s",
+				ok and "PASS" or "PARTIAL", st.take, s3.ok, s3.n, s4.worst, R.ok, R.n, R.bcam and "on" or "off", R.bmodel or 0, R.bn or 0, info))
+		end
+	end
+end

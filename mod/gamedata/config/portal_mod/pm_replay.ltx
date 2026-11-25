@@ -1,0 +1,50 @@
+; Повтор для съёмки (движок E53, xrGame\portal_mod_replay.cpp). Included from portal_mod.ltx. UTF-8 in the repo,
+; cp1251 in the game (deploy.py).
+; The game keeps the last ring_seconds of the world in memory all the time (every object's matrix and bones, particles,
+; sounds, lights, bullets' paths, portals, the time of day and the weather); Insert starts a recording kept whole up to
+; max_seconds, Home saves the ring, End opens the last take (or the ring) as a replay with a free camera.
+; Takes go to $app_data_root$\replays\<name>.pmr, camera paths next to them as <name>.cam1 .. .cam9 (text).
+; The keys are in README.md ("Повтор").
+
+[pm_replay]
+ring_seconds    = 60        ; the always-on ring, seconds (0: only Insert records; saves CPU and memory)
+radius          = 200       ; objects farther than this from the camera are not recorded, metres
+rate            = 60        ; samples per second at most (the record is interpolated between them)
+max_seconds     = 600       ; a manual recording stops itself after this long
+bullets         = 0.25      ; at this replay speed and slower every bullet is drawn in flight (a hot slug with a trail); 0: never
+bullet_scale    = 1         ; E53c: the bullets' models' scale (1: their real size)
+bullet_models   = 30        ; E53c: a bullet nearer the camera than this (m) is drawn as its model, farther only its glow
+
+; E53c: which bullet each ammo fires in the replay (its model and spin; the bullet camera, B, rides with it):
+; ammo section = model (meshes\portal_mod\pm_bullet_<model>.ogf, made by tools/bullet_ogf.py; none: only the glow),
+; the barrel's twist in mm of the way per turn (0: no spin). An ammo without a line, or a bullet of a take made
+; before E53c, gets `default`.
+[pm_replay_bullets]
+default                 = 545, 200
+ammo_9x18_fmj           = 9x18, 240
+ammo_9x18_pbp           = 9x18pbp, 240
+ammo_9x18_pmm           = 9x18pmm, 240
+ammo_9x19_fmj           = 9x19, 250
+ammo_9x19_pbp           = 9x19ap, 250
+ammo_5.45x39_fmj        = 545, 200
+ammo_5.45x39_ap         = 545ap, 200
+ammo_5.56x45_ss190      = 556, 178
+ammo_5.56x45_ap         = 556ap, 178
+ammo_5.7x28_fmj         = 57, 231
+ammo_5.7x28_ap          = 57ap, 231
+ammo_7.62x54_7h1        = 762x54, 240
+ammo_7.62x54_7h14       = 762x54, 240
+ammo_7.62x54_ap         = 762x54ap, 240
+ammo_9x39_pab9          = 9x39, 210
+ammo_9x39_sp5           = 9x39, 210
+ammo_9x39_ap            = 9x39ap, 210
+ammo_11.43x23_fmj       = 45, 406
+ammo_11.43x23_hydro     = 45hp, 406
+ammo_12x70_buck         = buck, 0
+ammo_12x76_dart         = dart, 0
+ammo_12x76_zhekan       = slug, 1200
+ammo_12x76_zhekan_heli  = slug, 1200
+ammo_gauss              = none
+ammo_portalgun          = none
+ammo_yakb               = 127, 381  ; the Mi-24's YakB-12.7 (pm_heli)
+ammo_m134               = 762x51, 305  ; the minigun (pm_minigun)
