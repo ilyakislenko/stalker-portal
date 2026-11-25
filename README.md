@@ -66,6 +66,7 @@ change them at the top of `tools/*.py` and in `tools/build_ogsr.cmd`.
    The drone: `tools/drone_ogf.py` (its model), `tools/drone_hud.py` (the mini screen's textures) and
    `tools/drone_fpv_hud.py` (the FPV display: built and rendered in After Effects 2027, then cut into DDS textures and
    `pm_fpv_atlas.script`; needs After Effects, ffmpeg and Pillow).
+   The T-800 scenes: `tools/t800_voice.py` (Mole's thanks, cut from the game's own voice; needs ffmpeg).
 3. Install into the game: `python -I tools/deploy.py` (backs up, installs `mod/gamedata` + `_gen/gamedata`, adds
    marked hook lines to `bind_stalker.script`, `ui_main_menu.script` and `ui_mm_main.xml`). Remove with `--uninstall`.
 
