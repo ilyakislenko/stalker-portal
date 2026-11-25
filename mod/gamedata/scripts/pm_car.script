@@ -1,0 +1,252 @@
+-- Drivable cars: the game's own vehicles (the engine's CCar, config\portal_mod\pm_car.ltx) spawned next to the player.
+-- Driving is the engine's: F (Use) on the car gets in (engine E46: the nearest door swings open), W/S gas and brake, A/D
+-- steer, Space hand brake, F1/F2/F3 the cameras (from the seat, chase, free - SoC binds no key to the last two, set them
+-- in the options), F again gets out on the driver's side (E46: whatever the view).
+-- What the scripts add:
+--   - a parked car (no one in it) is held by the script on its hand brake: an empty CCar has none and rolls down any
+--     slope (lab run 2); after a loaded save too
+--   - the engine starts as the player sits down and stops as he gets out (SoC binds no key to the ignition)
+--   - crashes do a tenth of their damage and never set a car on fire (one hard landing blew the Niva up - lab run 6)
+--   - getting out puts the player down clear of the car (the engine's point was inside it - lab run 7)
+-- The Niva's wheels grip less than the game's (tools\niva_grip.py writes _gen's config\models\vehicles\veh_niva_u_01.ltx):
+-- with the game's grip it rolled over in turns.
+--   - F11 in dev mode puts a vehicle in front of the player: the Niva, then the junk motorbike (GARAGE), in turn
+-- The junk motorbike (pm_bike_junk: tools\bike_ogf.py's model, config\models\vehicles\pm_bike_junk.ltx) is a CCar on two
+-- wheels; engine E51 keeps it upright, leans it into its turns and lets the rider off a vehicle with no doors.
+-- The dashboard on the screen while driving is pm_car_hud.script's (update() runs it every frame).
+-- portal_mod.script calls on_attach / on_detach / on_use (the actor's vehicle callbacks), update(), on_key_press().
+
+SECTION = "pm_car_niva"
+SCRIPT_NAME = "pm_car"
+
+local DOWN = vector():set(0, -1, 0)
+local next_scan = 0
+
+function trace(msg)
+	portal_mod.trace("[car] " .. msg)
+end
+
+local function ground_at(p)
+	local top = vector():set(p.x, p.y + 30, p.z)
+	local rq = level.ray_query(top, DOWN, 80, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or p.y
+end
+
+-- A spawn angle (0, yaw, 0) turns the car the other way round (lab run 1: asked heading -105 deg, got 102):
+-- forward k = (-sin yaw, 0, cos yaw), right i = (cos yaw, 0, sin yaw). The models' front is +z, the driver sits on -x.
+function forward_of(yaw)
+	return vector():set(-math.sin(yaw), 0, math.cos(yaw))
+end
+
+function yaw_of(forward)
+	return math.atan2(-forward.x, forward.z)
+end
+
+-- A point given in the car model's own frame (x right, y up, z forward; metres from the root) in the world.
+function model_point(obj, x, y, z)
+	local k = vector():set(obj:direction()):normalize()
+	local i = vector():set(k.z, 0, -k.x):normalize()
+	local j = vector():set(0, 0, 0):crossproduct(k, i)
+	return vector():set(obj:position()):add(vector():set(i):mul(x)):add(vector():set(j):mul(y)):add(vector():set(k):mul(z))
+end
+
+-- The Niva's driver's door (veh_niva_u_01.ogf, the left_door mesh: x -0.86..-0.73, y 0.52..1.68, z -0.28..0.82; the
+-- hinge on its front edge). Without E46 the engine let the player in only with the door open and his eye inside the
+-- wedge the door swept, where his body shuts the door (lab runs 3-5: never got in).
+DOOR = { x = -0.80, y = 1.10, z = 0.27, outer = -0.86 }
+
+-- A car at pos (dropped onto the ground) heading `yaw`; returns its server object.
+function spawn(pos, yaw, section)
+	local a = db.actor
+	local p = vector():set(pos.x, ground_at(pos) + 0.4, pos.z)
+	local se = alife():create(section or SECTION, p, a:level_vertex_id(), a:game_vertex_id())
+	se.angle = vector():set(0, yaw, 0)
+	next_scan = 0 -- parked as soon as it is online
+	trace(string.format("spawned %s id %d at (%.1f, %.1f, %.1f) yaw %.2f", section or SECTION, se.id, p.x, p.y, p.z, yaw))
+	return se
+end
+
+-- A car `dist` metres in front of the player, broadside on with its driver's door towards him.
+function spawn_in_front(dist, section)
+	local a = db.actor
+	local d = a:direction()
+	local v = vector():set(d.x, 0, d.z)
+	if v:magnitude() < 0.01 then
+		v = vector():set(0, 0, 1)
+	end
+	v:normalize()
+	-- the car's +x (its right) points away from the player: (cos yaw, 0, sin yaw) = v
+	local yaw = math.atan2(v.z, v.x)
+	return spawn(vector():set(a:position()):add(vector():set(v):mul(dist or 4.5)), yaw, section)
+end
+
+-- An empty car held by the script on the hand brake (CCar::PressBreaks, re-applied every frame by the action). The
+-- engine skips a car's script actions while someone drives it.
+function park(obj)
+	if obj:get_script() then
+		return
+	end
+	obj:script(true, SCRIPT_NAME)
+	action(obj, move(move.handbrake, 0), cond(cond.time_end, time_infinite))
+	trace(string.format("parked %s (hand brake)", obj:name()))
+end
+
+function unpark(obj)
+	if obj:get_script() and obj:get_script_name() == SCRIPT_NAME then
+		obj:script(false, SCRIPT_NAME)
+	end
+end
+
+local function is_car(o)
+	return o:clsid() == clsid.car_s
+end
+
+-- Crashes. The engine turns a car's collisions into strike hits on the car itself (CPHCollisionDamageReceiver: the
+-- impulse times the bone's [collision_damage] k - the Niva's bumper 0.001), and CCar::Hit applies the car's strike
+-- immunity (the Niva's 0.1) after this callback. Driving into a dip at 16 m/s took the whole health in one hit: the car
+-- blew up and threw the player out (lab run 6, its fragments hit him for 0.5). Crash damage is cut to CRASH_K and never
+-- takes a car below CRASH_FLOOR - above a third of its health, where the engine lights its fuse (CDelayedActionFuse: it
+-- burns down and explodes in time_to_explosion, 120 s). Bullets, grenades and anomalies hurt a car as before.
+CRASH_K = 0.1
+CRASH_FLOOR = 0.4
+local STRIKE_K = 0.1 -- veh_niva_u_01.ogf's [immunities] strike_immunity
+
+local function on_car_hit(id, h)
+	if h.ignore_hit or h.hit_type ~= hit.strike or h.who_id ~= id then
+		return
+	end
+	local o = level.object_by_id(id)
+	local car = o and o:get_car()
+	if not car then
+		return
+	end
+	local p0, hp = h.power, car:GetfHealth()
+	h.power = math.min(p0 * CRASH_K, math.max(0, (hp - CRASH_FLOOR) / STRIKE_K))
+	if p0 * STRIKE_K >= 0.05 then
+		trace(string.format("crash %s: %.3f -> %.3f of health %.3f", o:name(), p0 * STRIKE_K, h.power * STRIKE_K, hp))
+	end
+end
+
+-- every second, the cars within 80 m of the player: crash damage cut (set again each time - a car that went offline and
+-- came back is a new object), the empty ones parked
+function update()
+	pm_car_hud.update() -- the dashboard, every frame while the player drives
+	local a = db.actor
+	local now = time_global()
+	if not a or now < next_scan then
+		return
+	end
+	next_scan = now + 1000
+	local holder = a:get_holder()
+	local in_id = holder and holder:id()
+	level.iterate_nearest(a:position(), 80, function(o)
+		if is_car(o) then
+			local id = o:id()
+			o:set_callback(callback.entity_alive_before_hit, function(h) on_car_hit(id, h) end)
+			local tip = system_ini():line_exist(o:section(), "pm_use_tip") and system_ini():r_string(o:section(), "pm_use_tip")
+			if tip then
+				o:set_tip_text(tip) -- a game object's own hint wins over the engine's car one (CActor::PickupModeUpdate)
+			end
+			if id ~= in_id and not o:get_script() then
+				park(o)
+			end
+		end
+		return false
+	end)
+end
+
+-- (the helicopter the player flies sends these callbacks too - engine E44)
+function on_attach(obj)
+	if not is_car(obj) then
+		return
+	end
+	unpark(obj)
+	local car = obj:get_car()
+	if car and car:IsEngineOn() == 0 then
+		car:SwitchEngine()
+	end
+	trace(string.format("attached to %s, engine %d", obj:name(), car and car:IsEngineOn() or -1))
+end
+
+-- Getting out. The engine's own exit point (CCar::SDoor::GetExitPosition, whenever a door's test passes) is the door's
+-- box pushed out by its smallest half-size: the player's 0.7 m body came out 0.95 m from the Niva's middle line on the
+-- passenger's side, 0.26 m inside the car; the physics threw him clear with a 0.27 strike hit (lab run 7: a quarter of
+-- his health) and shoved the car. The detach callback runs before the next physics step, so he is put down here
+-- instead: on the driver's side 1.5 m from the middle line, 0.45 m behind the car's root (clear of the open door's
+-- swing, its far edge reaches 0.14 m ahead of it), else the other side; a side counts when nothing static stands
+-- between the seat and that point and there is ground under it. With both blocked the engine's point stays.
+-- Each vehicle's section (pm_car.ltx) may give its own: pm_exit = side, back (the driver's side is -x, the other mirrored),
+-- pm_seat = x, y, z (where the clearance ray starts). The Niva's are the defaults.
+local function numbers(sec, key, default)
+	local ini = system_ini()
+	if not ini:line_exist(sec, key) then
+		return default
+	end
+	local t = {}
+	for n in string.gmatch(ini:r_string(sec, key), "[-%d%.]+") do
+		t[#t + 1] = tonumber(n)
+	end
+	return t
+end
+
+local function exit_point(obj)
+	local sec = obj:section()
+	local s = numbers(sec, "pm_seat", { -0.35, 1.1, 0.1 })
+	local ex = numbers(sec, "pm_exit", { 1.50, -0.45 })
+	local seat = model_point(obj, s[1], s[2], s[3])
+	for _, e in ipairs({ { -ex[1], ex[2] }, { ex[1], ex[2] } }) do
+		local p = model_point(obj, e[1], 0, e[2])
+		local top = vector():set(p.x, p.y + 1.6, p.z)
+		local rq = level.ray_query(top, DOWN, 3.2, rq_target.rqtStatic, db.actor)
+		if rq.result then
+			p.y = top.y - rq.range
+			local waist = vector():set(p.x, p.y + 0.9, p.z)
+			local d = vector():sub(waist, seat)
+			local len = d:magnitude()
+			local hit = level.ray_query(seat, d:normalize(), len, rq_target.rqtStatic, db.actor)
+			if not (hit.result and hit.range < len) then
+				return vector():set(p.x, p.y + 0.03, p.z), e[1] < 0 and "driver's side" or "other side"
+			end
+		end
+	end
+end
+
+function on_detach(obj)
+	if not is_car(obj) then
+		return
+	end
+	local car = obj:get_car()
+	if car and car:IsEngineOn() == 1 then
+		car:SwitchEngine()
+	end
+	next_scan = 0
+	local a = db.actor
+	local from = vector():set(a:position())
+	local p, side = exit_point(obj)
+	if p then
+		a:set_actor_position(p, false)
+	end
+	trace(string.format("detached from %s: out at (%.2f, %.2f, %.2f) %s (the engine's point (%.2f, %.2f, %.2f))", obj:name(),
+		(p or from).x, (p or from).y, (p or from).z, side or "the engine's", from.x, from.y, from.z))
+end
+
+-- F on a car that did not take the player (with E46 only a broken car: CCar::attach_Actor refuses a destroyed one)
+function on_use(obj)
+	trace(string.format("use missed on %s", obj:name()))
+end
+
+-- F11 in dev mode: the next of these in front of the player, in turn
+GARAGE = {
+	{ section = "pm_car_niva", name = "Нива подана" },
+	{ section = "pm_bike_junk", name = "Мотоцикл из хлама подан" },
+}
+local garage_next = 1
+
+function on_key_press(dik, bind)
+	if dik == DIK_keys.DIK_F11 and portal_mod.setting("dev") and not db.actor:get_holder() then
+		local g = GARAGE[garage_next]
+		garage_next = garage_next % #GARAGE + 1
+		spawn_in_front(4.5, g.section)
+		portal_mod.news(g.name .. ". F - сесть, W/S - газ и тормоз, A/D - руль, пробел - ручник, F - выйти. F11 ещё раз - следующий.")
+	end
+end

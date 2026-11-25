@@ -1,0 +1,30 @@
+; Drivable cars (scripts\pm_car.script). Included from portal_mod.ltx.
+; The game's own vehicles: class SCRPTCAR = the engine's CCar (se_car.se_car on the server side), the models that ship with
+; the game. A car's whole definition (engine, gears, doors, seat, camera, sounds) is the model's user data, which is one line:
+; #include "models\vehicles\<model>.ltx" - so config\models\vehicles\veh_niva_u_01.ltx is the Niva's tuning.
+
+[pm_car_niva]
+GroupControlSection     = spawn_group
+$spawn                  = "vehicles\pm_car_niva"
+class                   = SCRPTCAR
+cform                   = skeleton
+visual                  = physics\vehicles\niva\veh_niva_u_01.ogf
+inv_weight              = 1000
+cost                    = 100000
+inv_grid_width          = 1
+inv_grid_height         = 1
+pm_exit                 = 1.50, -0.45     ; pm_car.script puts the player out here: side (driver's -x first), back (m)
+pm_seat                 = -0.35, 1.1, 0.1 ; and checks the way from here (the driver's seat, model space) is clear
+pm_dash                 = car             ; the dashboard's plate (scripts\pm_car_hud.script): car | bike
+
+; A junk motorbike for testing two wheels (engine E51) until the real ones are in: tools\bike_ogf.py builds its model from
+; the game's own meshes (the Niva's wheels, a jerrycan for a tank) into _gen; its car definition with [portal_mod_bike]
+; is config\models\vehicles\pm_bike_junk.ltx.
+[pm_bike_junk]:pm_car_niva
+$spawn                  = "vehicles\pm_bike_junk"
+visual                  = portal_mod\pm_bike_junk.ogf
+inv_weight              = 180
+pm_exit                 = 0.85, -0.30     ; off the bike: 0.85 m to its left (else right), 0.3 m behind the middle
+pm_seat                 = 0.0, 1.15, -0.25
+pm_use_tip              = pm_bike_character_use ; the crosshair's hint (the engine's car one says "open the door")
+pm_dash                 = bike

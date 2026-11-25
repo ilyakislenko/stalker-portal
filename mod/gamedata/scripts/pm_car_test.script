@@ -1,0 +1,425 @@
+-- Lab scenario "car": a drivable car (pm_car.script, engine E46). The game's own Niva is spawned on the longest straight of
+-- open ground near the Cordon's village; the player walks up to its driver's door (W), gets in (F), drives off (W), turns
+-- right (W+D) under the chase camera, turns left (W+A) back in the seat, stops on the hand brake (Space) and gets out (F,
+-- looking ahead). Every input is a key event, as a player's. PASS = in, >= 25 m driven, the car turned >= 45 deg, out by
+-- his own F (run 6 "passed" with the player thrown out by the car's explosion mid-turn: now that fails), and the car
+-- never rolled past 50 deg and stood on its wheels (< 30 deg) at the end - take car_take_01 "passed" with the Niva on its
+-- side (90); the roll is against the horizon, so a slope counts in it (the spawn spot's own is about 20, take 03 stopped on 17).
+-- Logs "CARTEST" lines. Save "all" (Cordon); on another level it starts where the player is.
+-- "car:bike": the same run on the junk motorbike (pm_bike_junk, engine E51). The player walks up to its left side and
+-- presses F looking at the tank; the roll is read off its footpegs. PASS also needs it to lean into both turns (> 5 deg
+-- right in the right turn, left in the left one), never past 60 deg (it leans up to 43 by design), upright (< 30) when
+-- stopped and still standing (< 30, on its stand) after the rider is off.
+-- Both also check the dashboard (pm_car_hud.script, engine E52): open while seated, its top speed within 15% (and 3 km/h)
+-- of the vehicle's measured one, the tachometer past 1500 rpm, a forward gear shown, the hand brake lamp lit while the
+-- hand brake is held, closed after getting out.
+
+local st = nil
+local BIKE = (tostring(portal_mod.setting("autotest") or ""):match(":(.+)") or "") == "bike"
+local SECTION = BIKE and "pm_bike_junk" or "pm_car_niva"
+local ROLL_BONES = BIKE and { "peg_left", "peg_right" } or { "back_left_wheel", "back_right_wheel" }
+-- where the player walks up to and looks at to press F: the Niva's driver's door / the bike's tank, from the left
+local DOOR = BIKE and { x = 0.0, y = 0.95, z = 0.12, outer = -0.36 } or nil
+local DOWN = vector():set(0, -1, 0)
+local START = { l01_escape = vector():set(-200.0, -20.0, -142.0) }  -- open ground by the Cordon's village (pm_stutter_test)
+local DRIVE_MS, TURN_R_MS, TURN_L_MS = 5000, 2500, 2500 -- 5 s of gas = 13 m/s, where the stock Niva rolled over at full lock
+
+local function trace(fmt, ...)
+	portal_mod.trace("CARTEST " .. string.format(fmt, ...))
+end
+
+local function go(stage, wait_ms)
+	st.stage = stage
+	st.t = time_global() + (wait_ms or 0)
+end
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function vs(v)
+	return string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+end
+
+local function ground_at(p)
+	local top = v3(p.x, p.y + 30, p.z)
+	local rq = level.ray_query(top, DOWN, 80, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or nil
+end
+
+local function report(verdict)
+	trace("result %s", verdict)
+	portal_mod.trace("AUTOTEST RESULT " .. verdict)
+	go("done")
+	portal_mod.finish_autotest()
+end
+
+-- keys: a press now, a release later; `each` = also a hold event every frame (the seat camera turns on holds only)
+local function key_down(bind, each)
+	local dik = bind_to_dik(bind)
+	level.send_event_key_press(dik)
+	st.keys[bind] = { dik = dik, each = each }
+end
+
+local function key_up(bind)
+	local k = st.keys[bind]
+	if k then
+		level.send_event_key_release(k.dik)
+		st.keys[bind] = nil
+	end
+end
+
+local function all_keys_up()
+	for bind in pairs(st.keys) do
+		key_up(bind)
+	end
+end
+
+local function tap(bind)
+	local dik = bind_to_dik(bind)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+end
+
+-- The run of flat open ground from p along d (up to `max` m): each 4 m step's ground within 0.7 m of the last, nothing
+-- static across 1 m above it, on the line and 1.6 m to each side (a car's width and a little).
+local function open_run(p, d, max)
+	local g0 = ground_at(p)
+	if not g0 then
+		return 0, p.y
+	end
+	local side = v3(d.z, 0, -d.x)
+	local len, last = 0, g0
+	for k = 4, max, 4 do
+		local g = ground_at(v3(p.x + d.x * k, p.y, p.z + d.z * k))
+		if not g or math.abs(g - last) > 0.7 then
+			break
+		end
+		for _, s in ipairs({ 0, -1.6, 1.6 }) do
+			local from = v3(p.x + d.x * (k - 4) + side.x * s, last + 1.0, p.z + d.z * (k - 4) + side.z * s)
+			local rq = level.ray_query(from, d, 4, rq_target.rqtStatic, db.actor)
+			if rq.result and rq.range < 4 then
+				return len, g0
+			end
+		end
+		len, last = k, g
+	end
+	return len, g0
+end
+
+-- The longest straight of open ground near p: a grid of start points 20 m apart within 60 m, 16 headings each.
+local function best_straight(p)
+	local best = { len = -1 }
+	for gx = -3, 3 do
+		for gz = -3, 3 do
+			local q = v3(p.x + gx * 20, p.y, p.z + gz * 20)
+			for i = 0, 15 do
+				local a = i * math.pi / 8
+				local d = v3(math.sin(a), 0, math.cos(a))
+				local len, g = open_run(q, d, 88)
+				if len > best.len then
+					best = { len = len, p = v3(q.x, g, q.z), d = d }
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function car_obj()
+	return st.car_id and level.object_by_id(st.car_id)
+end
+
+local function heading_deg(obj)
+	local d = obj:direction()
+	return math.deg(math.atan2(d.x, d.z))
+end
+
+-- speed from the car's own positions (CCar::CurrentVel read inf standing still)
+local function speed_of(o)
+	local now, p = time_global(), vector():set(o:position())
+	if st.sp_t and now - st.sp_t < 100 then
+		return st.speed or 0 -- (read twice in a frame it said 0 at 10 m/s - take car_take_02)
+	end
+	local v = 0
+	if st.sp_t then
+		v = p:distance_to(st.sp_p) * 1000 / (now - st.sp_t)
+	end
+	st.sp_t, st.sp_p = now, p
+	st.speed = v
+	return v
+end
+
+-- the car's roll: the rear axle's tilt (the wheels' hubs), 90 = on its side
+local function roll_deg(o)
+	local d = vector():sub(o:bone_position(ROLL_BONES[1]), o:bone_position(ROLL_BONES[2]))
+	local len = d:magnitude()
+	if len < 0.1 then
+		return 0
+	end
+	return math.deg(math.asin(math.max(-1, math.min(1, d.y / len))))
+end
+
+local function log_car(tag)
+	local o = car_obj()
+	if not o then
+		trace("%s: no car", tag)
+		return
+	end
+	local car = o:get_car()
+	local roll = roll_deg(o)
+	if st.driving and st.h0 then
+		st.max_roll = math.max(st.max_roll or 0, math.abs(roll))
+		-- how far the heading got from the start (a right turn then a left one cancel out end to end - take car_take_02)
+		st.max_turn = math.max(st.max_turn or 0, math.abs((heading_deg(o) - st.h0 + 540) % 360 - 180))
+		-- the lean in each turn (> 0: to the right): while W+D is held the stage waiting is "straight", for W+A "brake"
+		if st.stage == "straight" then
+			st.lean_r = math.max(st.lean_r or -90, roll)
+		elseif st.stage == "brake" then
+			st.lean_l = math.min(st.lean_l or 90, roll)
+		end
+	end
+	local v = speed_of(o)
+	trace("%s: car %s heading %.1f roll %.1f speed %.2f m/s engine %s health %.3f, actor in car %s, actor %s", tag,
+		vs(o:position()), heading_deg(o), roll, v, car and tostring(car:IsEngineOn()) or "?",
+		car and car:GetfHealth() or -1, tostring(db.actor:get_holder() ~= nil), vs(db.actor:position()))
+	local r = pm_car_hud.readings()
+	if r then
+		st.dash = st.dash or { top = 0, real_top = 0, rpm = 0, gears = {}, hand = false }
+		local D = st.dash
+		D.top = math.max(D.top, r.speed)
+		D.real_top = math.max(D.real_top, v * 3.6)
+		D.rpm = math.max(D.rpm, r.rpm)
+		if r.gear then
+			D.gears[r.gear] = true
+		end
+		if st.stage == "stopping" and r.lamps and r.lamps[1] then
+			D.hand = true
+		end
+		trace("%s: dash (%s) %.1f km/h (measured %.1f) %.0f rpm gear %s trip %.3f km fuel %.2f lamps %s%s%s%s shown %s", tag,
+			r.kind, r.speed, v * 3.6, r.rpm, r.gear or "?", r.trip / 1000, r.fuel,
+			r.lamps and r.lamps[1] and "P" or "-", r.lamps and r.lamps[2] and "L" or "-",
+			r.lamps and r.lamps[3] and "I" or "-", r.lamps and r.lamps[4] and "D" or "-", tostring(r.shown))
+	elseif st.driving then
+		trace("%s: no dashboard", tag)
+	end
+end
+
+local function in_car()
+	return db.actor:get_holder() ~= nil
+end
+
+function update()
+	local a = db.actor
+	if not a then
+		return
+	end
+	local now = time_global()
+	if not st then
+		st = { stage = "place", t = now + 4000, keys = {}, tries = 0 }
+		portal_mod.trace("AUTOTEST armed (car)")
+		return
+	end
+	for _, k in pairs(st.keys) do
+		if k.each then
+			level.send_event_key_hold(k.dik)
+		end
+	end
+	if st.stage ~= "done" and st.log_at and now >= st.log_at then
+		st.log_at = now + 500
+		log_car(st.stage)
+	end
+	if now < st.t or st.stage == "done" then
+		if st.driving and st.stage ~= "done" and not in_car() then
+			all_keys_up()
+			local o = car_obj()
+			report(string.format("FAIL: out of the car during '%s' without F (car health %.3f)", st.stage,
+				o and o:get_car() and o:get_car():GetfHealth() or -1))
+		end
+		return
+	end
+
+	if st.stage == "place" then
+		pm_bar_test.clear_monsters()
+		get_console():execute("g_god on")
+		-- SoC ships with no key on the 2nd/3rd camera (the car's chase and free cameras); the lab profile gets them
+		get_console():execute("bind cam_2 kF2")
+		get_console():execute("bind cam_3 kF3")
+		local t0 = time_global()
+		local best = best_straight(START[level.name()] or a:position())
+		st.dir = best.d
+		st.yaw = pm_car.yaw_of(best.d)
+		st.right = v3(best.d.z, 0, -best.d.x) -- the car's +x
+		st.center = best.p
+		trace("level %s, start %s, heading %.1f deg with %d m of open ground (searched in %d ms)", level.name(), vs(st.center),
+			math.deg(math.atan2(best.d.x, best.d.z)), best.len, time_global() - t0)
+		-- the player first stands off the car's left side, away from where it will be
+		local stand = vector():set(st.center):sub(vector():set(st.right):mul(6))
+		stand.y = (ground_at(stand) or st.center.y) + 0.1
+		a:set_actor_position(stand, false)
+		local se = pm_car.spawn(st.center, st.yaw, SECTION)
+		st.car_id = se.id
+		go("wait_car", 300)
+	elseif st.stage == "wait_car" then
+		local o = car_obj()
+		if o then
+			go("settle", 1500)
+		elseif now > st.t + 6000 then
+			report("FAIL: the car never came online")
+		end
+	elseif st.stage == "settle" then
+		local o = car_obj()
+		local c = o:position()
+		trace("car online: clsid %d, at %s (ground %.2f), direction %s (asked %s), heading %.1f", o:clsid(), vs(c),
+			ground_at(c) or -999, vs(o:direction()), vs(st.dir), heading_deg(o))
+		-- the player 4 m off the driver's door, looking at it, walks up to it
+		local D = DOOR or pm_car.DOOR
+		local stand = pm_car.model_point(o, D.outer - 4.0, 0, D.z)
+		stand.y = (ground_at(stand) or c.y) + 0.05
+		a:set_actor_position(stand, false)
+		st.door_look = pm_car.model_point(o, D.x, D.y, D.z)
+		trace("door middle %s, player at %s", vs(st.door_look), vs(stand))
+		go("look_door", 300)
+	elseif st.stage == "look_door" then
+		pm_bar_test.look_at(st.door_look)
+		st.log_at = now
+		go("walk", 1200)
+	elseif st.stage == "walk" then
+		trace("W: walk up to the door")
+		key_down(key_bindings.kFWD, true)
+		st.walk_by = now + 5000
+		go("walking", 0)
+	elseif st.stage == "walking" then
+		pm_bar_test.look_at(st.door_look)
+		local p = a:position()
+		local dh = v3(st.door_look.x - p.x, 0, st.door_look.z - p.z):magnitude()
+		if dh < 1.25 or now > st.walk_by then
+			key_up(key_bindings.kFWD)
+			trace("at the door: %.2f m from its middle", dh)
+			go("use", 700)
+		else
+			go("walking", 0)
+		end
+	elseif st.stage == "use" then
+		pm_bar_test.look_at(st.door_look)
+		st.tries = st.tries + 1
+		local tgt = level.get_target_obj()
+		trace("F at the door (try %d): aimed at %s, %.2f m; car parked %s", st.tries, tgt and tgt:name() or "nothing",
+			level.get_target_dist() or -1, tostring(car_obj():get_script()))
+		tap(key_bindings.kUSE)
+		go("used", 1500)
+	elseif st.stage == "used" then
+		if in_car() then
+			trace("in the car after %d press(es)", st.tries)
+			st.tries = 0
+			st.driving = true
+			st.p0 = vector():set(car_obj():position())
+			st.h0 = heading_deg(car_obj())
+			go("drive", 1200)
+		elseif st.tries < 4 then
+			go("use", 0)
+		else
+			report("FAIL: could not get in")
+		end
+	elseif st.stage == "drive" then
+		trace("W: drive off")
+		key_down(key_bindings.kFWD)
+		go("turn_r", DRIVE_MS)
+	elseif st.stage == "turn_r" then
+		trace("W+D with the chase camera")
+		tap(key_bindings.kCAM_2)
+		key_down(key_bindings.kR_STRAFE)
+		go("straight", TURN_R_MS)
+	elseif st.stage == "straight" then
+		key_up(key_bindings.kR_STRAFE)
+		if BIKE then
+			-- the bike gains speed through the right turn (16 m/s) and the gas held into the left one took it into the
+			-- village's fence (bike_junk_01); coasting it still ran downhill into it at 15.8 m/s (bike_junk_02): it brakes
+			-- for the 1.2 s straight, still on the chase camera to show the lean
+			key_up(key_bindings.kFWD)
+			key_down(key_bindings.kBACK)
+		else
+			tap(key_bindings.kCAM_1)
+		end
+		go("turn_l", 1200)
+	elseif st.stage == "turn_l" then
+		trace(BIKE and "A, coasting, on the chase camera" or "W+A in the seat")
+		if BIKE then
+			key_up(key_bindings.kBACK)
+		end
+		key_down(key_bindings.kL_STRAFE)
+		go("brake", TURN_L_MS)
+	elseif st.stage == "brake" then
+		key_up(key_bindings.kL_STRAFE)
+		key_up(key_bindings.kFWD)
+		trace("Space: hand brake")
+		key_down(key_bindings.kJUMP)
+		go("stopping", 500)
+	elseif st.stage == "stopping" then
+		local o = car_obj()
+		local v = speed_of(o)
+		if (v < 0.4 and st.stop_by) or now > (st.stop_by or now + 1) then
+			key_up(key_bindings.kJUMP)
+			local p = o:position()
+			st.driven = vector():sub(p, st.p0):magnitude()
+			st.turned = math.max(st.max_turn or 0, math.abs((heading_deg(o) - st.h0 + 540) % 360 - 180))
+			st.end_roll = math.abs(roll_deg(o))
+			trace("stopped: %.1f m from where it started, turned %.1f deg, speed %.2f, roll %.1f (most %.1f)", st.driven,
+				st.turned, v, st.end_roll, st.max_roll or 0)
+			go("exit", 1000)
+		else
+			st.stop_by = st.stop_by or now + 6000
+			go("stopping", 100)
+		end
+	elseif st.stage == "exit" then
+		st.driving = false
+		if st.tries == 0 and not in_car() then
+			report(string.format("FAIL: already out before F (drove %.1f m, turned %.1f deg)", st.driven, st.turned))
+			return
+		end
+		st.tries = st.tries + 1
+		trace("F to get out (try %d), looking ahead", st.tries)
+		tap(key_bindings.kUSE)
+		go("exited", 1500)
+	elseif st.stage == "exited" then
+		if not in_car() then
+			local o = car_obj()
+			trace("out after %d press(es): actor %s, %.2f m from the car", st.tries, vs(a:position()), a:position():distance_to(o:position()))
+			st.log_at = nil
+			go("look_car", 300)
+		elseif st.tries < 4 then
+			go("exit", 0)
+		else
+			report(string.format("FAIL: could not get out (drove %.1f m, turned %.1f deg)", st.driven, st.turned))
+		end
+	elseif st.stage == "look_car" then
+		pm_bar_test.look_at(car_obj():position())
+		go("verdict", 2500)
+	elseif st.stage == "verdict" then
+		all_keys_up()
+		local D = st.dash
+		local fwd = D and (D.gears["1"] or D.gears["2"] or D.gears["3"] or D.gears["4"] or D.gears["5"])
+		local dash_ok = D and math.abs(D.top - D.real_top) <= math.max(3, 0.15 * D.real_top) and D.rpm > 1500 and fwd
+			and D.hand and not pm_car_hud.is_open()
+		local gl = {}
+		for g in pairs(D and D.gears or {}) do
+			gl[#gl + 1] = g
+		end
+		table.sort(gl)
+		trace("dashboard %s: top %.1f km/h (measured %.1f), rpm up to %.0f, gears %s, hand brake lamp %s, open after exit %s",
+			dash_ok and "ok" or "FAIL", D and D.top or 0, D and D.real_top or 0, D and D.rpm or 0, table.concat(gl, " "),
+			tostring(D and D.hand), tostring(pm_car_hud.is_open()))
+		if BIKE then
+			local parked = math.abs(roll_deg(car_obj()))
+			local ok = st.driven >= 25 and st.turned >= 45 and (st.max_roll or 0) < 60 and st.end_roll < 30 and parked < 30
+				and (st.lean_r or 0) > 5 and (st.lean_l or 0) < -5 and dash_ok
+			report(string.format("%s: on, rode %.1f m, turned %.1f deg, leaned %.1f right / %.1f left (most %.1f), "
+				.. "%.1f when stopped, off, standing at %.1f, dashboard %s", ok and "PASS" or "FAIL", st.driven, st.turned,
+				st.lean_r or 0, st.lean_l or 0, st.max_roll or 0, st.end_roll, parked, dash_ok and "ok" or "FAIL"))
+			return
+		end
+		local ok = st.driven >= 25 and st.turned >= 45 and (st.max_roll or 0) < 50 and st.end_roll < 30 and dash_ok
+		report(string.format("%s: in, drove %.1f m, turned %.1f deg, rolled at most %.1f deg (%.1f at the end), out, dashboard %s",
+			ok and "PASS" or "FAIL", st.driven, st.turned, st.max_roll or 0, st.end_roll, dash_ok and "ok" or "FAIL"))
+	end
+end

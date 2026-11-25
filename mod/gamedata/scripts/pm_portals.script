@@ -333,7 +333,7 @@ function on_key_press(dik, bind)
 		return
 	end
 	local a = db.actor
-	if not a or level.main_input_receiver() ~= nil then
+	if not a or level.main_input_receiver() ~= nil or a:get_holder() then -- (in a car or a helicopter the keys are its own)
 		return
 	end
 	local item = a:active_item()

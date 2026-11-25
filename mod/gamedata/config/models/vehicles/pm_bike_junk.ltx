@@ -1,0 +1,188 @@
+; portal-mod: the junk motorbike's car definition (the engine's CCar), included by the user data of
+; meshes\portal_mod\pm_bike_junk.ogf (tools\bike_ogf.py). The Niva's (config\models\vehicles\veh_niva_u_01.ltx) cut
+; down to two wheels, a ~180 kg machine, plus [portal_mod_bike] for engine E51: a roll torque holds it upright and
+; leaned into its turns, the steering is cut with speed, a parked one leans on its (unseen) stand.
+
+[disable]
+linear_factor           = 0.3
+angular_factor          = 0.3
+
+[car_definition]
+camera_pos              = 0.0, 1.62, -0.18
+driving_wheels          = back_wheel
+steering_wheels         = front_wheel
+breaking_wheels         = front_wheel,back_wheel
+doors                   =
+steer                   = fork
+driver_place            = seat
+exhausts                = exhaust
+fuel_tank               = 18
+fuel_consumption        = 1
+engine_power            = 2.2
+max_power_rpm           = 5500
+max_torque_rpm          = 4000
+power_increment_factor  = 0.03
+power_decrement_factor  = 0.1
+rpm_increment_factor    = 0.15
+rpm_decrement_factor    = 0.4
+m_power_neutral_factor  = 0.25
+max_engine_rpm          = 6500
+idling_engine_rpm       = 1000
+reference_radius        = 0.315
+axle_friction           = 0.05
+steering_speed          = 0.9       ; rad/s: slow enough for the lean to keep up with the turn
+steering_torque         = 400
+break_torque            = 0.006
+break_time              = 1.0
+hand_break_torque       = 0.008
+main_gear_ratio         = 6.5
+auto_transmission       = on
+time_to_explosion       = 120
+
+[portal_mod_bike]
+wheelbase               = 1.40      ; m, between the axles
+roll_kp                 = 4000      ; N m per rad of roll off the target
+roll_kd                 = 450       ; N m per rad/s of roll rate
+roll_ki                 = 4000      ; N m per rad*s, summed only within 0.1 rad of the target: trims a steady push out
+roll_i_max              = 500       ; N m: the most that sum may be
+max_lean                = 0.75      ; rad (43 deg): the most it leans into a turn
+stand_lean              = -0.09     ; rad: parked and standing still it leans left, on its stand
+lat_acc                 = 6.5       ; m/s2: the steering is cut so a turn asks no more of the tyres (atan(L a / v^2))
+fall_lean               = 1.15      ; rad (66 deg): past it with no rider it is left lying
+right_step              = 0.6       ; rad: how far ahead of the roll the target may be while it is lifted back up
+
+[transmission_gear_ratio]
+; ratio, shift down below / up above (rpm). Up above max_power_rpm (5500) and under max_engine_rpm: while it shifts the
+; engine's CCar revs up until past max_power_rpm, and with the up-shift at 5500 too every shift set off the next one -
+; it hunted 3 <-> 4 at ~4400 rpm even standing still (the dashboard's tachometer, dash_bike_01)
+R                       = 3.0, 2500,6000
+N1                      = 3.0, 2500,6000
+N2                      = 1.9, 2500,6000
+N3                      = 1.35, 2500,6000
+N4                      = 1.0, 2500,6000
+
+[lights]
+headlights              = f1
+
+[f1]
+bone                    = headlight
+color                   = 1.0,0.95,0.8,1.0
+range                   = 30
+cone_angle              = 55
+spot_texture            = lights\lights_blamplight
+glow_texture            = glow\glow_Yellow
+glow_radius             = 0.8
+
+[car_sound]
+snd_volume              = 0.9
+snd_name                = car\car1
+engine_sound_start_dellay = 0.4
+engine_start            = car\test_car_start
+engine_stop             = car\test_car_stop
+transmission_switch     = car\car_gearchange
+explosion_sound         =
+relative_pos            = 0.0,0.4,0.2
+
+[doors]
+open_torque_factor      = 3.
+
+[animations]
+driver_animation_type   = 0
+
+[damage_particles]
+explosion_particles     = explosions\expl_car
+car_damage_particles1   = explosions\expl_car_smoke_small
+car_damage_particles2   = explosions\expl_car_smoke_big
+wheels_damage_particles1 = vehiclefx\exhaust_1
+wheels_damage_particles2 = vehiclefx\exhaust_1
+particle_bones1         = root
+particle_bones2         = root
+
+[particle_bones]
+root                    = 0,0.2,0.1
+
+[damage_items]
+back_wheel              = 3000
+front_wheel             = 3000
+
+[collision_damage]
+root                    = 0.0004
+back_wheel              = 0.00001
+front_wheel             = 0.00001
+
+[damage_bones]
+default                 = 1, -1, 0.1
+
+[immunities]
+burn_immunity           = 0.5
+strike_immunity         = 0.1
+shock_immunity          = 0.0
+wound_immunity          = 0.01
+radiation_immunity      = 0.0
+telepatic_immunity      = 0.0
+chemical_burn_immunity  = 0.0
+explosion_immunity      = 0.5
+fire_wound_immunity     = 0.003
+
+[explosion]
+blast                   = 0.6
+blast_r                 = 8
+blast_impulse           = 200
+frags                   = 8
+frags_r                 = 15
+frag_hit                = 0.3
+frag_hit_impulse        = 200
+hit_type_blast          = explosion
+hit_type_frag           = fire_wound
+up_throw_factor         = 0.25
+wm_size                 = 0.08
+explode_particles       = explosions\expl_car
+light_color             = 0.6,0.5,0.3
+light_range             = 10.0
+light_time              = 0.5
+fragment_speed          = 76
+fragment_tracer_max_length = 3
+explode_duration        = 50
+snd_explode             = weapons\heli_explosion
+wallmark_section        = explosion_marks
+
+[explode_effector]
+effect_sect_name        = effector_explode_hit
+
+[air_resistance]
+linear_factor           = 300.f
+angular_factor          = 300.f
+
+[wheels_params]
+damping_factor          = 10
+spring_factor           = 1
+friction_factor         = 1.0
+
+[front_wheel]                       ; a bike stops on its front brake: both at 0.006 locked the rear and spun it (lab run 1)
+break_torque            = 0.0035
+hand_break_torque       = 0.0
+damping_factor          = 10
+spring_factor           = 1
+friction_factor         = 1.0
+
+[back_wheel]
+break_torque            = 0.0012
+hand_break_torque       = 0.008
+damping_factor          = 10
+spring_factor           = 1
+friction_factor         = 1.0
+
+[collide]
+not_collide_parts       = 1
+
+[destroyed]
+
+[autoremove_parts]
+time                    = 30
+
+[impulse_transition_to_parts]
+random_min              = 10.0
+random_hit_imp          = 1.0
+imp_transition_factor   = 1.0
+lv_transition_factor    = 0.5
+av_transition_factor    = 0.5

@@ -1,0 +1,320 @@
+-- The dashboard of the vehicle the player drives (user, 2026-11-24: «интерфейсов всяких все-таки не хватает, а то ты
+-- просто едешь, у тебя экран пустой и все»). A worn Soviet instrument cluster at the bottom of the screen: the
+-- speedometer with a digital readout, the tachometer with the trip meter, the fuel gauge, the gear window and four lamps
+-- (hand brake, headlights, ignition off, damage - blinking below a quarter of the car's health), and for the first 10 s
+-- in the seat the keys above it. The game's own car panel
+-- (the hull bar over the health bars) stays.
+-- Art: tools/car_hud.py (textures\portal_mod\pm_dash_*). Readings: the car's own (fuel, health, lights, ignition), the
+-- speed from its movement
+-- and engine E52's (rpm, gear, drive, hand brake). A vehicle's section (pm_car.ltx) names its plate: pm_dash = car | bike.
+-- pm_car.script calls update() every frame: it opens while the player holds a car (not the helicopter: it has its own),
+-- closes as he gets out, and hides with the HUD (hud_draw 0, a menu open).
+
+-- the layout in design units (the HUD's 768-high space, x from the plate's centre) - tools/car_hud.py's LAYOUT
+local L = {
+	W = 450, H = 160, margin = 10,
+	speedo = { -140, 2, 70 }, tacho = { 140, 2, 70 },
+	lamps = { { -45, -52 }, { -15, -52 }, { 15, -52 }, { 45, -52 } }, lamp_r = 12,
+	fuel = { 0, 16, 34 }, fuel_sweep = 55,
+	gear = { 0, 48 },
+	sweep = 120,
+}
+SCALE = 0.72 -- the plate is 324 x 115 HUD units (456 x 162 px at 1080p)
+local BOTTOM = 8 -- HUD units from the screen's bottom
+local LAMP_PX, READ_W, READ_H, GEAR_W, GEAR_H = 48, 16, 24, 32, 44
+local READ_GLYPHS, GEAR_GLYPHS = "0123456789.", "NR123456"
+
+local DASH = {
+	car = { tex = "portal_mod\\pm_dash_car", speed_max = 160, rpm_max = 6000 },
+	bike = { tex = "portal_mod\\pm_dash_bike", speed_max = 120, rpm_max = 8000 },
+}
+
+local C_READ = GetARGB(255, 236, 230, 208)
+local C_GEAR = GetARGB(255, 255, 172, 60)
+local C_GEAR_DIM = GetARGB(150, 255, 172, 60)
+local C_REV = GetARGB(255, 255, 84, 60)
+-- the keys, over the plate for HINT_MS after getting in (the engine's car keys, CarInput.cpp: L is the headlights)
+HINT = "W/S - газ и тормоз    A/D - руль    Пробел - ручник    L - фары    F1/F2 - вид    F - выйти"
+HINT_MS = 10000
+
+local ui = nil
+local kx = 1
+
+local function trace(msg)
+	portal_mod.trace("[dash] " .. msg)
+end
+
+-- the engine draws a static with a heading (here: all of them) kx narrower round its own centre on a widescreen
+-- (CUICustomItem::Render), so a circle stays a circle; positions get the same squeeze here
+local function widescreen_kx()
+	local d = device()
+	local k = (d.height / d.width) / (768 / 1024)
+	return k < 0.99 and k or 1
+end
+
+local function new_static(parent, tex)
+	local s = CUIStatic()
+	s:SetAutoDelete(true)
+	s:Init(0, 0, 10, 10)
+	s:InitTexture(tex)
+	s:SetStretchTexture(true)
+	s:EnableHeading(true)
+	s:SetHeading(0)
+	parent:AttachChild(s)
+	return s
+end
+
+-- centre at (dx, dy) design units off the plate's centre, w x h design units
+local function place(s, dx, dy, w, h)
+	local cx = 512 + dx * SCALE * kx
+	local cy = ui.cy + dy * SCALE
+	local ww, hh = w * SCALE, h * SCALE
+	s:SetWndPos(cx - ww / 2, cy - hh / 2)
+	s:SetWndSize(ww, hh)
+end
+
+local function glyph(s, set, ch)
+	if set == "read" then
+		local i = string.find(READ_GLYPHS, ch, 1, true)
+		s:SetOriginalRect((i - 1) * READ_W, 0, READ_W, READ_H)
+	else
+		local i = string.find(GEAR_GLYPHS, ch, 1, true) or 1
+		s:SetOriginalRect((i - 1) * GEAR_W, READ_H, GEAR_W, GEAR_H)
+	end
+end
+
+-- up to n glyphs (each gw x gh) right-aligned in a window centred at (dx, dy) whose right edge is `half` off its
+-- centre; a digit takes `adv` of width, the dot half of it (equal cells left gaps: "3 6" - dash_niva_03)
+local function readout(w, n, dx, dy, gw, gh, adv, half)
+	local r = { items = {}, last = nil, dx = dx, dy = dy, gw = gw, gh = gh, adv = adv, right = dx + half }
+	for i = 1, n do
+		local s = new_static(w, "portal_mod\\pm_dash_digits")
+		s:SetColor(C_READ)
+		s:Show(false)
+		r.items[i] = s
+	end
+	return r
+end
+
+local function put(r, text)
+	if r.last == text then
+		return
+	end
+	r.last = text
+	local x = r.right
+	local k = #r.items
+	for i = #text, 1, -1 do
+		local ch = string.sub(text, i, i)
+		local a = ch == "." and r.adv * 0.5 or r.adv
+		if k >= 1 then
+			local s = r.items[k]
+			glyph(s, "read", ch)
+			place(s, x - a / 2, r.dy, r.gw, r.gh)
+			s:Show(true)
+			k = k - 1
+		end
+		x = x - a
+	end
+	for i = k, 1, -1 do
+		r.items[i]:Show(false)
+	end
+end
+
+local function lamp(s, i, on)
+	s:SetOriginalRect((i - 1) * LAMP_PX, on and LAMP_PX or 0, LAMP_PX, LAMP_PX)
+end
+
+local function dash_of(obj)
+	local sec = obj:section()
+	local ini = system_ini()
+	local kind = ini:line_exist(sec, "pm_dash") and ini:r_string(sec, "pm_dash") or "car"
+	return DASH[kind] and kind or "car"
+end
+
+function open(obj)
+	close()
+	local car = obj:get_car()
+	if not car then
+		return
+	end
+	kx = widescreen_kx()
+	local kind = dash_of(obj)
+	local D = DASH[kind]
+	local w = CUIWindow()
+	w:Init(0, 0, 1024, 768)
+	ui = { wnd = w, id = obj:id(), kind = kind, D = D, cy = 768 - BOTTOM - L.H / 2 * SCALE,
+		speed = 0, rpm = 0, fuel = -1, trip = 0, last_pos = vector():set(obj:position()), last_t = time_global(),
+		has_e52 = pcall(function() return car:PmRpm() end), shown = true }
+	ui.plate = new_static(w, D.tex)
+	place(ui.plate, 0, 0, L.W + 2 * L.margin, L.H + 2 * L.margin)
+	ui.lamps = {}
+	for i, p in ipairs(L.lamps) do
+		local s = new_static(w, "portal_mod\\pm_dash_lamps")
+		place(s, p[1], p[2], 2 * L.lamp_r, 2 * L.lamp_r)
+		lamp(s, i, false)
+		ui.lamps[i] = s
+	end
+	-- the readouts: km/h in the speedometer's window, the trip (km) in the tachometer's
+	ui.f_speed = readout(w, 3, L.speedo[1], L.speedo[2] + L.speedo[3] * 0.44, 9.5, 14.25, 7.2, 11)
+	ui.f_trip = readout(w, 5, L.tacho[1], L.tacho[2] + L.tacho[3] * 0.44, 8.5, 12.75, 6.2, 15)
+	ui.gear = new_static(w, "portal_mod\\pm_dash_digits")
+	place(ui.gear, L.gear[1], L.gear[2], 21, 29)
+	glyph(ui.gear, "gear", "N")
+	-- needles last, over everything
+	ui.n_speed = new_static(w, "portal_mod\\pm_dash_needle")
+	place(ui.n_speed, L.speedo[1], L.speedo[2], 2 * L.speedo[3], 2 * L.speedo[3])
+	ui.n_rpm = new_static(w, "portal_mod\\pm_dash_needle")
+	place(ui.n_rpm, L.tacho[1], L.tacho[2], 2 * L.tacho[3], 2 * L.tacho[3])
+	ui.n_fuel = new_static(w, "portal_mod\\pm_dash_needle")
+	place(ui.n_fuel, L.fuel[1], L.fuel[2], 2.3 * L.fuel[3], 2.3 * L.fuel[3])
+	-- the key hint on a dark strip above the plate
+	local hy = -L.H / 2 - 16
+	ui.hint_bg = new_static(w, "portal_mod\\pm_white")
+	place(ui.hint_bg, 0, hy, 900, 22)
+	ui.hint_bg:SetColor(GetARGB(140, 0, 0, 0))
+	ui.hint = CUIStatic()
+	ui.hint:SetAutoDelete(true)
+	ui.hint:Init(0, ui.cy + (hy - 8) * SCALE, 1024, 16 * SCALE)
+	ui.hint:SetFont(GetFontLetterica16Russian())
+	ui.hint:SetTextAlign(2) -- centre
+	ui.hint:SetTextColor(255, 236, 230, 208)
+	ui.hint:SetText(HINT)
+	w:AttachChild(ui.hint)
+	ui.hint_until = time_global() + HINT_MS
+	get_hud():AddDialogToRender(w)
+	trace(string.format("open on %s (%s plate, kx %.3f, engine readings %s)", obj:name(), kind, kx,
+		ui.has_e52 and "E52" or "missing: speed and fuel only"))
+end
+
+function close()
+	if not ui then
+		return
+	end
+	pcall(function() get_hud():RemoveDialogToRender(ui.wnd) end)
+	trace(string.format("closed: trip %.2f km", ui.trip / 1000))
+	ui = nil
+end
+
+function is_open()
+	return ui ~= nil
+end
+
+-- a dial's needle: v of vmax over the 240 degree scale (the heading turns it anticlockwise)
+local function needle(s, v, vmax)
+	local f = math.max(0, math.min(1.02, v / vmax))
+	s:SetHeading(-math.rad(-L.sweep + 2 * L.sweep * f))
+end
+
+local function smooth(cur, target, dt, rate)
+	return cur + (target - cur) * math.min(1, dt * rate)
+end
+
+local function visible()
+	if not get_console():get_bool("hud_draw") then
+		return false
+	end
+	if level.game_indicators_shown and not level.game_indicators_shown() then
+		return false
+	end
+	if level.main_input_receiver and level.main_input_receiver() then
+		return false
+	end
+	return true
+end
+
+-- the readings, also for the autotest
+function readings()
+	if not ui then
+		return nil
+	end
+	return { speed = ui.speed, rpm = ui.rpm, gear = ui.gear_ch, trip = ui.trip, fuel = ui.fuel, kind = ui.kind,
+		lamps = ui.lamp_state, shown = ui.shown }
+end
+
+function update()
+	local a = db.actor
+	local holder = a and a:get_holder()
+	local obj = holder and level.object_by_id(holder:id())
+	if not (obj and obj:clsid() == clsid.car_s and obj:get_car()) then
+		if ui then
+			close()
+		end
+		return
+	end
+	if not ui or ui.id ~= obj:id() then
+		open(obj)
+		if not ui then
+			return
+		end
+	end
+	local car = obj:get_car()
+	local now = time_global()
+	local dt = math.max(0.001, (now - ui.last_t) / 1000)
+	ui.last_t = now
+	local pos = obj:position()
+	local moved = pos:distance_to(ui.last_pos)
+	ui.last_pos = vector():set(pos)
+	if moved < 50 then -- (not a teleport)
+		ui.trip = ui.trip + moved
+	end
+	-- the speed from how far it moved (CCar::CurrentVel comes to Lua as a broken vector: nan - dash_niva_01)
+	local kmh = moved < 50 and moved / dt * 3.6 or ui.speed
+	if kmh ~= kmh then
+		kmh = 0
+	end
+	ui.speed = smooth(ui.speed, kmh, dt, 6)
+	local on = car:IsEngineOn() == 1
+	local rpm, gear_ch, drive, hand = 0, "N", false, false
+	if ui.has_e52 then
+		rpm = on and car:PmRpm() or 0
+		local g = car:PmGear()
+		drive = car:PmDrive() == 1
+		hand = car:PmHandBrake() == 1
+		gear_ch = g == 0 and "R" or tostring(math.min(6, g))
+		if not drive and ui.speed < 2 then
+			gear_ch = "N"
+		end
+	end
+	ui.rpm = smooth(ui.rpm, rpm, dt, 6)
+	local tank = car:GetFuelTank()
+	local fuel = tank > 0 and car:GetFuel() / tank or 0
+	ui.fuel = ui.fuel < 0 and fuel or smooth(ui.fuel, fuel, dt, 2)
+	ui.gear_ch = gear_ch
+	local hp = car:GetfHealth()
+	local blink = math.floor(now / 350) % 2 == 0
+	local st = { hand, car:IsLightsOn() == 1, not on, hp < 0.5 and (hp >= 0.25 or blink) }
+	ui.lamp_state = st
+
+	local show = visible()
+	if show ~= ui.shown then
+		ui.shown = show
+		ui.wnd:Show(show)
+	end
+	if not show then
+		return
+	end
+	if ui.hint_until and now > ui.hint_until then
+		ui.hint_until = nil
+		ui.hint:Show(false)
+		ui.hint_bg:Show(false)
+	end
+	needle(ui.n_speed, ui.speed, ui.D.speed_max)
+	needle(ui.n_rpm, ui.rpm, ui.D.rpm_max)
+	ui.n_fuel:SetHeading(-math.rad(-L.fuel_sweep + 2 * L.fuel_sweep * math.max(0, math.min(1, ui.fuel))))
+	put(ui.f_speed, string.format("%d", math.floor(ui.speed + 0.5)))
+	put(ui.f_trip, string.format("%.1f", math.min(999.9, ui.trip / 1000)))
+	if ui.gear_last ~= gear_ch .. tostring(drive) then
+		ui.gear_last = gear_ch .. tostring(drive)
+		glyph(ui.gear, "gear", gear_ch)
+		ui.gear:SetColor(gear_ch == "R" and C_REV or ((drive or gear_ch == "N") and C_GEAR or C_GEAR_DIM))
+	end
+	for i = 1, 4 do
+		if ui.lamp_on == nil then
+			ui.lamp_on = {}
+		end
+		if ui.lamp_on[i] ~= st[i] then
+			ui.lamp_on[i] = st[i]
+			lamp(ui.lamps[i], i, st[i])
+		end
+	end
+end
