@@ -14,6 +14,8 @@ headlamp can be broken by enemy fire").
   - xrGame/Torch.cpp: CTorch::Switch asks the module what really happens (a broken torch stays dark; the player's
     damaged one is repaired out of fire).
   - Layers/xrRender/Light_DB.cpp: portal_mod_hemi_set - the level's hemi lights (build_lights) near a broken lamp off.
+  - xrGame/Level.cpp (E75c): CLevel::~CLevel lets its sounds and flashes go after the bullet manager (a static's
+    ref_sounds destroyed after the sound engine crashed the game at exit).
   - xrGame/xrGame.vcxproj: the new file.
 Each shared file gets its own marked lines only; anchors are lines nobody else's patch changes.
 """
@@ -157,6 +159,12 @@ def main():
         ("void CLevel::script_register(lua_State* L)\n{\n", "replace",
          "void pm_lights_script_register(lua_State* L); // portal-mod E75: level.lights_* (portal_mod_lights.cpp)\n"
          "void CLevel::script_register(lua_State* L)\n{\n    pm_lights_script_register(L); // portal-mod E75\n"),
+    ])
+    patch(r"xrGame\Level.cpp", [
+        ('#include "portal_mod_destruct.h" // portal-mod E54\n', "after",
+         '#include "portal_mod_lights.h" // portal-mod E75c\n'),
+        ("    xr_delete(m_pBulletManager);\n", "after",
+         "    portal_mod_lights::shutdown(); // portal-mod E75c: its sounds and flashes go with the level (a static's sounds died after the sound engine at exit)\n"),
     ])
     patch(r"xrGame\xrGame.vcxproj", [
         ('    <ClCompile Include="portal_mod_trees.cpp" /><!-- portal-mod E58 -->\n', "after",

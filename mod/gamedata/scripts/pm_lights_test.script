@@ -349,6 +349,25 @@ local function room_stage(all)
 end
 
 -- L2 -----------------------------------------------------------------------------------------------------------------
+-- a stalker standing at vp is in plain sight of the eye e: nine rays to the points around his head all reach it (one
+-- ray slips between the bars of a grate, and lights_04 put him right behind one: no slack, the grate was within 0.4 m)
+local function head_clear(e, vp)
+	local h = v3(vp.x, vp.y + 1.75, vp.z)
+	local f = vector():sub(h, e)
+	local side = v3(f.z, 0, -f.x)
+	if side:magnitude() < 0.01 then
+		return false
+	end
+	side:normalize()
+	for _, o in ipairs({ { 0, 0 }, { 0.12, 0 }, { -0.12, 0 }, { 0.25, 0 }, { -0.25, 0 }, { 0, 0.15 }, { 0, -0.15 }, { 0, -0.45 }, { 0.12, 0.12 } }) do
+		local p = v3(h.x + side.x * o[1], h.y + o[2], h.z + side.z * o[1])
+		if not clear(e, p, 0.05) then
+			return false
+		end
+	end
+	return true
+end
+
 local function torch_stage()
 	local a = db.actor
 	local e = device().cam_pos
@@ -361,7 +380,7 @@ local function torch_stage()
 			local v = level.vertex_id(p)
 			if v and v < 4294967295 then
 				local vp = level.vertex_position(v)
-				if math.abs(vp.y - a:position().y) < 1.2 and clear(e, v3(vp.x, vp.y + 1.7, vp.z), 0.4) then
+				if math.abs(vp.y - a:position().y) < 1.2 and head_clear(e, vp) then
 					q, lv = vp, v
 					break
 				end
@@ -440,8 +459,8 @@ local function torch_stage()
 				s = t.state
 			end
 		end
-		trace("L2 round %d at the torch %s (%.2f m): torch %s, stalker %s (health %.2f)", r, vs(p), device().cam_pos:distance_to(p), s,
-			npc:alive() and "alive" or "DEAD", npc.health)
+		trace("L2 round %d at the torch %s (%.2f m, the line %s): torch %s, stalker %s (health %.2f)", r, vs(p), device().cam_pos:distance_to(p),
+			clear(device().cam_pos, p, 0.03) and "clear" or "BLOCKED", s, npc:alive() and "alive" or "DEAD", npc.health)
 		if s == "broken" then
 			broken = true
 			break
