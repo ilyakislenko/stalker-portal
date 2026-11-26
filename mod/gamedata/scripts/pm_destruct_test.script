@@ -1943,12 +1943,17 @@ end
 
 -- what of the level's collision is where a piece stands (level.statics_probe, E59d: rays across its own box from both
 -- sides; else 8 level rays at 3 heights from 1.2 m round its middle in to it, the ones that meet something within 0.35 m
--- of it) - a standing piece: most; a broken one: none, else a wall of air stayed where it was
+-- of it) - a standing piece: most; a broken one: none, else a wall of air stayed where it was. E62b: the probe counts
+-- faces of the piece's own materials; " other N <material>" names the level's other things met inside its box (an
+-- invisible wall, materials/fake, over a fence; a pipe through a post) - there before and after it
 local function stat_air(o, tag)
 	if level.statics_probe then
-		local h, n = string.match(level.statics_probe(o.id) or "", "(%d+)/(%d+)")
+		local s = level.statics_probe(o.id) or ""
+		local h, n = string.match(s, "(%d+)/(%d+)")
 		h, n = tonumber(h) or 0, tonumber(n) or 0
-		strace("%s %s %d: collision where it stands - %d of %d rays across its box", tag, o.kind, o.id, h, n)
+		local on, om = string.match(s, "other (%d+) (.+)$")
+		strace("%s %s %d: collision where it stands - %d of %d rays across its box%s", tag, o.kind, o.id, h, n,
+			on and string.format(" (not counted: %s rays on the level's own %s inside it)", on, om) or "")
 		return h
 	end
 	local hits, n = 0, 0
@@ -2005,7 +2010,12 @@ local function stat_shoot(o, s, max, tag)
 		if not stat_take_aim(s.aim) then
 			miss = miss + 1
 			if miss > 3 then
-				strace("%s the crosshair is off it from here", tag)
+				local e, d = device().cam_pos, device().cam_dir
+				local rq = level.ray_query(e, d, 60, rq_target.rqtStatic, db.actor)
+				strace("%s the crosshair is off it from here (the camera at %s, the actor at %s, aim %s; its ray meets %s)", tag,
+					vs(e), vs(a:position()), vs(s.aim), rq.result and string.format("%s at %.1f m, %.2f m off the aim",
+					vs(vector():set(e):add(vector():set(d):mul(rq.range))), rq.range,
+					vector():set(e):add(vector():set(d):mul(rq.range)):distance_to(s.aim)) or "nothing within 60 m")
 				break
 			end
 		else
