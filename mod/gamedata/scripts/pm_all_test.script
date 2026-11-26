@@ -24,6 +24,7 @@ local CHAIN = {
 	"vision:fight",     -- E76: the vision on by J, three bandits, the lock, the card, the kill stamp
 	"vision:threat",    -- E76: the threat by the armour's rules - an RPG man over a bandit with a PM
 	"vision:script",    -- E76: a scene's own texts - a status line, a card, a tag, plates, on("kill")
+	"vision:cover",     -- E76: a BTR put between hides a bandit from the vision, gone he is a target again
 	"vision:modes",     -- E76: ТАКТИКА, АНАЛИЗ, СКВОЗЬ СТЕНЫ, ТЕПЛО by their keys (it ends in ТАКТИКА: the parts after
 	                    --      run in the play mode)
 	"dualaim:pistols",  -- E70: a Desert Eagle in each hand, each at its own bandit (the vision on, ТАКТИКА: E70's

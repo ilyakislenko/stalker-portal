@@ -768,7 +768,9 @@ news, crosshair) is put away, as in the AE takes, and comes back after.
   wall in front hides a man as it hides him from the eye; no wallhack. The dead cool down over 20 s. An invisible
   bloodsucker shows as a hot shape where it stands (its model stamped into the heat buffer, behind walls hidden too),
   with a dashed box, a heat reading and a scanner ring.
-- **Targets**: every creature in sight within 120 m (rays from the eye to its head, chest and pelvis through the level)
+- **Targets**: every creature in sight within 120 m (rays from the eye to its head, chest and pelvis through the level;
+  a wall, a car, a BTR, a crate or a slab between hides it, foliage and the level's invisible walls do not - the AI's
+  own rule)
   gets brackets round all its bones, following them as it moves, falls or crawls; they spring onto it from wide with an
   overshoot. Each has its number (Ц-01 ...), its distance and a health bar. The priority target - the locked one, else
   the biggest threat - gets a card typed out with the game's own data: number and threat, the reason for it, name,
@@ -1050,8 +1052,9 @@ novice with a PM, a bandit with a sawn-off close by, a soldier with an AK, a Mon
 master with an SVD far out, a blind dog - each locked in turn and its card logged: PASS when the RPG man's threat is
 far over the rest, the PM's НИЧТОЖНАЯ or НИЗКАЯ and the card on the RPG man), `vision:modes` (a bandit in the open and
 one behind a wall, each mode by its key: PASS when ТАКТИКА and АНАЛИЗ show only the one in sight and СКВОЗЬ СТЕНЫ the
-hidden one too), `vision:script` (a scene's texts on two bandits: a status line, its own card and a tag, a plate in
-the middle, one on a head, on("kill") turning the kill line and stamp into its own: PASS when each is up while it
+hidden one too), `vision:cover` (a bandit 15 m off in the open, then a BTR put broadside between: PASS when he is a
+target, then not one (behind in СКВОЗЬ СТЕНЫ), then a target again when it is gone), `vision:script` (a scene's texts
+on two bandits: a status line, its own card and a tag, a plate in the middle, one on a head, on("kill") turning the kill line and stamp into its own: PASS when each is up while it
 should be and gone after).
 `lights` (engine E75, any level at night - save `bar`, the hour set to 23: every light within 400 m logged; the densest
 cluster of lit lights with a spot among them outside the level's no-weapon zones (the Bar's 100 Rads hides the weapon);
