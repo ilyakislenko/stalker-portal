@@ -9,6 +9,9 @@
 --                   by itself) - the heat shape and the dashed box; the view held on it
 --   vision:replay   the fight recorded (E53), then played back from an orbiting camera with the vision on
 --   vision:export   the fight's last seconds as the HUD layer alone (level.vision_export(1)), then the plate (2)
+--   vision:cover    an honest sight line: a bandit 15 m ahead in the open is a target (АНАЛИЗ); a BTR put broadside
+--                   7 m out between hides him - no target, "behind" in СКВОЗЬ СТЕНЫ; the BTR taken away, a target
+--                   again. (Not in the plain "vision" chain.)
 --   vision:script   a scene's own texts (pm_vision.card / tag / say / status / on): two bandits ahead, the vision on
 --                   (analysis); a status line for 6 s; a card of the scene's own on the first (its threat word, hot,
 --                   primary) and a tag over the second (with a character the font has not: left out) for 4 s; a plate
@@ -558,6 +561,97 @@ local function press_shifted(dik)
 	level.send_event_key_release(DIK_keys.DIK_LSHIFT)
 end
 
+-- a big physics object between hides a man as a wall does
+local function cover_part()
+	local a = db.actor
+	if not pm_car or not pm_car.spawn then
+		trace("cover: no pm_car")
+		return false
+	end
+	local spot, fwd, pts = find_spot({ { 0, 15 } })
+	if not spot then
+		trace("cover: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	local view = vector():set(pts[1]):add(v3(0, 1.2, 0))
+	look_at(view)
+	wait(1500)
+	local ids = { spawn("esc_bandit_respawn_1", pts[1]) }
+	if not ids[1] or not online(ids, 8000) then
+		trace("cover: the bandit is not online")
+		release(ids)
+		return false
+	end
+	st.cover_ids = ids
+	hold(ids[1])
+	hostile(ids)
+	if not vision_on() then
+		trace("cover: the vision is not on")
+		release(ids)
+		return false
+	end
+	local tick = every_second("cover")
+	local function stay(ms)
+		wait_for(function()
+			aim_at(view)
+			tick()
+			return false
+		end, ms)
+	end
+	local function him()
+		for _, e in ipairs(pm_vision.targets()) do
+			if e.id == ids[1] then
+				return e
+			end
+		end
+		return nil
+	end
+	local checks = {}
+	local function check(name, ok, e)
+		trace("check %s: %s (%s)", name, ok and "ok" or "WRONG", e and string.format("visible %s dist %.1f", tostring(e.visible), e.dist) or "not a target")
+		checks[#checks + 1] = ok
+	end
+	stay(2600) -- the boot
+	trace("mark open t=%d", now())
+	stay(1500)
+	local e = him()
+	check("open", e ~= nil and e.visible, e)
+	-- the BTR broadside between (its length across the sight line)
+	local mid = vector():set(spot):add(vector():set(fwd):mul(7))
+	local se = pm_car.spawn(mid, math.atan2(fwd.z, fwd.x) + math.pi / 2, "pm_car_btr") -- (take 23: without the quarter turn it stood along the line)
+	local btr = { se.id }
+	if not online(btr, 8000) then
+		trace("cover: the BTR is not online")
+		release(btr)
+		release(ids)
+		return false
+	end
+	trace("mark btr t=%d", now())
+	stay(3000)
+	e = him()
+	check("btr hides", e == nil or not e.visible, e)
+	pm_vision.set_mode("walls")
+	trace("mark walls t=%d", now())
+	stay(3000)
+	e = him()
+	check("walls behind", e ~= nil and not e.visible, e)
+	pm_vision.set_mode("analysis")
+	release(btr)
+	trace("mark btr_gone t=%d", now())
+	stay(3000)
+	e = him()
+	check("open again", e ~= nil and e.visible, e)
+	release(ids)
+	st.cover_ids = nil
+	for _, ok in ipairs(checks) do
+		if not ok then
+			return false
+		end
+	end
+	return #checks == 4
+end
+
 -- the scene's texts: up when they should be, gone after their time
 local function script_part()
 	local a = db.actor
@@ -1064,6 +1158,9 @@ local function run()
 			res[#res + 1] = "replay " .. (replay_part() and "PASS" or "FAIL")
 		end
 		release(st.fight_ids or {})
+	end
+	if part == "cover" then
+		res[#res + 1] = "cover " .. (cover_part() and "PASS" or "FAIL")
 	end
 	if part == "script" then
 		res[#res + 1] = "script " .. (script_part() and "PASS" or "FAIL")
