@@ -1,10 +1,14 @@
 ; portal-mod E76: the T-800's machine vision (engine patch E76, xrGame/portal_mod_vision.cpp). UTF-8 here, cp1251 in the game (deploy.py).
-; The key turns it on and off in the game and in a replay; My Mods' "Machine Vision" switch turns the feature off.
+; The key turns it on and off in the game and in a replay (in the last mode), Shift + the key steps to the next mode;
+; My Mods' "Machine Vision" switch turns the feature off. Lua: level.vision_mode(), vision_set_mode(id), vision_modes().
 ; Lua: level.vision_on(on), vision_toggle(), vision_targets_text(), vision_info(), vision_tune(name, value),
 ; vision_export(mode), vision_reload() (reads this file again); pm_vision.targets() is the target list as a table.
 ; A text with spaces is in quotes: the game's ini reader drops every space outside them.
 [pm_vision]
 key          = kJ          ; the toggle key (a key name of the game's: kJ, kF7, ...)
+mode         = tactic      ; the mode it starts in (the key keeps the last one after that): tactic | analysis | walls | heat
+modes        = tactic, analysis, walls, heat   ; Shift + the key steps through these
+; mode_key   = kH          ; a key of its own for the next mode (none by default)
 range        = 120         ; m: creatures farther are not read out
 card_range   = 80          ; m: the priority target's card only this near
 lock_radius  = 0.14        ; of the screen's height round its middle: the lock takes the one nearest the crosshair
@@ -14,7 +18,7 @@ color        = 255, 244, 238   ; the HUD (the After Effects comp's)
 color_threat = 255, 70, 46     ; a high threat, the lock
 color_warm   = 255, 160, 96    ; a medium threat
 color_heat   = 255, 196, 72    ; the heat readings
-; the look (level.vision_tune(name, value) changes them live)
+; the look - the analysis mode's (level.vision_tune(name, value) changes the mode's live)
 tint         = 0.66        ; the red tritone's strength
 heat         = 1.0         ; the body heat's strength
 heat_range   = 140         ; m: the heat fades out to here
@@ -29,6 +33,7 @@ aim_mark       = true      ; the vision's own faint aim mark in its place (not i
 
 [pm_vision_text]
 target_prefix = Ц
+mode_title    = ЗРЕНИЕ
 mode_scan     = "РЕЖИМ: ОБЗОР"
 mode_lock     = "РЕЖИМ: ЗАХВАТ ЦЕЛИ"
 mode_threat   = "РЕЖИМ: ЗАЧИСТКА"
@@ -96,6 +101,75 @@ dmg_moderate  = СРЕДНИЕ
 dmg_severe    = КРИТИЧЕСКИЕ
 dmg_note_minor = "ЦАРАПИНЫ КРАСКИ"
 dmg_note      = "ПРОБИТИЕ БРОНИ"
+
+; The modes (Shift + the key): each one's look and parts. hud = full (the whole HUD, as filmed) | lite | none;
+; brackets = hostile (enemies and the one under the crosshair) | all | none; tags: the distance by the brackets;
+; card = compact | none, card_on = aim (the one under the crosshair) | priority (the biggest threat); the look as in
+; [pm_vision]; dim darkens the world under the heat; walls (0..1) draws the living within walls_range (m) through walls
+; (that mode only: the others never show what is out of sight); glitch, hit: the glitches' and the hit pulse's strength;
+; one_set_with_dual: no brackets of the vision's on E70's two targets while two guns are out (its own are there)
+[pm_vision_mode_tactic]
+name           = ТАКТИКА
+hud            = lite
+brackets       = hostile
+tags           = true
+card           = compact
+card_on        = aim
+tint           = 0.12
+scan_lines     = 0
+grain          = 0
+aberration     = 0
+vignette       = 0.08
+glow           = 0.8
+heat           = 0
+glitch         = 0
+hit            = 0.25
+hide_game_hud  = false
+hide_crosshair = false
+one_set_with_dual = true
+
+[pm_vision_mode_analysis]
+name           = АНАЛИЗ
+hud            = full
+; its look and its HUD switches are [pm_vision]'s (tint, heat, scan_lines, ..., hide_game_hud, hide_crosshair, aim_mark)
+
+[pm_vision_mode_walls]
+name           = "СКВОЗЬ СТЕНЫ"
+hud            = lite
+brackets       = hostile
+tags           = true
+card           = compact
+card_on        = aim
+walls          = 1
+walls_range    = 60
+tint           = 0.30
+heat           = 0.55
+scan_lines     = 0.04
+grain          = 0.03
+aberration     = 0.3
+vignette       = 0.2
+glow           = 1.0
+glitch         = 0.15
+hit            = 0.4
+hide_game_hud  = false
+hide_crosshair = false
+one_set_with_dual = true
+
+[pm_vision_mode_heat]
+name           = ТЕПЛО
+hud            = none
+tint           = 0.45
+dim            = 0.72
+heat           = 1.0
+scan_lines     = 0.08
+grain          = 0.05
+aberration     = 0.4
+vignette       = 0.3
+glow           = 1.0
+glitch         = 0.2
+hit            = 0.5
+hide_game_hud  = false
+hide_crosshair = false
 
 ; the communities of SoC as the HUD names them (others: the game's own string table)
 [pm_vision_faction]

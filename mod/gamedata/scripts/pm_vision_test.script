@@ -9,6 +9,10 @@
 --                   by itself) - the heat shape and the dashed box; the view held on it
 --   vision:replay   the fight recorded (E53), then played back from an orbiting camera with the vision on
 --   vision:export   the fight's last seconds as the HUD layer alone (level.vision_export(1)), then the plate (2)
+--   vision:modes    the modes by their keys: a man in the open and one behind a wall (by the village: loners hostile
+--                   to the robot alone); J (tactic: the one in sight
+--                   alone, no grade's clutter), then Shift+J to analysis (the whole HUD), walls (the hidden one too,
+--                   through the wall) and heat, and back; each held a few seconds. (Not in the plain "vision" chain.)
 --   vision:threat   the threat the T-800's way (by pm_armor's rules): a lineup in sight - a bandit novice with a PM, a
 --                   bandit with a sawn-off close by, a soldier with an AK-74, a Monolith fighter with an RPG-7, a soldier
 --                   master with an SVD far out, a blind dog; their own guns taken away and these given. The view up
@@ -486,6 +490,154 @@ local function ghost()
 	return saw
 end
 
+-- a spot with a place in the open and one behind something solid and tall (a house's wall, a big rock): blocked at the
+-- feet, the chest, the head and above it - by the vision's own sight line (level.vision_sees: through what the AI sees
+-- through - Cordon's invisible walls stop the plain ray_query, not the eye). Round the village first (its houses), then
+-- the lab's open spots; a yield after each place looked at
+local WALL_BASES = { v3(-200, -20, -142), v3(-185, -20, -125), v3(-215, -20, -160), v3(-170, -20, -150) }
+local function find_wall_spot()
+	local sees = level.vision_sees or clear_ray
+	local hs = { 0.4, 1.0, 1.7, 2.6 }
+	local places = {}
+	for _, b in ipairs(WALL_BASES) do
+		places[#places + 1] = b
+		for r = 12, 36, 12 do
+			for k = 0, 7 do
+				places[#places + 1] = vector():set(b):add(dir_at(v3(0, 0, 1), k * 45):mul(r))
+			end
+		end
+	end
+	for _, q in ipairs(SPOTS) do
+		places[#places + 1] = q
+	end
+	for _, q in ipairs(places) do
+		local g = ground(q, 30)
+		if g then
+			local eye = vector():set(g):add(v3(0, EYE, 0))
+			for h = 0, 15 do
+				local fwd = dir_at(v3(0, 0, 1), h * 22.5)
+				local open = ground(vector():set(g):add(dir_at(fwd, -14):mul(11)), 2.5)
+				if open and math.abs(open.y - g.y) < 3 and sees(eye, vector():set(open):add(v3(0, 1.2, 0)))
+					and sees(eye, vector():set(open):add(v3(0, 1.7, 0))) then
+					for _, deg in ipairs({ 8, 16, 0, 24, -8, 32 }) do
+						for dist = 9, 30, 3 do
+							local hid = ground(vector():set(g):add(dir_at(fwd, deg):mul(dist)), 2.5)
+							if hid and math.abs(hid.y - g.y) < 3 then
+								local hidden = true
+								for _, y in ipairs(hs) do
+									local top = vector():set(hid):add(v3(0, y, 0))
+									if sees(eye, top) or sees(vector():set(eye):add(v3(0, 0.25, 0)), top) then
+										hidden = false
+										break
+									end
+								end
+								if hidden then
+									trace("wall spot %s heading %d: open %s, hidden %s (%d deg, %d m)", vs(g), h, vs(open), vs(hid), deg, dist)
+									return g, fwd, open, hid
+								end
+							end
+						end
+					end
+				end
+			end
+			coroutine.yield()
+		end
+	end
+	return nil
+end
+
+local function press_shifted(dik)
+	level.send_event_key_press(DIK_keys.DIK_LSHIFT)
+	wait(60)
+	press_key(dik)
+	level.send_event_key_release(DIK_keys.DIK_LSHIFT)
+end
+
+local function modes_part()
+	local a = db.actor
+	if not level.vision_set_mode then
+		trace("modes: no modes in this engine")
+		return false
+	end
+	local spot, fwd, open, hid = find_wall_spot()
+	if not spot then
+		trace("modes: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	local view = vector():set(spot):add(dir_at(fwd, -2):mul(20)):add(v3(0, EYE, 0))
+	look_at(view)
+	wait(1500)
+	-- loners set hostile to the robot alone: by the village its rookies shot bandits (take 17)
+	local ids = { spawn("gar_stalker_respawn_1", open), spawn("gar_stalker_respawn_1", hid) }
+	if not ids[1] or not ids[2] or not online(ids, 8000) then
+		trace("modes: bandits not online")
+		release(ids)
+		return false
+	end
+	st.mode_ids = ids
+	for _, id in ipairs(ids) do
+		hold(id)
+	end
+	hostile(ids)
+	if level.vision_active and level.vision_active() then
+		level.vision_on(false)
+		wait(600)
+	end
+	pm_vision.set_mode("tactic")
+	wait(300)
+	local tick = every_second("modes")
+	local function stay(ms)
+		wait_for(function()
+			aim_at(view)
+			tick()
+			return false
+		end, ms)
+	end
+	local function seen()
+		local open_e, hid_e = nil, nil
+		for _, e in ipairs(pm_vision.targets()) do
+			if e.id == ids[1] then open_e = e end
+			if e.id == ids[2] then hid_e = e end
+		end
+		return open_e, hid_e
+	end
+	local res = {}
+	local steps = { "tactic", "analysis", "walls", "heat", "tactic" }
+	for n, want in ipairs(steps) do
+		if n == 1 then
+			press_key(DIK_keys.DIK_J)
+		else
+			press_shifted(DIK_keys.DIK_J)
+		end
+		trace("mark mode_%d_%s t=%d", n, want, now())
+		stay(want == "analysis" and 4500 or 4000)
+		local m = pm_vision.mode()
+		local o, h = seen()
+		log_vision("mode " .. tostring(m))
+		local ok = m == want and level.vision_active()
+		if want == "tactic" or want == "analysis" then
+			ok = ok and o ~= nil and o.visible and h == nil
+		elseif want == "walls" then
+			ok = ok and o ~= nil and h ~= nil and not h.visible
+		end
+		trace("mode %d %s: now %s, open %s, hidden %s -> %s", n, want, tostring(m), o and (o.visible and "seen" or "behind") or "-",
+			h and (h.visible and "seen" or "behind") or "-", ok and "ok" or "WRONG")
+		res[#res + 1] = ok
+	end
+	press_key(DIK_keys.DIK_J)
+	wait(600)
+	trace("mark modes_off t=%d active %s", now(), tostring(level.vision_active()))
+	release(ids)
+	st.mode_ids = nil
+	for _, ok in ipairs(res) do
+		if not ok then
+			return false
+		end
+	end
+	return not level.vision_active()
+end
+
 -- the card's threat word for a threat (the engine's steps: portal_mod_vision.cpp threat_word)
 local function threat_step(th)
 	return th >= 0.86 and "CRITICAL" or th >= 0.62 and "HIGH" or th >= 0.38 and "MEDIUM" or th >= 0.16 and "LOW"
@@ -746,6 +898,10 @@ local function run()
 	local part = (portal_mod.setting("autotest") or ""):match(":(.+)$")
 	trace("part %s, E76 %s, info %s", tostring(part), tostring(level.vision_info ~= nil), level.vision_info and level.vision_info() or "-")
 	local res = {}
+	-- every part but the modes' is the filmed look: the analysis mode (the whole HUD)
+	if part ~= "modes" and pm_vision.set_mode then
+		pm_vision.set_mode("analysis")
+	end
 	if not part or part == "mods" then
 		res[#res + 1] = "mods " .. (mods_row() and "PASS" or "FAIL")
 	end
@@ -759,6 +915,9 @@ local function run()
 			res[#res + 1] = "replay " .. (replay_part() and "PASS" or "FAIL")
 		end
 		release(st.fight_ids or {})
+	end
+	if part == "modes" then
+		res[#res + 1] = "modes " .. (modes_part() and "PASS" or "FAIL")
 	end
 	if part == "threat" then
 		res[#res + 1] = "threat " .. (threat_part() and "PASS" or "FAIL")

@@ -6,10 +6,51 @@
 --                         locked, primary, x, y (its box's middle on the screen, 0..1). Works anywhere, a coroutine too
 --                         (level.vision_targets() returns nil inside one: luabind puts its table on the main thread).
 --   pm_vision.on(on), pm_vision.toggle(), pm_vision.active()   the J key's state
+--   pm_vision.mode(), pm_vision.set_mode(id), pm_vision.modes()   the mode (Shift+J steps through them; a scene picks
+--                         one per shot): "tactic" (play: thin brackets on enemies by threat, a compact card under the
+--                         crosshair), "analysis" (the whole HUD, as filmed), "walls" (the living within 60 m through
+--                         walls too), "heat" (the world dimmed, bodies glowing, no text); the looks: pm_vision.ltx
+--   pm_vision.update()    portal_mod.on_update calls it each frame (E70's targets: one set of brackets)
 --   pm_vision.available()   an engine with E76 and My Mods' switch on
 
 local BOOL = { hostile = true, aiming = true, visible = true, monster = true, ghost = true, locked = true, primary = true, down = true }
 local NUM = { id = true, num = true, health = true, dist = true, threat = true, x = true, y = true }
+
+function mode()
+	return level.vision_mode and level.vision_mode() or nil
+end
+
+function set_mode(id)
+	return level.vision_set_mode ~= nil and level.vision_set_mode(id)
+end
+
+function modes()
+	local out = {}
+	if level.vision_modes then
+		for id in string.gmatch(level.vision_modes(), "[^,]+") do
+			out[#out + 1] = id
+		end
+	end
+	return out
+end
+
+-- E70's split targeting draws brackets of its own round its two targets while two guns are out: the light modes leave
+-- theirs off those two (one set on the screen)
+local skip_a, skip_b = -1, -1
+function update()
+	if not level.vision_skip then
+		return
+	end
+	local a, b = -1, -1
+	if pm_dual_aim and pm_dual_aim.is_active and pm_dual_aim.is_active() then
+		a = pm_dual_aim.right_target() or -1
+		b = pm_dual_aim.left_target() or -1
+	end
+	if a ~= skip_a or b ~= skip_b then
+		level.vision_skip(a, b)
+		skip_a, skip_b = a, b
+	end
+end
 
 function available()
 	return level.vision_on ~= nil and (not level.vision_switched or level.vision_switched())

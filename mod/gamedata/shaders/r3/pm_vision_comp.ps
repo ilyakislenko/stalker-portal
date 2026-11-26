@@ -12,6 +12,7 @@ uniform float4 pm_v0; // time (s), fade, glitch, seed
 uniform float4 pm_v1; // heat, scan lines, grain, chromatic aberration
 uniform float4 pm_v2; // vignette, glow, hud only, hit
 uniform float4 pm_v3; // tint (the tritone's mix), heat range (m), no hud, -
+uniform float4 pm_v4; // walls (the silhouettes through walls), dim (the world under the heat), -, -
 
 float hash12(float2 p)
 {
@@ -66,7 +67,10 @@ float4 main(p_screen I) : SV_Target
     // the red grade; the shadows lifted first, the AE comp's source was a brighter take than a live frame
     const float lum = dot(img, float3(0.299, 0.587, 0.114));
     const float lift = saturate(pow(max(lum, 0.0), 0.72) * 1.12);
-    float3 col = lerp(img * 1.25, tritone(lift), pm_v3.x);
+    // (the lift goes with the grade: the light modes' faint red does not brighten the picture)
+    float3 col = lerp(img * lerp(1.0, 1.25, saturate(pm_v3.x / 0.66)), tritone(lift), pm_v3.x);
+    // the heat mode: the world dimmed under the bodies' glow
+    col = lerp(col, col * 0.16, pm_v4.y);
 
     // heat: what the G-buffer saw is depth-tested already - a wall in front of a man hides his heat too
     const float4 hb = s_heat.Load(int3(px, 0));
@@ -88,6 +92,19 @@ float4 main(p_screen I) : SV_Target
     }
     // the heat's bloom round a body
     col += heat_ramp(glw.a * 0.55) * glw.a * 0.42 * pm_v1.x;
+
+    // the walls mode: a body where none is seen (hidden behind something) - its outline and a hatched fill, fainter far
+    if (pm_v4.x > 0.0 && hb.z > 0.001 && hot <= 0.002)
+    {
+        const int e = max(1, (int)round(2.0 * screen_res.y / 1080.0));
+        const float n0 = s_heat.Load(int3(px + float2(e, 0), 0)).z, n1 = s_heat.Load(int3(px - float2(e, 0), 0)).z;
+        const float n2 = s_heat.Load(int3(px + float2(0, e), 0)).z, n3 = s_heat.Load(int3(px - float2(0, e), 0)).z;
+        const float edge = (n0 < 0.001 || n1 < 0.001 || n2 < 0.001 || n3 < 0.001) ? 1.0 : 0.0;
+        const float hatch = step(0.55, frac((px.x + px.y) / (7.0 * screen_res.y / 1080.0)));
+        const float3 wc = heat_ramp(0.30 + 0.45 * hb.z);
+        const float wa = pm_v4.x * lerp(0.45, 1.0, hb.z) * (edge > 0.5 ? 0.95 : 0.30 * hatch);
+        col = lerp(col, wc, wa);
+    }
 
     // scan lines (S_ScanLines x2.5: every 7.5 px at 1080p, thin and dark, wide enough to live through a video's
     // compression) and a slow sweep down the frame
