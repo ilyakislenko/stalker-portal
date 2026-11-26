@@ -295,6 +295,30 @@ local function save_part(bands, first)
 	return "FAIL no load"
 end
 
+-- (E74b) he walks after the rise: at no health the engine made him a ragdoll and destroyed his capsule (in_UpdateCL),
+-- stood up he had none - stuck where he fell, his position stale (takes reboot_dual_01/02); two seconds forward
+local function walks()
+	if not level.bot_move then
+		trace("walk after the rise: no level.bot_move in this engine - not checked")
+		return true
+	end
+	wait(500)
+	local p0, c0 = vector():set(db.actor:position()), vector():set(device().cam_pos)
+	local t = time_global() + 2000
+	while time_global() < t do
+		level.bot_move(1, 0, false, false, false)
+		coroutine.yield()
+	end
+	level.bot_move(0, 0, false, false, false)
+	wait(400)
+	local p, c = db.actor:position(), device().cam_pos
+	local d, dc, eye = p:distance_to(p0), c:distance_to(c0), c.y - p.y
+	local ok = d > 1 and dc > 1 and eye > 1.3 and eye < 1.8
+	trace("walk after the rise: the body %.2f m, the camera %.2f m, the eye %.2f m over the feet - %s", d, dc, eye,
+		ok and "walks" or "STUCK")
+	return ok
+end
+
 local function down_part(lv, vp)
 	local bands, err = the_fight(lv, vp)
 	if not bands then
@@ -319,8 +343,9 @@ local function down_part(lv, vp)
 		order, r.low, r.shots, tostring(r.kneel), r.kneel_d or -1, r.max_t, r.total, tostring(r.alive), hp, ch0, r.charges)
 	wait(4000) -- the bandits see him up
 	trace("after: %s; bandit 1 enemy %s", level.pm_reboot_info(), k:alive() and k:best_enemy() and k:best_enemy():name() or "none")
+	local walked = walks()
 	local pass = order == "1,2,3,4" and r.low < 0.6 and r.shots == 0 and r.kneel and (r.kneel_d or 99) < 2.5 and r.alive and hp > 0.3
-		and hp < 0.75 and r.charges == ch0 - 1
+		and hp < 0.75 and r.charges == ch0 - 1 and walked
 	if st.part == "all" then -- and down again, saved and loaded in the middle of it (one game start for both)
 		level.pm_reboot_set_charges(1, 0)
 		local k2 = k:alive() and k or nil
@@ -363,7 +388,9 @@ local function after_load()
 	local r = watch(bands, true)
 	trace("save: up after the load: phases %s, alive %s, health %.2f, charges %d (saved %d), the time went on from %.2f (saved %.2f)",
 		table.concat(r.order, ","), tostring(r.alive), r.health, r.charges, ch_saved, I.t, t_saved)
-	local pass = t_ok and r.alive and r.health > 0.3 and r.charges == ch_saved
+	wait(1500)
+	local walked = walks()
+	local pass = t_ok and r.alive and r.health > 0.3 and r.charges == ch_saved and walked
 	local first = xr_logic.pstor_retrieve(db.actor, "pm_rbt_first", "")
 	return (first ~= "" and first .. "; " or "") .. (pass and "PASS save" or "FAIL save")
 end

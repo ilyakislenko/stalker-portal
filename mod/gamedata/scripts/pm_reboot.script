@@ -1048,6 +1048,32 @@ local function persist(I, now)
 end
 
 ------------------------------------------------------------------------------------------------------------ every frame
+-- (bot API) the eye's height over the ground straight under the camera (the level's geometry, 6 m down), or nil: what
+-- the view shows. A measure from the actor's feet reads high where he lies with his head up a slope
+function eye_over_ground()
+	local c = device().cam_pos
+	local rq = level.ray_query(vector():set(c.x, c.y + 0.05, c.z), vector():set(0, -1, 0), 6, rq_target.rqtStatic, db.actor)
+	return rq.result and rq.range - 0.05 or nil
+end
+
+-- (dev) the eye: over the ground under the camera, over the body's feet, over the AI map under the body, the head bone
+-- over the feet; with pos0, the body's way since
+function eye_diag(pos0)
+	local a = db.actor
+	local p, c = a:position(), device().cam_pos
+	local g = eye_over_ground()
+	local lv = level.vertex_id(p)
+	local ai = lv and lv < 4294967295 and level.vertex_position(lv).y or p.y
+	local ok, head = pcall(function() return a:bone_position("bip01_head").y end)
+	local s = string.format("over the ground under it %s, over the feet %.2f, over the AI map %.2f, head over the feet %s",
+		g and string.format("%.2f", g) or "none", c.y - p.y, c.y - ai,
+		ok and head and string.format("%.2f", head - p.y) or "?")
+	if pos0 then
+		s = s .. string.format("; the body moved %.2f m (%.2f down)", p:distance_to(pos0), pos0.y - p.y)
+	end
+	return s
+end
+
 local function step(now)
 	local I = info()
 	if not restored then
@@ -1081,6 +1107,13 @@ local function step(now)
 			pick_looters(I)
 		end
 		looters_update(I, now)
+		if portal_mod.setting("dev") and now - (R.diag_t or 0) > 1000 then
+			-- (dev) the eye over the ground under it, over the feet and the AI map, and the body's way since he fell (none:
+			-- the capsule stays where he fell - E74b; as a ragdoll it slid 1.6 m down the slope, reboot_dual_01/02)
+			R.diag_t = now
+			R.pos0 = R.pos0 or vector():set(db.actor:position())
+			trace("eye t=%.2f ph=%d: %s", R.t, I.phase, eye_diag(R.pos0))
+		end
 		if R.hid and level.game_indicators_shown and level.game_indicators_shown() then
 			level.hide_indicators() -- (something showed them back)
 		end
@@ -1091,6 +1124,10 @@ local function step(now)
 			over(now)
 		end
 		hud_update(I, now)
+		if portal_mod.setting("dev") and now - (R.diag_t or 0) > 500 then
+			R.diag_t = now
+			trace("eye %.1f s after the rise: %s", (now - R.over_at) / 1000, eye_diag(R.pos0))
+		end
 		if now - R.over_at > 2600 then
 			hud_close(R.hud)
 			R = nil
@@ -1178,6 +1215,9 @@ function trigger(killer, force)
 		id = killer
 	elseif killer then
 		id = killer:id()
+	end
+	if portal_mod.setting("dev") and db.actor then
+		trace("trigger: eye %s", eye_diag())
 	end
 	return level.pm_reboot_trigger(id, force == true)
 end

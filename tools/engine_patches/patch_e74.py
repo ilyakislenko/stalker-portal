@@ -13,6 +13,9 @@ limited, one charge that comes back after some minutes, otherwise a real death; 
   - xrGame/ui/UIMMShniaga.cpp: the main menu of a rebooting actor is the living one's (Save, Return to game).
   - xrGame/script_game_object_use.cpp: db.actor:alive() is true for a rebooting actor (the scripts' menus: Esc
     returns to the game, the save dialog).
+  - xrGame/CharacterPhysicsSupport.cpp: no ragdoll for the rebooting actor - in_UpdateCL turns an entity with no
+    health into one and destroys its capsule, in_Hit does it on a killing hit, SpawnInitPhysics for one spawning dead
+    (a save made mid-reboot): stood up with no capsule he was stuck where he fell (E74b).
   - xrGame/level_script.cpp: CLevel::script_register calls portal_mod_reboot::script_register.
   - xrGame/xrGame.vcxproj: the new file.
 python -I tools/engine_patches/patch_e74.py
@@ -98,6 +101,18 @@ def main():
         ('#include "stdafx.h"\n', "after", INC),
         ("    return (!!entity->g_Alive());\n", "replace",
          "    return (!!entity->g_Alive() || portal_mod_reboot::script_alive(entity)); // portal-mod E74: rebooting = alive to scripts\n"),
+    ])
+    patch(r"xrGame\CharacterPhysicsSupport.cpp", [
+        ('#include "stdafx.h"\n', "after", INC),
+        ("    else if (!m_EntityAlife.g_Alive() && !m_EntityAlife.use_simplified_visual())\n", "replace",
+         "    else if (!m_EntityAlife.g_Alive() && !m_EntityAlife.use_simplified_visual() &&\n"
+         "             !portal_mod_reboot::keeps_capsule(&m_EntityAlife)) // portal-mod E74: no ragdoll while he reboots\n"),
+        ("void CCharacterPhysicsSupport::in_Hit(SHit& H, bool is_killing)\n{\n", "after",
+         "    if (portal_mod_reboot::keeps_capsule(&m_EntityAlife)) // portal-mod E74: a hit on the rebooting body neither kills nor ragdolls it\n"
+         "        return;\n"),
+        ("    // if(!m_physics_skeleton)CreateSkeleton(m_physics_skeleton);\n\n    if (m_EntityAlife.g_Alive())\n", "replace",
+         "    // if(!m_physics_skeleton)CreateSkeleton(m_physics_skeleton);\n\n"
+         "    if (m_EntityAlife.g_Alive() || portal_mod_reboot::spawns_down(&m_EntityAlife)) // portal-mod E74: loaded mid-reboot - his capsule\n"),
     ])
     patch(r"xrGame\level_script.cpp", [
         ('#include "stdafx.h"\n', "after", INC),
