@@ -172,6 +172,7 @@ function on_update(delta)
 	pm_reinforce.update() -- E73: attacked camps radio for help, the squads and the Mi-24 they send
 	pm_wounds.update() -- E71: NPC wounds by body part - the limp, the crawl, the dropped weapon, surrender, calls for help
 	pm_reboot.update() -- E74: the T-800's reboot instead of the death - the boot HUD, the sounds, the enemies at the body
+	pm_vision.update() -- E76: a scene's hooks on the vision's events, one set of brackets with E70's split targeting
 	issue_kit()
 	local scenario = setting("autotest")
 	if scenario then
@@ -182,6 +183,7 @@ end
 -- The engine's replay (E53) calls this every frame while a replay is open. The scheduler stands then (no on_update),
 -- so a lab scenario drives its cameras from here: its module's replay_update(dt), dt in real seconds.
 function on_replay_frame(dt)
+	pm_vision.update() -- E76: a scene's hooks on the vision's events in a replay too
 	local scenario = setting("autotest")
 	if scenario then
 		local m = _G[SCENARIOS[scenario] or SCENARIOS[scenario:match("^[^:]+")] or "pm_test"]

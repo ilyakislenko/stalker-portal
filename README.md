@@ -74,7 +74,10 @@ Portal 2's mechanics into the Zone.
   glow, grain, glitches on hits and locks; people and mutants glowing by body heat (only what is in sight - no
   wallhack; an invisible bloodsucker shows as a heat shape); brackets springing onto every creature in sight and
   following its bones, the priority target's card typed out with the game's own data (name, faction, rank, weapon,
-  health, distance, threat), a lock on the one under the crosshair, a kill stamp, data streams at the edges.
+  health, distance, threat), a lock on the one under the crosshair, a kill stamp, data streams at the edges. The
+  threat is what can hurt the T-800 by its armour's rules (an RPG man far over a bandit with a PM), with the reason on
+  the card. Shift+J steps through its modes: ТАКТИКА for play (thin brackets on enemies, a compact card), АНАЛИЗ (the
+  whole HUD), СКВОЗЬ СТЕНЫ (the living through walls), ТЕПЛО; scenes put up their own cards, plates and log lines.
 - **Breakable lights** (engine patch E75): a round through a lamp kills it on any level - the Bar's hanging and wall
   lamps, street lamps, the lights put into the level's own fixtures: a last flash, glass flying, sparks with an
   electric pop, and the room goes dark lamp by lamp; it stays broken in the saved game. A round into a stalker's lit
@@ -740,7 +743,19 @@ scene camera would show it).
 
 **J** turns on the T-800's own vision, in the game and in a replay (E53) from any of its cameras; J again turns it off.
 It is drawn by the renderer itself, after the frame's own grade and before it goes out: no overlay, no After Effects.
-While it is up the game's own HUD (minimap, bars, news, crosshair) is put away, as in the AE takes, and comes back after.
+
+**Modes** - **Shift+J** steps to the next one (its name shows for a moment), J keeps the last:
+
+| Mode | What is on the screen |
+|---|---|
+| ТАКТИКА (the default, for play) | a faint red, nothing else of the grade; thin brackets only on enemies in sight, coloured by threat, with the distance; a compact card (threat and its reason, name, weapon) for the one under the crosshair. The game's own HUD and crosshair stay. With E70's two guns out its two targets keep only E70's brackets |
+| АНАЛИЗ | the whole HUD below, as filmed |
+| СКВОЗЬ СТЕНЫ | as ТАКТИКА, and the living within 60 m through walls too: their silhouettes in heat, a dashed box - the one mode that shows what is out of sight |
+| ТЕПЛО | the world dimmed, bodies glowing by their own heat (only what is in sight), no text |
+
+Each mode's look and parts are `[pm_vision_mode_<id>]` in `pm_vision.ltx` (the order: `modes`, the first one: `mode`,
+a key of its own for the next one: `mode_key`). Below is АНАЛИЗ; while it is up the game's own HUD (minimap, bars,
+news, crosshair) is put away, as in the AE takes, and comes back after.
 
 - **The look** is the series' After Effects HUD's: the picture graded to a red tritone, scan lines (every 7.5 px at
   1080p, like the comp's S_ScanLines), a slow sweep bar, glow on the HUD and on what is hot, film grain, chromatic
@@ -753,8 +768,16 @@ While it is up the game's own HUD (minimap, bars, news, crosshair) is put away, 
 - **Targets**: every creature in sight within 120 m (rays from the eye to its head, chest and pelvis through the level)
   gets brackets round all its bones, following them as it moves, falls or crawls; they spring onto it from wide with an
   overshoot. Each has its number (Ц-01 ...), its distance and a health bar. The priority target - the locked one, else
-  the biggest threat (hostile, its weapon on the robot, armed, near) - gets a card typed out with the game's own data:
-  number and threat, name, faction and rank, weapon, health and distance. The one nearest the crosshair is locked after
+  the biggest threat - gets a card typed out with the game's own data: number and threat, the reason for it, name,
+  faction and rank, weapon, health and distance.
+- **Threat** is what can hurt this machine, by the T-800 armour's own rules (`pm_armor.script`'s lists, pushed into the
+  engine): explosives and the Gauss rifle are ВЫСОКАЯ, КРИТИЧЕСКАЯ when aimed at him within the weapon's range, grenades
+  in the pack a step up; bullets by how much the suit's wear lets through - a PM or a sawn-off НИЧТОЖНАЯ to НИЗКАЯ, an AK
+  or a sniper rifle НИЗКАЯ, a PKM or the M134 СРЕДНЯЯ at most; rank and faction only nudge it. Mutants by species (a
+  pseudogiant's blow high, the rest's bites at the melee factor, a controller's psi nothing), the wounded or given up
+  and not aiming near zero, neutrals НЕТ; with the armour off (My Mods) plain lethality. The card says why, from the
+  game's data: "9X18: НЕ ПРОБИВАЕТ БРОНЮ", "ОГ-7В: УГРОЗА КОРПУСУ", "БЛИЖНИЙ БОЙ: УРОН x0.15" (the species table and
+  the ammo names in `pm_vision.ltx`). The lock and the card go to the biggest threat. The one nearest the crosshair is locked after
   0.4 s: a reticle closes on its head and ЗАХВАТ blinks. A kill: the box goes solid, a cross, ЛИКВИДИРОВАН.
 - **The edges**: the mode (ОБЗОР / ЗАЧИСТКА / ЗАХВАТ ЦЕЛИ), power, servos and the count of hostiles and targets, a
   compass tape, a hex stream, a data column, the telemetry (azimuth, elevation, position, the clock), an event log typed
@@ -771,7 +794,8 @@ key it, over the plate in AE for Sapphire's glows - the brackets sit exactly on 
 the graded picture without the HUD, `vision_export(0)` both again.
 
 Scripts and the bot: `pm_vision.targets()` - a table, one entry per target in sight: `id`, `num`, `name`, `faction`,
-`rank`, `weapon`, `health` (0..1), `dist` (m), `threat` (0..1), `hostile`, `aiming` (its weapon on the robot),
+`rank`, `weapon`, `health` (0..1), `dist` (m), `threat` (0..1), `reason` (the card's line under the threat), `down`
+(wounded or given up), `hostile`, `aiming` (its weapon on the robot),
 `visible`, `monster`, `ghost`, `locked`, `primary`, `x`, `y` (its box's middle on the screen, 0..1); it works from a
 coroutine too (`level.vision_targets()` gives the same table but only outside one: luabind puts a table it returns on
 the main thread; `level.vision_targets_text()` is the raw list, a line per target, `key=value` by tabs).
@@ -779,7 +803,37 @@ the main thread; `level.vision_targets_text()` is the raw list, a line per targe
 on); in the engine: `level.vision_on(on)`, `level.vision_toggle()`, `level.vision_active()`, `level.vision_info()` (a
 line: the switch, on, the counts, the lock), `level.vision_tune(name, value)` (`tint`, `heat`, `scan_lines`, `grain`,
 `aberration`, `vignette`, `glow`, `range`, `glitch`), `level.vision_export(mode)`, `level.vision_reload()` (reads
-pm_vision.ltx again), `level.vision_switch(on)` (My Mods).
+pm_vision.ltx again), `level.vision_switch(on)` (My Mods). The modes: `pm_vision.mode()`, `pm_vision.set_mode(id)`
+(`tactic`, `analysis`, `walls`, `heat`), `pm_vision.modes()`; `level.vision_mode()`, `level.vision_set_mode(id)`;
+`vision_info()` has `mode=`; `vision_tune` changes the mode that is up.
+
+**A scene's own texts** (any mode; times in real seconds; a replay's scene re-issues them from its `replay_update` at
+its own moments - the world stands still there; secs 0: until cleared):
+
+| Call | |
+|---|---|
+| `pm_vision.card(id, lines, opts)` | his card's lines (a table or a string) under the number and threat; `opts.secs`, `opts.threat` (a word, or 0..1 for the vision's own word and colour), `opts.color` (`normal`, `hot`, `warm`: the threat line's), `opts.primary` (the card goes to him) |
+| `pm_vision.tag(id, text, opts)` | a word over his brackets (`opts.secs`) |
+| `pm_vision.say(text, opts)` | a line in the log; `opts.at = "center"`: a plate in the middle typed in, held `opts.secs` (2.5) and wiped; `opts.at` = a vector or a game object / id (`opts.bone`): the plate there with a mark |
+| `pm_vision.stamp(id, text)` | his kill stamp instead of ЛИКВИДИРОВАН |
+| `pm_vision.status(text, opts)` | the status line (the РЕЖИМ one), `opts.secs`; `status(nil)` gives it back |
+| `pm_vision.clear(id)` | his card, tag and stamp; `clear()`: everything a scene put up, its hooks too |
+| `pm_vision.on(event, fn)` | `acquire`, `lock`, `kill`, `lost`, `hit_actor`: `fn(e)` gets the target's data (`id`, `num`, `name`, `threat`, `dist`, `monster`, `default` - the vision's own line) and returns a log text, a card's lines (a table, with `secs`/`threat`/`color`/`primary`, `.log`, `.stamp`), `false` (nothing) or nil (the vision's own line); `on(event, nil)` gives it back |
+
+```lua
+-- the T-800 finds the man he came for
+pm_vision.status("ЗАДАЧА: НАЙТИ СВИДЕТЕЛЯ", { secs = 8 })
+pm_vision.card(witness:id(), { "ОБЪЕКТ: СВИДЕТЕЛЬ", "ПРИКАЗ: ЗАДЕРЖАТЬ" }, { threat = "ОСОБАЯ", color = "hot", primary = true })
+pm_vision.on("kill", function(e)
+	return { log = string.format("ЦЕЛЬ %d: ПРИКАЗ ВЫПОЛНЕН", e.num), stamp = "СПИСАН" }
+end)
+pm_vision.say("ВЫПОЛНИТЬ ПРИКАЗ", { at = "center", secs = 2.5 })
+-- ... and when the scene is over
+pm_vision.clear()
+```
+
+The texts are drawn in the HUD's font (cp1251; a script's own strings are that already, UTF-8 from elsewhere is turned
+into it): a character it has not is left out and logged once, never drawn as garbage.
 
 My Mods' **Machine Vision** switch turns it off in the engine (read from `mod_manager.ltx` when a level is made, set at
 a level's start and on Apply): J does nothing and an open vision fades out.
@@ -986,7 +1040,14 @@ held on each - the lock, the card - with single AK rounds until he falls (helped
 the third shooting at the robot; then a bloodsucker 14 m off going invisible as it attacks: its heat shape; PASS when
 a bandit went down and the ghost was read out as heat), `vision:fight`, `vision:ghost`, `vision:replay` (the fight
 recorded and played back from an orbiting camera with the vision on: PASS when the replay's puppets were read out),
-`vision:export` (the HUD layer alone over black, then the plate without it).
+`vision:export` (the HUD layer alone over black, then the plate without it), `vision:threat` (a lineup - a bandit
+novice with a PM, a bandit with a sawn-off close by, a soldier with an AK, a Monolith fighter with an RPG-7, a soldier
+master with an SVD far out, a blind dog - each locked in turn and its card logged: PASS when the RPG man's threat is
+far over the rest, the PM's НИЧТОЖНАЯ or НИЗКАЯ and the card on the RPG man), `vision:modes` (a bandit in the open and
+one behind a wall, each mode by its key: PASS when ТАКТИКА and АНАЛИЗ show only the one in sight and СКВОЗЬ СТЕНЫ the
+hidden one too), `vision:script` (a scene's texts on two bandits: a status line, its own card and a tag, a plate in
+the middle, one on a head, on("kill") turning the kill line and stamp into its own: PASS when each is up while it
+should be and gone after).
 `lights` (engine E75, any level at night - save `bar`, the hour set to 23: every light within 400 m logged; the densest
 cluster of lit lights with a spot among them outside the level's no-weapon zones (the Bar's 100 Rads hides the weapon);
 My Mods' Breakable Lights switched off and two AK rounds at the nearest lit bulb - PASS when it stays lit - then on
