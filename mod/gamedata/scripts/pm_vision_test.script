@@ -9,6 +9,12 @@
 --                   by itself) - the heat shape and the dashed box; the view held on it
 --   vision:replay   the fight recorded (E53), then played back from an orbiting camera with the vision on
 --   vision:export   the fight's last seconds as the HUD layer alone (level.vision_export(1)), then the plate (2)
+--   vision:threat   the threat the T-800's way (by pm_armor's rules): a lineup in sight - a bandit novice with a PM, a
+--                   bandit with a sawn-off close by, a soldier with an AK-74, a Monolith fighter with an RPG-7, a soldier
+--                   master with an SVD far out, a blind dog; their own guns taken away and these given. The view up
+--                   over their heads (no lock): the card goes to the biggest threat; then each locked in turn, its card
+--                   read out and logged. PASS: the RPG man's threat high and far over the rest, the PM's negligible or
+--                   low, the card on the RPG man. (Not in the plain "vision" chain.)
 -- Logs "VISIONTEST" lines and marks ("mark <name> t=<ms>") for the frames. The robot does not die here.
 
 local st = nil
@@ -57,6 +63,7 @@ local function wrap(a)
 	return a
 end
 
+-- (set_actor_direction first: it sets the camera's pitch to 0 - the view was level whatever was asked)
 local function look_at(p)
 	local d = vector():sub(p, device().cam_pos)
 	d:normalize()
@@ -72,10 +79,10 @@ end
 local function aim_at(p)
 	local want = vector():sub(p, device().cam_pos)
 	want:normalize()
+	db.actor:set_actor_direction(-want:getH())
 	local c = actor_camera(0)
 	c.yaw = -want:getH()
 	c.pitch = -want:getP()
-	db.actor:set_actor_direction(-want:getH())
 end
 
 -- a round of the robot's that the take cannot wait on: the bandit falls the way a burst would drop him (logged)
@@ -296,9 +303,9 @@ local function log_vision(tag)
 	trace("%s: %s", tag, level.vision_info())
 	local t = pm_vision.targets()
 	for _, e in ipairs(t) do
-		trace("  target %d #%d %s | %s | %s | %s | hp %.2f dist %.1f threat %.2f hostile %s aiming %s visible %s ghost %s locked %s primary %s at %.2f,%.2f",
+		trace("  target %d #%d %s | %s | %s | %s | hp %.2f dist %.1f threat %.2f hostile %s aiming %s visible %s ghost %s locked %s primary %s at %.2f,%.2f | %s",
 			e.id, e.num, e.name, e.faction, e.rank, e.weapon, e.health, e.dist, e.threat, tostring(e.hostile), tostring(e.aiming),
-			tostring(e.visible), tostring(e.ghost), tostring(e.locked), tostring(e.primary), e.x, e.y)
+			tostring(e.visible), tostring(e.ghost), tostring(e.locked), tostring(e.primary), e.x, e.y, e.reason or "")
 	end
 end
 
@@ -479,6 +486,171 @@ local function ghost()
 	return saw
 end
 
+-- the card's threat word for a threat (the engine's steps: portal_mod_vision.cpp threat_word)
+local function threat_step(th)
+	return th >= 0.86 and "CRITICAL" or th >= 0.62 and "HIGH" or th >= 0.38 and "MEDIUM" or th >= 0.16 and "LOW"
+		or th >= 0.03 and "NEGLIGIBLE" or "NONE"
+end
+
+-- a man's own guns, ammo and grenades taken away (released), these given instead
+local function rearm(id, items)
+	local o = level.object_by_id(id)
+	if not o then
+		return false
+	end
+	local out = {}
+	o:iterate_inventory(function(_, item)
+		local s = item:section()
+		if s:find("^wpn_") or s:find("^ammo_") or s:find("^grenade_") then
+			out[#out + 1] = item:id()
+		end
+	end, o)
+	release(out)
+	for _, it in ipairs(items) do
+		alife():create(it, o:position(), o:level_vertex_id(), o:game_vertex_id(), id)
+	end
+	return wait_for(function() return o:object(items[1]) ~= nil end, 4000)
+end
+
+local LINEUP = {
+	{ tag = "pm", sec = "esc_bandit_respawn_1", at = { -24, 12 }, items = { "wpn_pm", "ammo_9x18_fmj", "ammo_9x18_fmj" } },
+	{ tag = "sawnoff", sec = "esc_bandit_respawn_1", at = { -9, 6 }, items = { "wpn_bm16", "ammo_12x70_buck", "ammo_12x70_buck" } },
+	{ tag = "ak", sec = "esc_soldier_respawn_1", at = { 7, 15 }, items = { "wpn_ak74", "ammo_5.45x39_fmj", "ammo_5.45x39_fmj" } },
+	{ tag = "rpg", sec = "pri_monolith_respawn_1", at = { 21, 20 }, items = { "wpn_rpg7", "ammo_og-7b", "ammo_og-7b" } },
+	{ tag = "svd", sec = "rad_soldier_master", at = { -2, 34 }, items = { "wpn_svd", "ammo_7.62x54_7h1", "ammo_7.62x54_7h1" } },
+	{ tag = "dog", sec = "dog_normal", at = { 13, 9 }, monster = true },
+}
+
+local function threat_part()
+	local a = db.actor
+	local layout = {}
+	for i, l in ipairs(LINEUP) do
+		layout[i] = l.at
+	end
+	local spot, fwd, pts = find_spot(layout)
+	if not spot then
+		layout[5] = { -2, 26 }
+		spot, fwd, pts = find_spot(layout)
+	end
+	if not spot then
+		trace("threat: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	-- the view over their heads (18 degrees up): all in sight, none within the lock's radius
+	local over = vector():set(spot):add(vector():set(fwd):mul(20)):add(v3(0, EYE + 6.5, 0))
+	look_at(over)
+	wait(1500)
+	local ids, men = {}, {}
+	for i, l in ipairs(LINEUP) do
+		ids[i] = spawn(l.sec, pts[i])
+		if not ids[i] then
+			trace("threat: %s not spawned", l.tag)
+			return false
+		end
+	end
+	if not online(ids, 9000) then
+		trace("threat: the lineup not online")
+		release(ids)
+		return false
+	end
+	st.threat_ids = ids
+	for i, l in ipairs(LINEUP) do
+		local o = level.object_by_id(ids[i])
+		if l.monster then
+			pcall(function() o:script(true, "pm_vision_test") end) -- stands where it was put (a mutant is hostile by itself)
+		else
+			trace("threat: %s %s rearmed %s", l.tag, l.sec, tostring(rearm(ids[i], l.items)))
+			men[#men + 1] = ids[i]
+		end
+	end
+	wait(600)
+	for _, id in ipairs(men) do
+		hold(id)
+	end
+	hostile(men)
+	wait(800)
+	if not vision_on() then
+		trace("threat: the vision is not on")
+		release(ids)
+		return false
+	end
+	local tick = every_second("threat")
+	local function stay(ms)
+		wait_for(function()
+			aim_at(over)
+			tick()
+			return false
+		end, ms)
+	end
+	stay(2600) -- the boot
+	trace("mark lineup t=%d", now())
+	stay(3500)
+	-- the card with no lock: the biggest threat
+	local by_id, primary = {}, nil
+	for _, e in ipairs(pm_vision.targets()) do
+		by_id[e.id] = e
+		if e.primary then
+			primary = e.id
+		end
+	end
+	log_vision("lineup")
+	local th = {}
+	for i, l in ipairs(LINEUP) do
+		local e = by_id[ids[i]]
+		th[l.tag] = e and e.threat or -1
+		trace("lineup %s: %s threat %.2f %s | %s%s", l.tag, e and "seen" or "NOT SEEN", e and e.threat or -1, e and threat_step(e.threat) or "-",
+			e and e.reason or "", primary == ids[i] and " | CARD" or "")
+	end
+	-- each locked in turn, its card read out
+	for i, l in ipairs(LINEUP) do
+		local id = ids[i]
+		local function point()
+			local o = level.object_by_id(id)
+			if l.monster and o then
+				return vector():set(o:position()):add(v3(0, 0.5, 0))
+			end
+			return chest(id)
+		end
+		local p = point()
+		if p then
+			turn_to(p, 500, tick)
+			trace("mark card_%s t=%d", l.tag, now())
+			wait_for(function()
+				local q = point()
+				if q then aim_at(q) end
+				tick()
+				return false
+			end, 2200)
+			local e = nil
+			for _, t in ipairs(pm_vision.targets()) do
+				if t.id == id then
+					e = t
+				end
+			end
+			trace("card %s: locked %s primary %s threat %.2f %s | %s | %s | %s", l.tag, tostring(e and e.locked), tostring(e and e.primary),
+				e and e.threat or -1, e and threat_step(e.threat) or "-", e and e.reason or "", e and e.name or "", e and e.weapon or "")
+		end
+	end
+	turn_to(over, 700, tick)
+	stay(1500)
+	log_vision("threat end")
+	release(ids)
+	st.threat_ids = nil
+	local rest = -1
+	for _, l in ipairs(LINEUP) do
+		if l.tag ~= "rpg" then
+			rest = math.max(rest, th[l.tag])
+		end
+	end
+	local ok_rpg = th.rpg >= 0.62 and th.rpg - rest >= 0.25
+	local ok_pm = th.pm >= 0.03 and th.pm < 0.38
+	local ok_card = primary == ids[4]
+	trace("threat verdict: rpg %.2f over the rest's best %.2f %s, pm %.2f %s, card on the rpg man %s", th.rpg, rest, tostring(ok_rpg), th.pm,
+		threat_step(th.pm), tostring(ok_card))
+	return ok_rpg and ok_pm and ok_card
+end
+
 -- the recorded fight from an orbiting camera with the vision on
 local function replay_part()
 	if not st.take or not level.replay_open then
@@ -587,6 +759,9 @@ local function run()
 			res[#res + 1] = "replay " .. (replay_part() and "PASS" or "FAIL")
 		end
 		release(st.fight_ids or {})
+	end
+	if part == "threat" then
+		res[#res + 1] = "threat " .. (threat_part() and "PASS" or "FAIL")
 	end
 	if not part or part == "ghost" then
 		if level.vision_active and level.vision_active() then

@@ -194,12 +194,27 @@ local function weight_cfg()
 	return ini:r_float("actor", "max_item_mass"), ini:r_float("actor_condition", "max_walk_weight")
 end
 
+-- E76's machine vision grades a threat by the armour's rules (rules() below): handed to the engine when they change
+-- (the switch on Apply) and on each level - the engine never calls in here (its vision runs in the render)
+local rules_pushed = nil
+local function push_rules()
+	if not level.vision_armor_rules then
+		return
+	end
+	local r = rules()
+	if r ~= rules_pushed then
+		level.vision_armor_rules(r)
+		rules_pushed = r
+	end
+end
+
 function update()
 	local a = db.actor
 	if not a or time_global() < weight_next then
 		return
 	end
 	weight_next = time_global() + 500
+	push_rules()
 	local want = not mod_manager or mod_manager.enabled("t800_armor")
 	if want ~= weight_on then
 		local m, w = NO_LIMIT, NO_LIMIT
@@ -215,4 +230,13 @@ end
 
 function reset()
 	weight_on, weight_next = nil, 0
+	rules_pushed = nil
+end
+
+-- The armour's rules as one line for the engine (push_rules above): E76's machine vision grades a threat by them (what
+-- can hurt this machine) - the same lists and factors, not a copy. "on=1;full=gauss,...;strong=gigant;k_bullet=...;..."
+function rules()
+	local on = not mod_manager or mod_manager.enabled("t800_armor")
+	return string.format("on=%d;full=%s;strong=%s;k_bullet=%g;k_suit=%g;k_melee=%g", on and 1 or 0,
+		table.concat(FULL_WEAPONS, ","), table.concat(STRONG, ","), K_BULLET, K_SUIT, K_MELEE)
 end

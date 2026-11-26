@@ -1,12 +1,14 @@
 -- The T-800's machine vision (engine E76, xrGame/portal_mod_vision.cpp) for scripts and the bot.
 --   pm_vision.targets()   a table, one entry per target in sight: id, num, name, faction, rank, weapon, health (0..1),
---                         dist (m), threat (0..1), hostile, aiming (its weapon on the robot), visible, monster, ghost,
+--                         dist (m), threat (0..1: what can hurt the T-800, by pm_armor's rules), reason (the card's line
+--                         under the threat, e.g. "9X18: NE PROBIVAET BRONYU" in Russian), down (wounded or given up),
+--                         hostile, aiming (its weapon on the robot), visible, monster, ghost,
 --                         locked, primary, x, y (its box's middle on the screen, 0..1). Works anywhere, a coroutine too
 --                         (level.vision_targets() returns nil inside one: luabind puts its table on the main thread).
 --   pm_vision.on(on), pm_vision.toggle(), pm_vision.active()   the J key's state
 --   pm_vision.available()   an engine with E76 and My Mods' switch on
 
-local BOOL = { hostile = true, aiming = true, visible = true, monster = true, ghost = true, locked = true, primary = true }
+local BOOL = { hostile = true, aiming = true, visible = true, monster = true, ghost = true, locked = true, primary = true, down = true }
 local NUM = { id = true, num = true, health = true, dist = true, threat = true, x = true, y = true }
 
 function available()

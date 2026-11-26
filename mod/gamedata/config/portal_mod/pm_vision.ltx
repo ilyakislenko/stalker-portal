@@ -33,10 +33,22 @@ mode_scan     = "РЕЖИМ: ОБЗОР"
 mode_lock     = "РЕЖИМ: ЗАХВАТ ЦЕЛИ"
 mode_threat   = "РЕЖИМ: ЗАЧИСТКА"
 threat        = УГРОЗА
+threat_crit   = КРИТИЧЕСКАЯ
 threat_high   = ВЫСОКАЯ
 threat_mid    = СРЕДНЯЯ
 threat_low    = НИЗКАЯ
+threat_min    = НИЧТОЖНАЯ
 threat_none   = НЕТ
+; the card's reason under the threat (the machine's logic, from pm_armor's rules and the weapon's own data)
+r_no_pierce   = "НЕ ПРОБИВАЕТ БРОНЮ"
+r_hull        = "УГРОЗА КОРПУСУ"
+r_armor_off   = "БРОНЯ ОТКЛЮЧЕНА"
+r_not_hostile = "ВРАЖДЕБНОСТИ НЕТ"
+r_down        = "ВНЕ БОЯ"
+r_melee       = "БЛИЖНИЙ БОЙ: УРОН"
+r_unarmed     = "БЕЗ ОРУЖИЯ: УРОН"
+r_full_blow   = "УДАР: ПОЛНЫЙ УРОН КОРПУСУ"
+r_psi         = "ПСИ: НЕ ДЕЙСТВУЕТ"
 lock          = ЗАХВАТ
 stamp_kill    = ЛИКВИДИРОВАН
 weapon        = ОРУЖИЕ
@@ -99,6 +111,55 @@ monolith = МОНОЛИТ
 zombied  = ЗОМБИРОВАННЫЙ
 trader   = ТОРГОВЕЦ
 arena_enemy = "БОЕЦ АРЕНЫ"
+
+; ammo and grenades as the card's reason names them (others: the game's inv_name_short)
+[pm_vision_ammo]
+ammo_9x18_fmj      = 9X18
+ammo_9x18_pmm      = 9X18
+ammo_9x19_fmj      = 9X19
+ammo_9x19_pbp      = 9X19
+ammo_11.43x23_fmj  = .45ACP
+ammo_11.43x23_hydro = .45ACP
+ammo_5.45x39_fmj   = 5.45X39
+ammo_5.45x39_ap    = 5.45X39
+ammo_5.56x45_ss190 = 5.56X45
+ammo_5.56x45_ap    = 5.56X45
+ammo_7.62x54_7h1   = 7.62X54
+ammo_7.62x54_ap    = 7.62X54
+ammo_7.62x54_7h14  = 7.62X54
+ammo_9x39_pab9     = 9X39
+ammo_9x39_sp5      = 9X39
+ammo_9x39_ap       = 9X39
+ammo_12x70_buck    = "12/70 КАРТЕЧЬ"
+ammo_12x76_zhekan  = "12/76 ЖАКАН"
+ammo_12x76_dart    = "12/76 ДРОТИК"
+ammo_m134          = 7.62X51
+ammo_og-7b         = ОГ-7В
+ammo_vog-25        = ВОГ-25
+ammo_vog-25p       = ВОГ-25П
+ammo_m209          = M209
+ammo_gauss         = "ГАУСС-ЗАРЯД"
+grenade_f1         = Ф-1
+grenade_rgd5       = РГД-5
+
+; a mutant's threat by a piece of its section's name (the longest match wins): with the T-800's armour on, off, and
+; the card's reason (r_melee: its blows at pm_armor's K_MELEE). The pseudogiant is pm_armor's STRONG: full damage.
+[pm_vision_threat_species]
+chimera      = 0.40,0.76,r_melee
+bloodsucker  = 0.24,0.56,r_melee
+burer        = 0.22,0.50,r_melee
+controller   = 0.06,0.40,r_psi
+poltergeist  = 0.14,0.40,r_melee
+snork        = 0.12,0.40,r_melee
+boar         = 0.10,0.36,r_melee
+pseudodog    = 0.08,0.34,r_melee
+dog          = 0.06,0.30,r_melee
+flesh        = 0.06,0.28,r_melee
+zombie       = 0.05,0.25,r_melee
+fracture     = 0.12,0.40,r_melee
+cat          = 0.05,0.20,r_melee
+rat          = 0.03,0.12,r_melee
+tushkano     = 0.03,0.12,r_melee
 
 ; mutants by a piece of their section's name (the longest match wins)
 [pm_vision_species]
