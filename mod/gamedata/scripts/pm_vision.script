@@ -5,13 +5,32 @@
 --                         hostile, aiming (its weapon on the robot), visible, monster, ghost,
 --                         locked, primary, x, y (its box's middle on the screen, 0..1). Works anywhere, a coroutine too
 --                         (level.vision_targets() returns nil inside one: luabind puts its table on the main thread).
---   pm_vision.on(on), pm_vision.toggle(), pm_vision.active()   the J key's state
+--   pm_vision.on(on), pm_vision.toggle(), pm_vision.active()   the J key's state (on(true / false))
 --   pm_vision.mode(), pm_vision.set_mode(id), pm_vision.modes()   the mode (Shift+J steps through them; a scene picks
 --                         one per shot): "tactic" (play: thin brackets on enemies by threat, a compact card under the
 --                         crosshair), "analysis" (the whole HUD, as filmed), "walls" (the living within 60 m through
 --                         walls too), "heat" (the world dimmed, bodies glowing, no text); the looks: pm_vision.ltx
 --   pm_vision.update()    portal_mod.on_update calls it each frame (E70's targets: one set of brackets)
 --   pm_vision.available()   an engine with E76 and My Mods' switch on
+--
+-- A scene's own texts (in every mode; the times are real seconds, a replay's too - the world stands still there, so a
+-- replay's scene re-issues them from its replay_update at its own moments; secs 0 or none: until cleared):
+--   pm_vision.card(id, lines, opts)   the card of the target id: lines (a table or one string) under its number and the
+--                         threat; opts.secs, opts.threat (a word, or 0..1 for the vision's own word and colour),
+--                         opts.color ("normal" | "hot" | "warm": the threat line's), opts.primary (the card goes to him)
+--   pm_vision.tag(id, text, opts)     a word over his brackets (opts.secs)
+--   pm_vision.say(text, opts)         a line in the log; opts.at = "center": a plate in the middle typed in, held opts.secs
+--                         (2.5) and wiped; opts.at = a vector (a world point) or a game object / an id (opts.bone: the
+--                         bone, "bip01_head"): the plate there, with a mark
+--   pm_vision.stamp(id, text)         his kill stamp (instead of "TERMINATED")
+--   pm_vision.status(text, opts)      the status line (the "MODE: ..." one), opts.secs; status(nil) gives it back
+--   pm_vision.clear(id)   one man's card, tag and stamp; clear() everything a scene put up, its hooks too
+--   pm_vision.on(event, fn)   "acquire", "lock", "kill", "lost", "hit_actor": fn(e) gets the target's data (id, num,
+--                         name, threat, dist, monster; e.default: the vision's own log line) and returns a log text (a
+--                         string), a card's lines (a table: {"line", "line", secs = 3, threat = ..., color = ...,
+--                         primary = ...}; .log = a log text, .stamp = a kill stamp, the same table), false (nothing) or
+--                         nil (the vision's own line). on(event, nil) gives the event back. pm_vision.update() calls them.
+-- A character the HUD's font has not (it draws cp1251) is left out and logged once - never drawn as garbage.
 
 local BOOL = { hostile = true, aiming = true, visible = true, monster = true, ghost = true, locked = true, primary = true, down = true }
 local NUM = { id = true, num = true, health = true, dist = true, threat = true, x = true, y = true }
@@ -32,24 +51,6 @@ function modes()
 		end
 	end
 	return out
-end
-
--- E70's split targeting draws brackets of its own round its two targets while two guns are out: the light modes leave
--- theirs off those two (one set on the screen)
-local skip_a, skip_b = -1, -1
-function update()
-	if not level.vision_skip then
-		return
-	end
-	local a, b = -1, -1
-	if pm_dual_aim and pm_dual_aim.is_active and pm_dual_aim.is_active() then
-		a = pm_dual_aim.right_target() or -1
-		b = pm_dual_aim.left_target() or -1
-	end
-	if a ~= skip_a or b ~= skip_b then
-		level.vision_skip(a, b)
-		skip_a, skip_b = a, b
-	end
 end
 
 function available()
@@ -77,9 +78,133 @@ function targets()
 	return out
 end
 
-function on(v)
+local hooks = {}
+
+function on(v, fn)
+	if type(v) == "string" then
+		hooks[v] = fn
+		if level.vision_hook then
+			level.vision_hook(v, fn ~= nil)
+		end
+		return
+	end
 	if level.vision_on then
 		level.vision_on(v and true or false)
+	end
+end
+
+local function lines_of(lines)
+	if type(lines) ~= "table" then
+		return tostring(lines or "")
+	end
+	local out = {}
+	for i = 1, #lines do
+		out[i] = tostring(lines[i])
+	end
+	return table.concat(out, "\n")
+end
+
+function card(id, lines, opts)
+	if not level.vision_card or not id then
+		return false
+	end
+	opts = opts or {}
+	local th = opts.threat
+	th = type(th) == "number" and string.format("%.3f", th) or tostring(th or "")
+	level.vision_card(id, lines_of(lines), opts.secs or 0, th, opts.color or "", opts.primary and true or false)
+	return true
+end
+
+function tag(id, text, opts)
+	if not level.vision_tag or not id then
+		return false
+	end
+	level.vision_tag(id, tostring(text or ""), (opts and opts.secs) or 0)
+	return true
+end
+
+function say(text, opts)
+	if not level.vision_say then
+		return false
+	end
+	opts = opts or {}
+	local at, obj, p = opts.at or "log", -1, nil
+	if type(at) == "number" then
+		obj, at = at, "object"
+	elseif type(at) == "userdata" then
+		local ok, oid = pcall(function() return at:id() end)
+		if ok and type(oid) == "number" then
+			obj, at = oid, "object"
+		else
+			p, at = at, "world"
+		end
+	end
+	level.vision_say(tostring(text or ""), at, opts.secs or 0, obj, opts.bone or "", p and p.x or 0, p and p.y or 0, p and p.z or 0)
+	return true
+end
+
+function stamp(id, text)
+	if level.vision_stamp and id then
+		level.vision_stamp(id, tostring(text or ""))
+	end
+end
+
+function status(text, opts)
+	if level.vision_status then
+		level.vision_status(text and tostring(text) or "", (opts and opts.secs) or 0)
+	end
+end
+
+function clear(id)
+	if not level.vision_clear then
+		return
+	end
+	level.vision_clear(id or -1)
+	if id == nil then
+		for ev in pairs(hooks) do
+			level.vision_hook(ev, false)
+		end
+		hooks = {}
+	end
+end
+
+-- an event the vision handed over (a scene's on(event)): the scene's answer, or the vision's own line
+local EV_NUM = { id = true, num = true, threat = true, dist = true }
+local function dispatch(line)
+	local e = {}
+	for k, v in string.gmatch(line, "([%w_]+)=([^\t]*)") do
+		e[k] = EV_NUM[k] and tonumber(v) or v
+	end
+	e.monster = e.monster == "1"
+	if e.id and e.id < 0 then
+		e.id = nil
+	end
+	local r = nil
+	local fn = hooks[e.event]
+	if fn then
+		local ok, res = pcall(fn, e)
+		if ok then
+			r = res
+		else
+			portal_mod.trace("pm_vision: on(" .. tostring(e.event) .. "): " .. tostring(res))
+		end
+	end
+	if r == nil then
+		if e.default and e.default ~= "" then
+			say(e.default)
+		end
+	elseif type(r) == "string" then
+		say(r)
+	elseif type(r) == "table" then
+		if r.log then
+			say(r.log)
+		end
+		if r.stamp and e.id then
+			stamp(e.id, r.stamp)
+		end
+		if r[1] and e.id then
+			card(e.id, r, r)
+		end
 	end
 end
 
@@ -91,4 +216,30 @@ end
 
 function active()
 	return level.vision_active ~= nil and level.vision_active()
+end
+
+-- E70's split targeting draws brackets of its own round its two targets while two guns are out: the light modes leave
+-- theirs off those two (one set on the screen)
+local skip_a, skip_b = -1, -1
+function update()
+	if level.vision_events then
+		local s = level.vision_events()
+		if s ~= "" then
+			for line in string.gmatch(s, "[^\n]+") do
+				dispatch(line)
+			end
+		end
+	end
+	if not level.vision_skip then
+		return
+	end
+	local a, b = -1, -1
+	if pm_dual_aim and pm_dual_aim.is_active and pm_dual_aim.is_active() then
+		a = pm_dual_aim.right_target() or -1
+		b = pm_dual_aim.left_target() or -1
+	end
+	if a ~= skip_a or b ~= skip_b then
+		level.vision_skip(a, b)
+		skip_a, skip_b = a, b
+	end
 end

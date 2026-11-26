@@ -9,6 +9,11 @@
 --                   by itself) - the heat shape and the dashed box; the view held on it
 --   vision:replay   the fight recorded (E53), then played back from an orbiting camera with the vision on
 --   vision:export   the fight's last seconds as the HUD layer alone (level.vision_export(1)), then the plate (2)
+--   vision:script   a scene's own texts (pm_vision.card / tag / say / status / on): two bandits ahead, the vision on
+--                   (analysis); a status line for 6 s; a card of the scene's own on the first (its threat word, hot,
+--                   primary) and a tag over the second (with a character the font has not: left out) for 4 s; a plate
+--                   in the middle for 2.5 s; a plate on the second's head for 2 s; on("kill") turning the first's kill
+--                   line and stamp into the scene's; each checked while up and after its time (level.vision_scene()).
 --   vision:modes    the modes by their keys: a man in the open and one behind a wall (by the village: loners hostile
 --                   to the robot alone); J (tactic: the one in sight
 --                   alone, no grade's clutter), then Shift+J to analysis (the whole HUD), walls (the hidden one too,
@@ -553,6 +558,150 @@ local function press_shifted(dik)
 	level.send_event_key_release(DIK_keys.DIK_LSHIFT)
 end
 
+-- the scene's texts: up when they should be, gone after their time
+local function script_part()
+	local a = db.actor
+	if not level.vision_card then
+		trace("script: no scene texts in this engine")
+		return false
+	end
+	local spot, fwd, pts = find_spot({ { -10, 12 }, { 12, 14 } })
+	if not spot then
+		trace("script: no spot")
+		return false
+	end
+	a:set_actor_position(spot)
+	local view = vector():set(spot):add(dir_at(fwd, 0):mul(20)):add(v3(0, EYE, 0))
+	look_at(view)
+	wait(1500)
+	if not arm("wpn_ak74", "ammo_5.45x39_fmj", 2) then
+		trace("script: no rifle")
+		return false
+	end
+	local ids = { spawn("esc_bandit_respawn_1", pts[1]), spawn("esc_bandit_respawn_1", pts[2]) }
+	if not ids[1] or not ids[2] or not online(ids, 8000) then
+		trace("script: bandits not online")
+		release(ids)
+		return false
+	end
+	st.script_ids = ids
+	for _, id in ipairs(ids) do
+		hold(id)
+	end
+	hostile(ids)
+	if not vision_on() then
+		trace("script: the vision is not on")
+		release(ids)
+		return false
+	end
+	local tick = every_second("script")
+	local function stay(ms)
+		wait_for(function()
+			aim_at(view)
+			tick()
+			return false
+		end, ms)
+	end
+	local function scene()
+		local s = level.vision_scene()
+		local t = {}
+		for k, v in string.gmatch(s, "(%w+)=(%d+)") do
+			t[k] = tonumber(v)
+		end
+		return t, s
+	end
+	local checks = {}
+	local function check(name, ok, s)
+		trace("check %s: %s (%s)", name, ok and "ok" or "WRONG", s or "")
+		checks[#checks + 1] = ok
+	end
+	stay(2600) -- the boot
+	-- the status line
+	trace("mark status t=%d", now())
+	pm_vision.status("СЦЕНА: ПРОВЕРКА ТЕКСТОВ", { secs = 6 })
+	stay(500)
+	-- the card and the tag
+	trace("mark card t=%d", now())
+	pm_vision.card(ids[1], { "ОБЪЕКТ: СВИДЕТЕЛЬ", "ПРИКАЗ: ЗАДЕРЖАТЬ" }, { secs = 4, threat = "ОСОБАЯ", color = "hot", primary = true })
+	pm_vision.tag(ids[2], "НАБЛЮДАТЕЛЬ\152", { secs = 4 })
+	stay(1500)
+	local t, s = scene()
+	local pr = nil
+	for _, e in ipairs(pm_vision.targets()) do
+		if e.primary then pr = e.id end
+	end
+	log_vision("card up")
+	check("card up", t.cards == 1 and t.tags == 1 and t.status == 1 and pr == ids[1], s .. " primary " .. tostring(pr))
+	stay(3000)
+	t, s = scene()
+	check("card gone", t.cards == 0 and t.tags == 0 and t.status == 1, s)
+	-- the plate in the middle
+	trace("mark plate t=%d", now())
+	pm_vision.say("ВЫПОЛНИТЬ ПРИКАЗ", { at = "center", secs = 2.5 })
+	stay(1000)
+	t, s = scene()
+	check("plate up", t.plates == 1, s)
+	stay(2200)
+	t, s = scene()
+	check("plate gone", t.plates == 0 and t.status == 0, s)
+	-- a plate on the second's head
+	trace("mark head t=%d", now())
+	pm_vision.say("ЦЕЛЬ ВИДИТ МЕНЯ", { at = ids[2], bone = "bip01_head", secs = 2 })
+	stay(1000)
+	t, s = scene()
+	check("head up", t.plates == 1, s)
+	stay(1800)
+	-- the kill: the scene's line and stamp
+	local fired = nil
+	pm_vision.on("kill", function(e)
+		fired = e
+		return { log = string.format("ЦЕЛЬ %d: ПРИКАЗ ВЫПОЛНЕН", e.num or 0), stamp = "СПИСАН" }
+	end)
+	local id = ids[1]
+	turn_to(chest(id), 600, tick)
+	trace("mark kill t=%d", now())
+	local fire = bind_to_dik(key_bindings.kWPN_FIRE)
+	local t_end, t_help, next_shot = now() + 9000, now() + 2500, 0
+	while now() < t_end and alive(id) do
+		local c = chest(id)
+		if c then aim_at(c) end
+		if now() >= next_shot then
+			level.send_event_key_press(fire)
+			wait(40)
+			level.send_event_key_release(fire)
+			next_shot = now() + 420
+			if now() > t_help then
+				script_round(id)
+			end
+		end
+		tick()
+		coroutine.yield()
+	end
+	trace("mark down t=%d alive %s", now(), tostring(alive(id)))
+	wait_for(function()
+		local c = chest(id)
+		if c then aim_at(c) end
+		tick()
+		return false
+	end, 1500)
+	local log = level.vision_log_text()
+	trace("log: %s", (log:gsub("\n", " | ")))
+	check("kill line", fired ~= nil and log:find("ПРИКАЗ ВЫПОЛНЕН", 1, true) ~= nil and log:find(": ЛИКВИДИРОВАН", 1, true) == nil,
+		fired and fired.default or "no event")
+	pm_vision.clear()
+	stay(600)
+	t, s = scene()
+	check("cleared", t.cards == 0 and t.tags == 0 and t.plates == 0 and t.status == 0 and t.stamps == 0, s)
+	release(ids)
+	st.script_ids = nil
+	for _, ok in ipairs(checks) do
+		if not ok then
+			return false
+		end
+	end
+	return #checks == 7
+end
+
 local function modes_part()
 	local a = db.actor
 	if not level.vision_set_mode then
@@ -915,6 +1064,9 @@ local function run()
 			res[#res + 1] = "replay " .. (replay_part() and "PASS" or "FAIL")
 		end
 		release(st.fight_ids or {})
+	end
+	if part == "script" then
+		res[#res + 1] = "script " .. (script_part() and "PASS" or "FAIL")
 	end
 	if part == "modes" then
 		res[#res + 1] = "modes " .. (modes_part() and "PASS" or "FAIL")
