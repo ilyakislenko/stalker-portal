@@ -213,7 +213,7 @@ burns. Bullets and blasts meant for you hit the helicopter. Out in the air, with
 by itself (hard); out on the ground the engine stops and it stays put (across saves too). On the ground with the collective down it rearms in 30 s. At the controls there is no saving and no
 level change. The ammunition, the rearm time and the call are in `config/portal_mod/pm_heli.ltx`.
 
-### Replay (for filming; engine E53, E53b, E53c)
+### Replay (for filming; engine E53, E53b, E53c, E53d)
 
 Play a take once, choose the camera afterwards. The game keeps the last 60 s of the world in memory all the time
 (every object's position and bones, particles, sounds, lights, every bullet's path, portals, the time of day, the
@@ -244,13 +244,20 @@ posed back from the record, so the replay matches the take frame for frame.
 | T | follow (look at) the object in the middle of the frame; T again (or moving the mouse): free |
 | V | through the eyes of the character in the middle of the frame, while he is alive (his own body and weapon are hidden); V again (or the mouse): free |
 | B | the bullet camera: rides with the bullet in flight nearest the middle of the frame, else the next one fired, from the muzzle to the hit - beside the muzzle as it leaves, then just behind it, slowly swinging round it; the replay slows down by itself (about x1/1000 at the muzzle and the hit, x1/60 between); a metre short of the hit the camera stops and watches it go in, looks at the hit a while and lets go (paused). Wheel: its FOV; B again: off |
+| F | the take's own camera: the game's, exactly as it was drawn (the recoil, the bob, a landing, the zoom), with the player's hands and gun as he saw them; F again (or the mouse): free |
+| G | the hands and the gun on this camera: show / hide (by default shown on the take's camera, hidden on every other) |
 | H | the hint: the status line, the keys, nothing (a clean frame) |
 | End | close the replay (back where the game was) |
 
-The game's HUD, the crosshair and the hands are off in a replay. The ring's length, the recording radius and rate are
+The game's HUD and crosshair are off in a replay. The hands and the gun are the take's own (E53d): 41 times a second
+the take keeps the camera as drawn and every model the HUD drew - the hands, the gun, the second gun in the other hand -
+with the pose of each bone, where it was drawn and the item held, so the reload, the aiming, a switch of weapons and
+two guns come back as they were, slow motion and frame by frame too; on the take's camera (F) the shot's flame and
+smoke are at the HUD's muzzle again. Takes from before E53d have no hands (take format 4 keeps them as a channel after
+the rest; formats 2 and 3 still open). The ring's length, the recording radius and rate are
 in `config/portal_mod/pm_replay.ltx` (`ring_seconds = 0` keeps only Insert recordings). Scripts drive it through
 `level.replay_*` (open, seek, speed, pause, cam, look_at, eye, key_add, path_play, path_save / load, bullet_cam,
-bullet_cam_at, info...; see the `replay` lab scenario). Particles (smoke, fire, sparks) are simulated again from the record with the live take's own
+bullet_cam_at, take_cam, hands, hands_default, hands_state, info...; see the `replay` lab scenario). Particles (smoke, fire, sparks) are simulated again from the record with the live take's own
 steps and random sequences, so they repeat the take to the puff; in slow motion they move on smoothly between their
 steps. At the `bullets` speed (`pm_replay.ltx`, 1/4) and slower every bullet is drawn in flight - a hot slug with a
 glow and a fading trail, from the muzzle to where it hit, arriving as the hit's blood or dust appears (through
@@ -262,7 +269,7 @@ its green tip, 5.7, 7.62x54R and B-32 with the black tip and red ring, the minig
 ribbed slug on its felt wad, the flechette; armour-piercing rounds have a black tip); which ammo fires which bullet,
 and the twist, is `[pm_replay_bullets]` in `pm_replay.ltx` (`tools/bullet_preview.py` draws them all without the
 game). The first-person muzzle flash is shown at the weapon's
-world model; the rain falls, the grass sways and water and fire shaders move as in the take, slowing down and stopping
+world model (at the HUD's muzzle where the hands are shown); the rain falls, the grass sways and water and fire shaders move as in the take, slowing down and stopping
 with the replay. Not recorded: the player camera's own post effects (hit, explosion flash). Scripts keep running while
 a replay is open, and keys a script sends go to the replay.
 
@@ -914,7 +921,11 @@ one, its revs, gears and hand brake lamp), `car:bike` (the same on the junk moto
 when stopped, on its stand after), `replay` (engine E53: a short fight - an AK burst at three bandits, an explosive
 barrel - recorded, then played back from seven cameras: the take's own, a slow-motion orbit round the explosion, a
 bandit's eyes, far away on a long lens following the player, a flight through camera keys saved to a slot and loaded
-back, a pause and scrubbing back, the bullet camera on the first bullet that hit a bandit). `destruct` (engine
+back, a pause and scrubbing back, the bullet camera on the first bullet that hit a bandit), `replay:hands` (engine
+E53d: an AK burst, a reload, aiming down the sights, a pistol, two pistols, recorded in first person and played back
+on the take's camera with the hands - 1x, x0.25, frame by frame, the hands off and on with G and from Lua, none on
+another camera by default, with the machine vision and its export; `tools/hands_check.py` sets the live frames
+beside the replay's). `destruct` (engine
 E54-E54e, save `dikaya` on Wild Territory: a hole shot through a thin wall near the construction site, the Gauss rifle
 at the building's wall, then RPG rockets at its ground floor round it a side at a time and at the foot of the tallest
 stack still standing until no more than a tenth of what stood above head height stands (26 rockets at most), the

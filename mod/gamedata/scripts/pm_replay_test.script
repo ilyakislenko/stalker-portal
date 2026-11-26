@@ -182,7 +182,15 @@ local function frame_row(tag, t, pos_of)
 	portal_mod.trace(table.concat(parts, " "))
 end
 
+-- E53d: the part "hands" (replay:hands) is pm_replay_hands_test's
+local function hands_part()
+	return (portal_mod.setting("autotest") or ""):match(":(.+)$") == "hands"
+end
+
 function update()
+	if hands_part() then
+		return pm_replay_hands_test.update()
+	end
 	local a = db.actor
 	if not a then
 		return
@@ -390,6 +398,9 @@ local function orbit_cam(center, radius, height, angle, fov)
 end
 
 function replay_update(dt)
+	if hands_part() then
+		return pm_replay_hands_test.replay_update(dt)
+	end
 	if not st or st.stage ~= "replay" or not level.replay_active() then
 		return
 	end

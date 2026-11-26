@@ -1,0 +1,607 @@
+-- Lab scenario "replay:hands" (engine E53d): the hands and the gun in a replay, as the live game drew them. A short fight
+-- is recorded in first person - an AK burst at the bandits, a reload, aiming down the sights with shots, a switch to a
+-- pistol and its shots, its twin picked up (two guns, E26/E27, E70's left arm) and their shots - and played back:
+--   H1  the take's own camera (level.replay_take_cam) at 1x from the start: the hands on by default (checked per frame),
+--       the item shown follows the take's (AK, then the pistol); "P" rows to match the live "L" rows in the video
+--   H2  the reload at x0.25 (the hands on every frame)
+--   H3  frame stepping over the two guns' shots, paused (one 60th of a second a step)
+--   H4  the hands off and on: G (the replay's key), then level.replay_hands(false / true)
+--   H5  another camera: no hands by default; level.replay_hands(true) puts them on it; back on the take's camera
+--   H6  the machine vision (E76) on the take's camera with the hands: J, then level.vision_export(1) and (2)
+-- tools/hands_check.py matches the live frames and H1's in the lab's video (gun in the same place, flashes on the same
+-- frames). Logs "HANDSTEST" lines; pm_replay_test hands its update() and replay_update(dt) here for the part "hands".
+-- Save "all" (Cordon).
+
+local st = nil
+local DOWN = vector():set(0, -1, 0)
+local AK, PISTOL = "wpn_ak74", "wpn_desert_eagle"
+
+local function v3(x, y, z)
+	return vector():set(x, y, z)
+end
+
+local function along(p, dir, k)
+	return vector():set(p):add(vector():set(dir):mul(k))
+end
+
+local function vs(v)
+	return string.format("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+end
+
+local function trace(fmt, ...)
+	portal_mod.trace("HANDSTEST " .. string.format(fmt, ...))
+end
+
+-- the clock: the game's, or the replay's real clock while a replay is open (the world stands still in it)
+local function now()
+	if level.replay_active and level.replay_active() then
+		return level.replay_clock() * 1000
+	end
+	return time_global()
+end
+
+local function wait(ms, fn)
+	local t = now() + ms
+	while now() < t do
+		if fn then
+			fn()
+		end
+		coroutine.yield()
+	end
+end
+
+local function wait_for(cond, ms)
+	local t = now() + ms
+	while now() < t do
+		if cond() then
+			return true
+		end
+		coroutine.yield()
+	end
+	return false
+end
+
+local function press(dik)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+end
+
+local function ground_at(p)
+	local top = v3(p.x, p.y + 30, p.z)
+	local rq = level.ray_query(top, DOWN, 80, rq_target.rqtStatic, db.actor)
+	return rq.result and (top.y - rq.range) or p.y
+end
+
+local function eye()
+	return vector():set(db.actor:bone_position("bip01_head")):add(v3(0, 0.08, 0))
+end
+
+local function look_at(p)
+	local d = vector():sub(p, eye())
+	local yaw, pitch = math.atan2(d.x, d.z), math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+	db.actor:set_actor_direction(yaw)
+	local c = actor_camera(0)
+	c.yaw = yaw
+	c.pitch = -pitch
+end
+
+-- a direction from p0 with 24 m of open, fairly flat ground
+local function open_dir(p0)
+	local e = v3(p0.x, p0.y + 1.5, p0.z)
+	for k = 0, 35 do
+		local a = k * math.pi / 18
+		local d = v3(math.sin(a), 0, math.cos(a))
+		local rq = level.ray_query(e, d, 24, rq_target.rqtStatic, db.actor)
+		if not (rq.result and rq.range < 24) then
+			local flat = true
+			for m = 4, 20, 4 do
+				if math.abs(ground_at(along(p0, d, m)) - p0.y) > 1.5 then
+					flat = false
+					break
+				end
+			end
+			if flat then
+				return d
+			end
+		end
+	end
+end
+
+local function find_spot()
+	local here = db.actor:position()
+	local cands = { here, v3(46.5, -6, -14), v3(30, -6, 10) }
+	for _ = 1, 60 do
+		cands[#cands + 1] = v3(here.x + math.random(-160, 160), here.y, here.z + math.random(-160, 160))
+	end
+	for _, c in ipairs(cands) do
+		local lv = level.vertex_id(v3(c.x, ground_at(c), c.z))
+		if lv and lv < 4294967295 then
+			local p = level.vertex_position(lv)
+			local d = open_dir(p)
+			if d then
+				return p, d
+			end
+		end
+	end
+end
+
+local function spawn_at(section, p)
+	p.y = ground_at(p)
+	local lv = level.vertex_id(p)
+	if not lv or lv >= 4294967295 then
+		return nil
+	end
+	local se = alife():create(section, level.vertex_position(lv), lv, db.actor:game_vertex_id())
+	return se and se.id
+end
+
+local function give(section, n)
+	local a = db.actor
+	for _ = 1, n or 1 do
+		alife():create(section, a:position(), a:level_vertex_id(), a:game_vertex_id(), a:id())
+	end
+end
+
+local function count_of(section)
+	local n = 0
+	db.actor:iterate_inventory(function(_, o)
+		if o:section() == section then
+			n = n + 1
+		end
+	end, db.actor)
+	return n
+end
+
+local function to_slot(section, slot)
+	local a = db.actor
+	local item = a:object(section)
+	if not item then
+		return false
+	end
+	local held = a:item_in_slot(slot)
+	if held and held:id() ~= item:id() then
+		a:move_to_ruck(held)
+	end
+	a:move_to_slot(item, false)
+	a:activate_slot(slot)
+	return true
+end
+
+local function clear_monsters()
+	level.iterate_nearest(db.actor:position(), 150, function(o)
+		if IsMonster(o) and o:alive() then
+			local se = alife():object(o:id())
+			if se then
+				alife():release(se, true)
+			end
+		end
+		return false
+	end)
+end
+
+local function target()
+	local best, bd
+	for _, id in ipairs(st.bandits) do
+		local o = level.object_by_id(id)
+		if o and o:alive() then
+			local d = o:position():distance_to(db.actor:position())
+			if not bd or d < bd then
+				best, bd = o, d
+			end
+		end
+	end
+	return best
+end
+
+-- aimed at a bandit (or where they stood) every frame
+local function aim()
+	local o = target()
+	if o then
+		look_at(o:bone_position("bip01_spine2"))
+	elseif st.zone then
+		look_at(v3(st.zone.x, st.zone.y + 1.2, st.zone.z))
+	end
+end
+
+local function rec_t()
+	return level.replay_clock() - st.rec_clock
+end
+
+local function mark(name)
+	local t = rec_t()
+	st.marks[name] = t
+	trace("mark %s t=%.3f clock=%.3f", name, t, level.replay_clock())
+end
+
+-- the trigger held for ms (a tap: 60 ms), the view on the target meanwhile
+local function trigger(ms)
+	local dik = bind_to_dik(key_bindings.kWPN_FIRE)
+	level.send_event_key_press(dik)
+	local t = now() + ms
+	while now() < t do
+		aim()
+		coroutine.yield()
+		level.send_event_key_hold(dik)
+	end
+	level.send_event_key_release(dik)
+end
+
+local function item_str()
+	local w = db.actor:active_item()
+	if not w then
+		return "-", -1
+	end
+	local ok, n = pcall(function() return w:get_ammo_in_magazine() end)
+	return w:section(), ok and n or -1
+end
+
+-- the live rows: the take's time, the clock, the item, its rounds, two guns
+local function live_row()
+	local sec, n = item_str()
+	local t = rec_t()
+	trace("L t=%.4f clock=%.4f item=%s ammo=%d dual=%d", t, level.replay_clock(), sec, n, (pm_dual and pm_dual.is_on()) and 1 or 0)
+	if st.last_item == sec and st.last_ammo and n >= 0 and n < st.last_ammo then -- a round left in this frame
+		st.shots[#st.shots + 1] = { t = t, item = sec }
+		trace("shot %d t=%.4f item=%s", #st.shots, t, sec)
+	end
+	st.last_item, st.last_ammo = sec, n
+end
+
+local function info_num(info, key)
+	return tonumber(info:match(key .. "=(%-?[%d%.]+)")) or 0
+end
+
+local function hands()
+	return level.replay_hands_state and level.replay_hands_state() or 0
+end
+
+--------------------------------------------------------------------------------------------------------------------
+local function live()
+	local a = db.actor
+	wait(3500)
+	if not level.replay_take_cam then
+		st.verdict = "ERROR no hands in this engine's replay (E53d)"
+		return
+	end
+	clear_monsters()
+	get_console():execute("g_god on")
+	get_console():execute("wpn_aim_toggle 0") -- aiming held with the key (the lab holds it)
+	get_console():execute("hud_draw 1")
+	get_console():execute("hud_crosshair 1")
+	if level.cine_cam_off then
+		level.cine_cam_off()
+	end
+	pm_cinema.set_hour(13)
+	give(AK)
+	give("ammo_5.45x39_fmj", 4)
+	give(PISTOL)
+	give("ammo_11.43x23_fmj", 4)
+	local p, d = find_spot()
+	if not p then
+		st.verdict = "ERROR no open ground round here"
+		return
+	end
+	a:set_actor_position(p, false)
+	wait(2500)
+	clear_monsters()
+	p = a:position()
+	st.fwd = d
+	st.zone = along(p, d, 17)
+	local side = v3(d.z, 0, -d.x)
+	for _, off in ipairs({ { 16, -2.5 }, { 18, 1.0 }, { 17, 3.5 }, { 20, -5 } }) do
+		local id = spawn_at("esc_bandit_respawn_1", along(along(p, d, off[1]), side, off[2]))
+		if id then
+			table.insert(st.bandits, id)
+		end
+	end
+	to_slot(AK, 2)
+	trace("placed: actor %s fwd %s bandits %d", vs(p), vs(d), #st.bandits)
+	wait(2500, aim)
+	-- the AK's magazine part spent, so that R reloads (a full one would not)
+	trace("before: %s %d", item_str())
+
+	level.replay_record(true)
+	st.rec_clock = level.replay_clock()
+	trace("rec start clock=%.3f", st.rec_clock)
+	st.each = function()
+		live_row()
+	end
+	wait(700, aim)
+	mark("ak_fire")
+	trigger(1300)
+	wait(400, aim)
+	mark("reload")
+	press(bind_to_dik(key_bindings.kWPN_RELOAD))
+	wait(3300, aim)
+	mark("ads")
+	local zoom = bind_to_dik(key_bindings.kWPN_ZOOM)
+	level.send_event_key_press(zoom)
+	local function hold_zoom()
+		aim()
+		level.send_event_key_hold(zoom)
+	end
+	wait(700, hold_zoom)
+	mark("ads_fire")
+	for _ = 1, 3 do
+		trigger(70)
+		wait(330, hold_zoom)
+	end
+	level.send_event_key_release(zoom)
+	wait(700, aim)
+	mark("pistol")
+	to_slot(PISTOL, 1)
+	wait(1400, aim)
+	mark("pistol_fire")
+	for _ = 1, 3 do
+		trigger(60)
+		wait(380, aim)
+	end
+	mark("dual")
+	give(PISTOL) -- its twin: two guns (pm_dual: the HUD model drawn again mirrored)
+	local dual = wait_for(function()
+		aim()
+		return pm_dual and pm_dual.is_on()
+	end, 3000)
+	trace("two guns %s (twins %d)", tostring(dual), count_of(PISTOL))
+	wait(900, aim)
+	mark("dual_fire")
+	for _ = 1, 4 do
+		trigger(60)
+		wait(300, aim)
+	end
+	wait(800, aim)
+	st.each = nil
+	st.take = level.replay_record(false)
+	trace("rec stop clock=%.3f take=%s; ring: %s", level.replay_clock(), tostring(st.take), level.replay_info())
+	st.dual_live = dual
+end
+
+--------------------------------------------------------------------------------------------------------------------
+local function play_rows(tag, until_t, cam)
+	local n, drawn, items = 0, 0, {}
+	while level.replay_active() and level.replay_time() < until_t do
+		if cam then
+			level.replay_take_cam(true) -- set every frame: a mouse move frees the camera (the lab's window has the mouse)
+		end
+		local info = level.replay_info()
+		local h = hands()
+		local item = info:match("hud_item=(%S+)") or "-"
+		n = n + 1
+		drawn = drawn + (h > 0 and 1 or 0)
+		items[item] = (items[item] or 0) + 1
+		trace("%s t=%.4f clock=%.4f hands=%d take_cam=%d item=%s", tag, level.replay_time(), level.replay_clock(), h, info_num(info, "take_cam"), item)
+		coroutine.yield()
+	end
+	return n, drawn, items
+end
+
+local function replay()
+	if not st.take or st.take == "" then
+		st.verdict = "ERROR nothing recorded"
+		return
+	end
+	if not level.replay_open(st.take) then
+		st.verdict = "ERROR the take did not open"
+		return
+	end
+	st.replaying = true
+	coroutine.yield()
+	local info0 = level.replay_info()
+	trace("open %s: %s", st.take, info0)
+	local frames = info_num(info0, "hud_frames")
+	local len = level.replay_length()
+	local res = {}
+
+	-- warm: a second at t = 0 paused on the take's camera (the models made)
+	level.replay_hint(0)
+	level.replay_pause(true)
+	level.replay_seek(0)
+	local cam_ok = level.replay_take_cam(true)
+	trace("take camera: %s", tostring(cam_ok))
+	wait(1200, function() level.replay_take_cam(true) end)
+
+	-- H1: 1x from the start
+	level.replay_speed(1)
+	level.replay_seek(0)
+	level.replay_pause(false)
+	trace("H1 start clock=%.3f replay_t=%.3f", level.replay_clock(), level.replay_time())
+	local n, drawn, items = play_rows("P", len - 0.05, true)
+	local ak, pistol = 0, 0
+	for k, c in pairs(items) do
+		if k:find(AK, 1, true) then
+			ak = ak + c
+		elseif k:find(PISTOL, 1, true) then
+			pistol = pistol + c
+		end
+	end
+	res.h1 = n > 30 and drawn >= 0.9 * n and ak > 0 and pistol > 0
+	trace("H1 end: hands in %d of %d frames, AK frames %d, pistol frames %d: %s", drawn, n, ak, pistol, level.replay_info())
+
+	-- H2: the reload at x0.25
+	level.replay_seek(math.max(0, (st.marks.reload or 3) - 0.1))
+	level.replay_speed(0.25)
+	trace("H2 start clock=%.3f replay_t=%.3f", level.replay_clock(), level.replay_time())
+	n, drawn = play_rows("S", math.min(len, (st.marks.reload or 3) + 0.9), true)
+	res.h2 = n > 30 and drawn == n
+	trace("H2 end: x0.25, hands in %d of %d frames", drawn, n)
+	level.replay_speed(1)
+
+	-- H3: frame stepping (a 60th of a second a step, paused) round the shots: the AK's first three, the shots aimed down
+	-- the sights, the pistol's, the two guns' (tools/hands_check.py: the flash on the steps against the live frames)
+	level.replay_pause(true)
+	local t3 = st.marks.dual_fire or (len - 2)
+	local steps, ok3 = 0, 0
+	trace("H3 start clock=%.3f replay_t=%.3f", level.replay_clock(), t3)
+	local picked, n_ak = {}, 0
+	for i, sh in ipairs(st.shots) do
+		local ads = sh.t > (st.marks.ads_fire or 1e9) and sh.t < (st.marks.pistol or 1e9)
+		if sh.item == AK and not ads then
+			n_ak = n_ak + 1
+		end
+		if (sh.item == AK and (ads or n_ak <= 3)) or sh.item ~= AK then
+			picked[#picked + 1] = i
+		end
+	end
+	for _, i in ipairs(picked) do
+		local sh = st.shots[i]
+		for k = -1, 4 do
+			level.replay_seek(math.max(0, math.min(len, sh.t + k / 60)))
+			wait(150, function() level.replay_take_cam(true) end)
+			local h = hands()
+			steps = steps + 1
+			ok3 = ok3 + (h > 0 and 1 or 0)
+			trace("F t=%.4f clock=%.4f hands=%d shot=%d step=%d item=%s", level.replay_time(), level.replay_clock(), h, i, k,
+				level.replay_info():match("hud_item=(%S+)") or "-")
+		end
+	end
+	res.h3 = steps > 0 and ok3 == steps
+	trace("H3 end: stepped %d frames round %d shots, the hands in %d", steps, #picked, ok3)
+
+	-- H4: off and on - the key, then Lua (paused on the two guns)
+	level.replay_seek(t3 + 0.3)
+	wait(300, function() level.replay_take_cam(true) end)
+	local h_before = hands()
+	press(DIK_keys.DIK_G)
+	wait(400)
+	local h_key_off = hands()
+	trace("mark hands_key_off clock=%.3f", level.replay_clock())
+	wait(500)
+	press(DIK_keys.DIK_G)
+	wait(400)
+	local h_key_on = hands()
+	trace("mark hands_key_on clock=%.3f", level.replay_clock())
+	level.replay_hands(false)
+	wait(400)
+	local h_lua_off = hands()
+	trace("mark hands_lua_off clock=%.3f", level.replay_clock())
+	wait(500)
+	level.replay_hands(true)
+	wait(400)
+	local h_lua_on = hands()
+	trace("mark hands_lua_on clock=%.3f", level.replay_clock())
+	level.replay_hands_default()
+	res.h4 = h_before > 0 and h_key_off == 0 and h_key_on > 0 and h_lua_off == 0 and h_lua_on > 0
+	trace("H4: before %d, G off %d, G on %d, Lua off %d, Lua on %d", h_before, h_key_off, h_key_on, h_lua_off, h_lua_on)
+
+	-- H5: another camera - none by default, then on by Lua; back on the take's camera
+	local cp, cd = level.replay_cam_pos(), level.replay_cam_dir()
+	local side = v3(cd.z, 0, -cd.x)
+	local p5 = along(along(cp, side, 2.5), cd, -3.0)
+	p5.y = p5.y + 0.8
+	level.replay_cam(p5, vector():sub(along(cp, cd, 4), p5), 60, 0)
+	wait(400)
+	local h_free = hands()
+	trace("mark free_cam clock=%.3f hands=%d", level.replay_clock(), h_free)
+	level.replay_hands(true)
+	wait(500)
+	local h_free_on = hands()
+	trace("mark free_cam_hands clock=%.3f hands=%d", level.replay_clock(), h_free_on)
+	level.replay_hands_default()
+	level.replay_take_cam(true)
+	wait(400, function() level.replay_take_cam(true) end)
+	local h_back = hands()
+	res.h5 = h_free == 0 and h_free_on > 0 and h_back > 0
+	trace("H5: free camera %d, with replay_hands(true) %d, the take's camera again %d", h_free, h_free_on, h_back)
+
+	-- H6: the machine vision on the take's camera with the hands, then its export layers
+	res.h6 = true
+	if level.vision_on then
+		level.replay_seek(math.max(0, (st.marks.ak_fire or 0.7) - 0.2))
+		level.replay_pause(false)
+		level.vision_on(true)
+		trace("mark vision_on clock=%.3f active %s", level.replay_clock(), tostring(level.vision_active and level.vision_active()))
+		local function cam() level.replay_take_cam(true) end
+		local a6, b6 = 0, 0
+		local t6 = now() + 2500
+		while now() < t6 do
+			cam()
+			a6 = a6 + 1
+			b6 = b6 + (hands() > 0 and 1 or 0)
+			coroutine.yield()
+		end
+		local ex1, ex2 = -1, -1
+		if level.vision_export then
+			level.replay_seek(math.max(0, (st.marks.pistol_fire or 8) - 0.1))
+			level.vision_export(1)
+			trace("mark export1 clock=%.3f", level.replay_clock())
+			wait(1500, cam)
+			ex1 = hands()
+			level.vision_export(2)
+			trace("mark export2 clock=%.3f", level.replay_clock())
+			wait(1500, cam)
+			ex2 = hands()
+			level.vision_export(0)
+		end
+		level.vision_on(false)
+		trace("mark vision_off clock=%.3f", level.replay_clock())
+		res.h6 = a6 > 20 and b6 >= 0.9 * a6 and ex1 ~= 0 and ex2 ~= 0
+		trace("H6: vision on - hands in %d of %d frames; export 1: %d, export 2: %d", b6, a6, ex1, ex2)
+	else
+		trace("H6: no vision in this engine")
+	end
+
+	level.replay_hint(1)
+	wait(1500, function() level.replay_take_cam(true) end) -- the status line (its hands: yes)
+	local info_end = level.replay_info()
+	trace("end: %s", info_end)
+	level.replay_close()
+	st.replaying = false
+	coroutine.yield()
+
+	local all = frames > 100 and res.h1 and res.h2 and res.h3 and res.h4 and res.h5 and res.h6
+	local function f(b) return b and "ok" or "FAIL" end
+	st.verdict = string.format("%s | take %s, hud_frames %d, two guns live %s | H1 %s, H2 %s, H3 %s, H4 %s, H5 %s, H6 %s", all and "PASS" or "PARTIAL",
+		st.take, frames, tostring(st.dual_live), f(res.h1), f(res.h2), f(res.h3), f(res.h4), f(res.h5), f(res.h6))
+end
+
+local function run()
+	live()
+	if st.verdict then
+		return
+	end
+	replay()
+end
+
+local function step()
+	if st.each then
+		pcall(st.each)
+	end
+	st.co = st.co or coroutine.create(run)
+	local ok, err = coroutine.resume(st.co)
+	if not ok then
+		portal_mod.trace("AUTOTEST RESULT ERROR " .. tostring(err))
+	end
+	if not ok or coroutine.status(st.co) == "dead" then
+		st.done = true
+		if level.replay_active and level.replay_active() then
+			level.replay_close()
+		end
+		if ok then
+			portal_mod.trace("AUTOTEST RESULT " .. (st.verdict or "DONE") .. " (replay:hands)")
+		end
+		portal_mod.finish_autotest()
+	end
+end
+
+function update()
+	if not db.actor then
+		return
+	end
+	if not st then
+		st = { bandits = {}, marks = {}, shots = {} }
+		portal_mod.trace("AUTOTEST armed (replay:hands) level=" .. level.name())
+		trace("armed clock=%.3f", level.replay_clock())
+		return
+	end
+	if st.done or st.replaying then
+		return
+	end
+	step()
+end
+
+-- while the replay is open the world stands still: its frames come from here
+function replay_update(dt)
+	if st and st.replaying and not st.done then
+		step()
+	end
+end
