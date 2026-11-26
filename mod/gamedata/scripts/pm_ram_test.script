@@ -569,6 +569,22 @@ function update()
 				vs(p), -past, rs.result and string.format("%.2f", rs.range) or "-", ro.result and ro.object and ro.object:name() or "-",
 				ro.result and ro.object and ro.object:section() or "-", ro.result and string.format("%.2f", ro.range) or "-",
 				level.statics_near and level.statics_near(p, 8, "") or "-")
+			-- what stands before the bumper, across the car and up it: m from the nose, P a piece's face, # the level's own
+			if level.destruct_wall_probe then
+				local rt = v3(st.fwd.z, 0, -st.fwd.x)
+				local lat = {}
+				for _, a in ipairs(ACROSS) do lat[#lat + 1] = a end
+				table.sort(lat)
+				for _, h in ipairs({ 0.4, 1.0, 1.8, 2.4 }) do
+					local cells = {}
+					for _, a in ipairs(lat) do
+						local q = v3(p.x + rt.x * a, p.y + h, p.z + rt.z * a)
+						local r = level.destruct_wall_probe(q, st.fwd, NOSE + 3)
+						cells[#cells + 1] = r.x < 0 and "  -  " or string.format("%s%+.1f", r.z >= 10 and "P" or "#", r.x - NOSE)
+					end
+					trace("STALL front %.1f m up (left %.1f .. right %.1f m): %s", h, lat[1], lat[#lat], table.concat(cells, " "))
+				end
+			end
 			st.gas_until = math.min(st.gas_until, now + 600)
 		end
 		-- hold the line: a spot's run leaves a BTR 0.3-0.5 m a side between the level's posts and pipes (ram_btr_04 drifted

@@ -140,8 +140,8 @@ SPOTS = {
 		  find = "stroyka" },
 		-- its west wall from the railway, 24 m over the sleepers: the one line there a BTR's width (3.2 m) clears of the
 		-- level's pipes and fence posts (unbreakable: a post stopped the BTR dead in ram_btr_01 and, after its chain-link
-		-- broke, in ram_btr_03); a Niva gets there at 3 m/s and the wall holds (ram_05); a BTR at 22 km/h breaks pieces
-		-- and brings the floor above down (ram_btr_05), its right front corner on the building's frame
+		-- broke, in ram_btr_03); a Niva gets there at 3 m/s and the wall holds (ram_05); a BTR at 22 km/h goes through
+		-- the wall into the ground floor and the floor above comes down behind it (ram_btr_12: 13 pieces, 6.0 -> 2.9 m/s)
 		{ name = "stroyka_west", what = "the construction site's west wall from the railway", kmh = 25,
 		  from = vector():set(-270.54, 0.98, 58.73), to = vector():set(-246.90, 0.98, 54.56), wall = true },
 	},
