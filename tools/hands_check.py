@@ -54,6 +54,20 @@ for l in L:
         print(m[:300])
 print("events", ev)
 print("marks", {k: v[0] for k, v in marks.items()})
+# two guns in turn: E27 logs the hand each shot goes to, E77 (engine) the side its flame, smoke and shell came from
+fired, e77 = None, []
+for l in L:
+    mm = re.search(r"portal-mod E27: shot \[[^\]]*\] -> (left|right) hand", l)
+    if mm:
+        fired = mm.group(1)
+    mm = re.search(r"portal-mod E77: the shot's flame, smoke and shell from the (left|right) hand \(([-+\d.]+) m\)", l)
+    if mm:
+        e77.append((fired, mm.group(1), float(mm.group(2))))
+        fired = None
+if e77:
+    ok = sum(1 for f, s, _ in e77 if f == s)
+    print(f"E27/E77 shots in turn: {len(e77)}, the flame from the hand that fired in {ok}: "
+          + ", ".join(f"{f}->{s} {x:+.2f}" for f, s, x in e77))
 A = ev["armed"]
 
 # the video's frames, small and grey, all at once

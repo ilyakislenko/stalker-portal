@@ -595,7 +595,9 @@ kick, the flash and the shell at the turned gun. The trigger fires both: pistols
 crosshair, the left one at the left target), a rifle held both barrels at once (a round at each, two from the
 magazine; the doubled hit of "both" is off while a left target is held). The left gun does not fire by itself: on
 video two muzzles going off together at two men read as one machine splitting its fire, the shots come when the scene
-wants them, and the shared magazine is not spent on whatever walks into the arc.
+wants them, and the shared magazine is not spent on whatever walks into the arc. With pistols in turn a shot's flash, smoke and
+shell come from the gun that fired it from the shot's first frame (E77; before, that frame took them from the gun
+that fired the round before, and the flash jumped across).
 
 The HUD: a red bracket round each gun's target with П (right) or Л (left) at its corner and the distance under it; the
 left one closes in from wide as its gun swings over and blinks until the barrel is on (within 2 deg); a marked one says
