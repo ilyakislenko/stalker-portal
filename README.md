@@ -520,7 +520,8 @@ panes are left to their own destruction. Kept with the game (the hole with the d
 craters). `[pm_destruct]` `breach_*`. A wall's thickness is measured by a ray back from beyond it: the game's ray picks
 see only the front of a face, so a ray on from inside a closed wall never met its far side - until E62 only walls drawn
 with both sides of their faces took a breach or E54b's holes; now any closed wall up to 0.45 m takes the rounds' holes
-too.
+too. A round leaves no hole in a pole, a lamp, a concrete post or a tree trunk (they break or fall by
+their damage, E62b); only a plank fence's pieces and the level's own walls take holes.
 
 ### NPC wounds (engine E71)
 
@@ -1009,7 +1010,9 @@ until it breaks, filmed from the side as it falls; a wooden fence piece over 1 m
 slab, a wooden fence or a pole; a lamp shot; a pole broken by `level.statics_break` onto a flesh in its fall line; a
 piece of each fence kind broken by script with `level.statics_probe` before and after - the level's collision across
 its own box, none left; PASS when the pole lies, the F1 broke something, the flesh was struck and no piece left a wall
-of air). `destruct:craters` (engine E60, any level with open soil, the save's spot - save `agro`: an F1 on flat soil with
+of air); the probe counts only faces of the piece's own materials: the level's other things inside its
+box - Escape's invisible wall over a plank fence from 1.5 m up, a metal frame beside a concrete post - are named in the
+log and not counted). `destruct:craters` (engine E60, any level with open soil, the save's spot - save `agro`: an F1 on flat soil with
 nothing standing within 3 m digs a crater, the ground's collision under it lower; the player put at its middle comes to
 rest in it; a second F1 there deepens it; 45 AK-74 rounds into the ground a few metres off dig a pit (its deepest point
 within 0.6 m of the aim, the rounds spread); PASS when all four), `destruct:sheets` (engine E60, a level with tin, steel plate or slate 3-12 m from the save's spot: the AK-74 at
