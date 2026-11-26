@@ -22,8 +22,14 @@
 
 local CHAIN = {
 	"vision:fight",     -- E76: the vision on by J, three bandits, the lock, the card, the kill stamp
-	"dualaim:pistols",  -- E70: a Desert Eagle in each hand, each at its own bandit (the vision on)
-	"wounds:down",      -- E71: a bandit's leg shot until he goes down and sits wounded, his comrade called
+	"vision:threat",    -- E76: the threat by the armour's rules - an RPG man over a bandit with a PM
+	"vision:script",    -- E76: a scene's own texts - a status line, a card, a tag, plates, on("kill")
+	"vision:modes",     -- E76: ТАКТИКА, АНАЛИЗ, СКВОЗЬ СТЕНЫ, ТЕПЛО by their keys (it ends in ТАКТИКА: the parts after
+	                    --      run in the play mode)
+	"dualaim:pistols",  -- E70: a Desert Eagle in each hand, each at its own bandit (the vision on, ТАКТИКА: E70's
+	                    --      targets keep E70's brackets alone)
+	"replay:hands",     -- E53d: a short fight recorded and played back on the take's camera with the hands and the gun
+	"wounds:down",     -- E71: a bandit's leg shot until he goes down and sits wounded, his comrade called
 	"destruct:statics", -- E59: a pole shot down, a fence piece, an F1 at a slab, a lamp
 	"lights:actor",     -- E75: enemy rounds in the player's torch, flicker, dead, repaired
 	"self:enemy",       -- the AI takes the player as an enemy (before any reboot)
@@ -34,6 +40,7 @@ local CHAIN = {
 	"reinforce",        -- E73: the military post attacked, the radio call, the squad, the Mi-24 (last: it makes the
 	                    --      military hostile for good)
 }
+local RESETS = { vision = "pm_vision_test" } -- the scenario modules run for more than one part (their reset())
 local PART_LIMIT = 420000 -- ms of game time per part
 local SETTLE = 3000       -- ms between two parts (the released ones gone, the state logged)
 local MAX_ADVANCE_H = 4
@@ -377,6 +384,12 @@ local function next_part()
 	end
 	st.name, st.part_t0, st.result = part, time_global(), nil
 	st.base = snapshot()
+	-- a module that ran a part already (vision:fight, then vision:threat ...) keeps its done state: start it afresh
+	local name = RESETS[part:match("^[^:]+")]
+	local m = name and _G[name]
+	if m and m.reset then
+		m.reset()
+	end
 	if OWN[part] then
 		st.cur, st.own = "all", coroutine.create(OWN[part])
 	else
@@ -450,6 +463,14 @@ local function gap()
 		end
 		local n = release_new()
 		local w, wl = take_weapons()
+		-- a part's god mode ends with it (replay:hands leaves "g_god on": the reboot after it could not kill him) and
+		-- its aiming switch goes back (replay:hands sets wpn_aim_toggle 0)
+		if not st.god then
+			get_console():execute("g_god 0")
+		end
+		if orig.aim_toggle ~= nil then
+			get_console():execute("wpn_aim_toggle " .. (orig.aim_toggle and "1" or "0"))
+		end
 		get_console():execute("hud_draw 1")
 		get_console():execute("hud_crosshair 1")
 		if level.cine_cam_off then
@@ -505,6 +526,10 @@ function update()
 		st = { chain = chain, i = 0, results = {}, cur = "all", base = {}, gap_t0 = time_global() + 2000,
 			gap_stage = 1 }
 		install()
+		local ok, aim = pcall(function() return get_console():get_bool("wpn_aim_toggle") end)
+		if ok and type(aim) == "boolean" then
+			orig.aim_toggle = aim
+		end
 		orig.trace("AUTOTEST armed (all) level " .. level.name() .. ", parts: " .. table.concat(chain, ", "))
 		for _, m in ipairs(mod_manager and mod_manager.MODS or {}) do
 			if not mod_manager.enabled(m.id) and m.id ~= "ai_bot" then

@@ -1124,6 +1124,11 @@ function update()
 	step()
 end
 
+-- the combined test (pm_all_test) runs several of these parts in one game: each starts afresh
+function reset()
+	st = nil
+end
+
 -- while the replay is open the world stands still: its frames come from here
 function replay_update(dt)
 	if st and st.replaying and not st.done then
