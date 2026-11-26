@@ -2681,30 +2681,36 @@ function UL.minigun_test()
 	a:activate_slot(2)
 	trace("mark draw t=%d", time_global())
 	hold_frames(3000, "walk", function() a.health = 1 end)
-	-- the targets: where the chest sees them, 28-38 m out, spread across the heading
+	-- the targets: where the chest sees them, 28-38 m out, spread across the heading, 3 m apart (from the dead too)
 	local foes = {}
-	local want = { "boar_normal", "flesh_normal", "boar_normal" }
-	for _, dd in ipairs({ 30, 34, 38, 28, 36, 32 }) do
-		for _, side in ipairs({ -3, 3, 0, -6, 6 }) do
-			if #foes < #want then
-				local q = vector():set(p0):add(vector():set(f):mul(dd)):add(vector():set(r):mul(side))
-				local g, lv = ground(q, 3)
-				local free = g and lane_free(chest, vector():set(g):add(v3(0, 0.8, 0)))
-				local apart = true
-				for _, e in ipairs(foes) do
-					if e.at:distance_to(g or q) < 3 then
-						apart = false
+	local function spawn_wave(want)
+		local n0, got = #foes, 0
+		-- (the heading runs down a lane: take 06's second wave found one spot in 3 m steps beside the first wave's bodies)
+		for _, dd in ipairs({ 30, 34, 38, 28, 36, 32, 26, 40, 24, 42, 22, 44, 20, 46 }) do
+			for _, side in ipairs({ -3, 3, 0, -6, 6, -9, 9, -1.5, 1.5 }) do
+				if got < #want then
+					local q = vector():set(p0):add(vector():set(f):mul(dd)):add(vector():set(r):mul(side))
+					local g, lv = ground(q, 3)
+					local free = g and lane_free(chest, vector():set(g):add(v3(0, 0.8, 0)))
+					local apart = true
+					for _, e in ipairs(foes) do
+						if e.at:distance_to(g or q) < 2.5 then
+							apart = false
+						end
 					end
-				end
-				if g and free and apart then
-					local sec = want[#foes + 1]
-					local se = alife():create(sec, g, lv, a:game_vertex_id())
-					foes[#foes + 1] = { id = se.id, at = g }
-					trace("MINIGUN %s %d at %s (%.0f m, side %d)", sec, se.id, vs(g), g:distance_to(p0), side)
+					if g and free and apart then
+						got = got + 1
+						local sec = want[got]
+						local se = alife():create(sec, g, lv, a:game_vertex_id())
+						foes[#foes + 1] = { id = se.id, at = g }
+						trace("MINIGUN %s %d at %s (%.0f m, side %d)", sec, se.id, vs(g), g:distance_to(p0), side)
+					end
 				end
 			end
 		end
+		return #foes - n0
 	end
+	spawn_wave({ "boar_normal", "flesh_normal", "boar_normal" })
 	local function alive_foes()
 		local list = {}
 		for _, e in ipairs(foes) do
@@ -2824,9 +2830,10 @@ function UL.minigun_test()
 		A.fixcam = cm[2]
 		hold_frames(500, "walk", aim)
 		local w = a:active_item()
-		local n0 = w and w:get_ammo_in_magazine() or -1
+		local n0 = pm_minigun.shots
 		trace("mark burst_%d_%s t=%d item %s magazine %d hand %s gun %s down %d of %d", i, cm[1], time_global(),
-			w and w:section() or "none", n0, vs(a:bone_position("bip01_r_hand")), w and vs(w:position()) or "-", down(), #foes)
+			w and w:section() or "none", w and w:get_ammo_in_magazine() or -1, vs(a:bone_position("bip01_r_hand")),
+			w and vs(w:position()) or "-", down(), #foes)
 		if not w or w:section() ~= "wpn_m134" then
 			ok = false
 		end
@@ -2838,18 +2845,18 @@ function UL.minigun_test()
 			bursts = bursts + 1
 			local spun = spin_travel
 			w = a:active_item()
-			local n1 = w and w:get_ammo_in_magazine() or -1
+			local n1 = pm_minigun.shots
 			trace("mark burst_%d_end t=%d magazine %d (%d rounds in 2.0 s = %.0f rpm) down %d of %d; the barrels turned %.0f deg"
-				.. " (%.1f turns, %s)", i, time_global(), n1, n0 - n1, (n0 - n1) / 2.0 * 60, down(), #foes, spun, spun / 360,
-				pm_minigun.state)
-			if n0 - n1 <= 0 then
+				.. " (%.1f turns, %s)", i, time_global(), w and w:get_ammo_in_magazine() or -1, n1 - n0, (n1 - n0) / 2.0 * 60,
+				down(), #foes, spun, spun / 360, pm_minigun.state)
+			if n1 - n0 <= 0 then
 				ok = false
 			end
 			if spun < 720 then
 				spin_ok = false
 			end
-			fired = fired + math.max(0, n0 - n1)
-			if w and n1 < 120 then
+			fired = fired + math.max(0, n1 - n0)
+			if w and w:get_ammo_in_magazine() < 120 then -- (the endless belt never gets here)
 				hold_frames(600, "walk", aim)
 				press(key_bindings.kWPN_RELOAD, 80)
 				hold_frames(3500, "walk", aim)
@@ -2864,11 +2871,59 @@ function UL.minigun_test()
 			spin_ok = false
 		end
 	end
+	-- the endless belt (user 2026-11-25): a second wave and one 10 s burst - 500 rounds, the old belt's whole length;
+	-- the magazine must still read full after it
+	local belt_ok = true
+	local wave = spawn_wave({ "boar_normal", "flesh_normal", "boar_normal", "flesh_normal", "boar_normal" })
+	A.fixcam = cams[1][2]
+	hold_frames(1500, "walk", aim)
+	local s0 = pm_minigun.shots
+	trace("mark long_burst t=%d wave %d, magazine %d, down %d of %d", time_global(), wave,
+		a:active_item() and a:active_item():get_ammo_in_magazine() or -1, down(), #foes)
+	spin_travel = 0
+	level.send_event_key_press(dik)
+	-- take 06: the fire stopped 0.9 s in with the key held and the magazine full - logged here every 250 ms (the hud
+	-- item state, HudItem.h: 0 idle, 1 fire, 7 misfire, 10 sprint), and pressed again if it is not firing for 300 ms
+	local last_belt, idle_since, repressed = 0, nil, 0
+	hold_frames(10000, "walk", function()
+		aim()
+		local wi = a:active_item()
+		local hs = wi and wi:get_hud_item_state() or -1
+		if hs ~= 1 then
+			idle_since = idle_since or time_global()
+			if time_global() - idle_since > 300 then
+				repressed = repressed + 1
+				trace("BELT t=%d not firing (state %d, magazine %d): fire pressed again", time_global(), hs,
+					wi and wi:get_ammo_in_magazine() or -1)
+				level.send_event_key_release(dik)
+				level.send_event_key_press(dik)
+				idle_since = nil
+			end
+		else
+			idle_since = nil
+		end
+		if time_global() - last_belt >= 250 then
+			last_belt = time_global()
+			trace("BELT t=%d shots %d state %d magazine %d", time_global(), pm_minigun.shots - s0, hs,
+				wi and wi:get_ammo_in_magazine() or -1)
+		end
+	end)
+	level.send_event_key_release(dik)
+	trace("BELT fire pressed again %d times", repressed)
+	local w = a:active_item()
+	local mag, long = w and w:get_ammo_in_magazine() or -1, pm_minigun.shots - s0
+	trace("mark long_burst_end t=%d %d rounds in 10.0 s, magazine %d, barrels turned %.0f deg, down %d of %d",
+		time_global(), long, mag, spin_travel, down(), #foes)
+	if long < 400 or mag < 9990 then
+		belt_ok = false
+	end
+	fired = fired + long
+	hold_frames(2000, "walk", aim)
 	A.fixcam = nil
 	level.cine_cam_off()
-	trace("mark end t=%d fired %d in %d bursts, down %d of %d, barrels %s", time_global(), fired, bursts, down(), #foes,
-		spin_ok and "spun and stopped" or "WRONG")
-	st.verdict = (ok and spin_ok and down() > 0) and "PASS" or "FAIL"
+	trace("mark end t=%d fired %d in %d bursts and the long one, down %d of %d, barrels %s, belt %s", time_global(),
+		fired, bursts, down(), #foes, spin_ok and "spun and stopped" or "WRONG", belt_ok and "endless" or "RAN DOWN")
+	st.verdict = (ok and spin_ok and belt_ok and down() > 0) and "PASS" or "FAIL"
 end
 
 -- t800:heli_gun_test: the Mi-24 wreck's nose gun by Kruglov's scientists (tools/heli_gun.py, user 2026-11-23: the robot

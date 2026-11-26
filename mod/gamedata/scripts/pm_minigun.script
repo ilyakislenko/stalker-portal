@@ -4,15 +4,22 @@
 -- so a gun nobody fires needs nothing. Every frame (portal_mod.on_update) the actor's active M134 counts as firing
 -- while its magazine went down within FIRE_MS: it spins, then spins down, then rests. That is the world model: the
 -- 3rd person and the cine scenes; the 1st person HUD model has CWR's own fire motion.
--- Part of the T-800 in My Mods: switched off, the gun rests.
+-- Endless belt (user 2026-11-25: "maybe 10 thousand rounds, 500 is too few - so you can hose it down like in the
+-- action films without worrying the ammo runs out; you can even make it endless"): the magazine holds MAG (10000,
+-- [wpn_m134] ammo_mag_size) and the actor's active M134 is topped up to full every frame, so it never reloads and never
+-- runs dry; `shots` counts the rounds it fired (the magazine no longer can).
+-- Part of the T-800 in My Mods: switched off, the gun rests and the belt is the plain 10000.
 -- Each change logs "MINIGUN <cycle> t=.. ammo .." (the lab scene counts them).
 
 SECTION = "wpn_m134"
 local FIRE_MS = 150   -- no round out for this long: the burst is over (3000 a minute = a round every 20 ms)
 local DOWN_MS = 1150  -- spin_down's length (32 frames at 30 fps) and a margin
 
+local MAG = 10000      -- [wpn_m134] ammo_mag_size
+
 state = "idle"        -- the cycle playing on the actor's minigun
 spins = 0             -- bursts that spun it this session
+shots = 0             -- rounds the actor's minigun fired this session
 local gun_id = nil
 local last_ammo = nil
 local last_shot = -100000
@@ -51,8 +58,12 @@ function update()
 	local ammo = w:get_ammo_in_magazine()
 	if last_ammo and ammo < last_ammo then
 		last_shot = now
+		shots = shots + (last_ammo - ammo)
 	end
-	last_ammo = ammo
+	if ammo < MAG then -- the endless belt: back to full (a reload, if one was under way, finds it full)
+		w:set_ammo_elapsed(MAG)
+	end
+	last_ammo = MAG
 	if now - last_shot < FIRE_MS then
 		if state ~= "spin" then
 			play(w, "spin", ammo)

@@ -11,6 +11,7 @@ autotest_quit   = false     ; quit the game when the scenario is done
 #include "pm_heli.ltx"      ; the Mi-24 to fly and its call radio (scripts\pm_heli.script, engine E44/E47/E50)
 #include "pm_replay.ltx"    ; the replay for filming: Insert records, End plays with a free camera (engine E53)
 #include "pm_destruct.ltx"  ; destructible buildings, chips off stone by calibre (engine E54, tools/destruct_build.py)
+#include "pm_reinforce.ltx" ; attacked camps radio for help: squads, the military's Mi-24 (scripts\pm_reinforce.script, E73)
 
 ; the mod's own strings: config\text\<language>\pm_strings.xml (OGSR loads each key here as a string table file)
 [string_table_files]
@@ -224,11 +225,13 @@ holder_fov_modifier     = 0.7
 cost                    = 0
 weapon_class            = assault_rifle
 ammo_class              = ammo_m134
-ammo_mag_size           = 500
-ammo_limit              = 500
-ammo_elapsed            = 500
-ammo_current            = 500
-startup_ammo            = 500
+; a belt of 10000 (user 2026-11-25: "500 is too few ... even make it endless"): pm_minigun.script keeps the actor's
+; full every frame - endless with the T-800 on in My Mods (the condition loss a shot, 1e-7, is nothing in 10000)
+ammo_mag_size           = 10000
+ammo_limit              = 10000
+ammo_elapsed            = 10000
+ammo_current            = 10000
+startup_ammo            = 10000
 fire_modes              = -1
 hand_dependence         = 1
 single_handed           = 0
