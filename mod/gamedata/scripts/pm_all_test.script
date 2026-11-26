@@ -1,0 +1,552 @@
+-- Lab scenario "all": every feature in development at once, in one game with one engine build. Save "all" (Cordon).
+-- The feature scenarios' parts run one after another in the same world, every My Mods switch on, the machine vision
+-- (E76) turned on by the first part and kept on to the end: what one part leaves (broken lights, chips and holes,
+-- broken poles and fences) stays for the next. Between two parts the stalkers, monsters and helicopters a part spawned
+-- near the player are released, the weapons the parts handed him are taken back (the lab save has none: two of a kind
+-- would make him dual-wield in the next part) and the state of every feature is logged ("ALLTEST state" lines).
+--   all              the whole CHAIN
+--   all:<a>+<b>...   only these parts, e.g. all:vision:fight+reboot (not ";" - it starts a comment in the ltx)
+-- Parts of this module's own (CHAIN entries "self:..."):
+--   self:enemy    a bandit 14 m ahead on open ground, made hostile: PASS when he takes the player as his enemy within 12 s (the
+--                 player in god mode meanwhile) - after a reboot (E74) the AI must see a live enemy again; unseen in 3 s
+--                 (a fresh spawn may face away and never turn in silence) the player is put into his memory as seen
+--   self:reboot2  one more reboot in the same game (a charge put in): PASS when the eye goes low (under 0.6 m) and he
+--                 stands up alive - the first reboot must leave nothing that stops the next
+--   self:reboot2dual  the same with two AK-74s in his hands (E70 dual-wield on as he goes down)
+-- Each part's own "AUTOTEST RESULT" becomes "ALLTEST part <name> => <result>" (tools/lab.py stops at the first
+-- AUTOTEST RESULT); one AUTOTEST RESULT at the end lists every part: PASS when all of them passed. A part that runs
+-- longer than PART_LIMIT is cut off as TIMEOUT. A part's pm_cinema.set_hour more than MAX_ADVANCE_H ahead keeps the
+-- time instead: a day's advance starves the player to death (a reboot, a charge gone) - not what a part tests. So the
+-- save's dawn is turned to noon once at the start (fed, watered, in god mode for the jump) and he is fed in every gap.
+-- Run it with a long timeout: lab.py --save all --timeout 2700.
+
+local CHAIN = {
+	"vision:fight",     -- E76: the vision on by J, three bandits, the lock, the card, the kill stamp
+	"dualaim:pistols",  -- E70: a Desert Eagle in each hand, each at its own bandit (the vision on)
+	"wounds:down",      -- E71: a bandit's leg shot until he goes down and sits wounded, his comrade called
+	"destruct:statics", -- E59: a pole shot down, a fence piece, an F1 at a slab, a lamp
+	"lights:actor",     -- E75: enemy rounds in the player's torch, flicker, dead, repaired
+	"self:enemy",       -- the AI takes the player as an enemy (before any reboot)
+	"reboot",           -- E74: the T-800 killed, the reboot, the looter at the body, up again
+	"self:enemy",       -- ... and again after the reboot
+	"self:reboot2",     -- E74: a second reboot in the same game
+	"self:enemy",       -- ... and the AI after that one
+	"reinforce",        -- E73: the military post attacked, the radio call, the squad, the Mi-24 (last: it makes the
+	                    --      military hostile for good)
+}
+local PART_LIMIT = 420000 -- ms of game time per part
+local SETTLE = 3000       -- ms between two parts (the released ones gone, the state logged)
+local MAX_ADVANCE_H = 4
+local RELEASE_R = 150
+local BANDIT = "esc_bandit_respawn_1"
+
+local st = nil
+local orig = {}
+
+local function trace(fmt, ...)
+	orig.trace("ALLTEST " .. string.format(fmt, ...))
+end
+
+local function info(fn, ...)
+	local f = level[fn]
+	if not f then
+		return "-"
+	end
+	local ok, r = pcall(f, ...)
+	if not ok then
+		return "error"
+	end
+	r = tostring(r):gsub("[\r\n]+", " | ")
+	return #r > 300 and r:sub(1, 300) .. "..." or r
+end
+
+-- every feature's switch and state, one line each
+local function log_state(tag)
+	local sw = {}
+	if mod_manager and mod_manager.MODS then
+		for _, m in ipairs(mod_manager.MODS) do
+			sw[#sw + 1] = m.id .. "=" .. (mod_manager.enabled(m.id) and "1" or "0")
+		end
+	end
+	trace("state %s switches %s", tag, table.concat(sw, " "))
+	trace("state %s vision active=%s targets=%d | %s", tag, tostring(pm_vision.active()), #pm_vision.targets(),
+		info("vision_info"))
+	trace("state %s dual_aim %s | reboot %s", tag, info("dual_aim_info"), info("pm_reboot_info"))
+	trace("state %s wounds %s | lights %s", tag, info("pm_wound_info"), info("lights_info"))
+	trace("state %s destruct %s", tag, info("destruct_info"))
+	trace("state %s statics %s | craters %s | props %s | trees %s", tag, info("statics_info"), info("craters_info"),
+		info("props_info"), info("trees_info"))
+	trace("state %s ram %s | actor health %.2f alive %s in car %s, %02d:%02d", tag, info("ram_info"), db.actor.health,
+		tostring(db.actor:alive()), tostring(db.actor:get_holder() ~= nil), level.get_time_hours(),
+		level.get_time_minutes())
+end
+
+-- the alife objects there as a part begins: never released after it
+local function snapshot()
+	local ids = {}
+	local sim = alife()
+	for id = 1, 65534 do
+		if sim:object(id) then
+			ids[id] = true
+		end
+	end
+	return ids
+end
+
+local function releasable(se)
+	if se.id == 0 or se.parent_id ~= 65535 then
+		return false
+	end
+	if IsStalker(nil, se:clsid()) or IsMonster(nil, se:clsid()) then
+		return true
+	end
+	local sec = se:section_name()
+	return sec:find("helicopter") ~= nil or sec:find("mi24") ~= nil
+end
+
+-- what the last part spawned (alive or dead) near the player, so the next part has the ground to itself: only objects
+-- that were not there when the part began (the level's respawners add their own far off) and within RELEASE_R of him
+local function release_new()
+	local sim = alife()
+	local n, shown = 0, {}
+	local ap = db.actor:position()
+	for id = 1, 65534 do
+		if not st.base[id] then
+			local se = sim:object(id)
+			if se and releasable(se) and se.position:distance_to(ap) <= RELEASE_R then
+				local what = string.format("%d %s %.0fm %s", id, se:section_name(), se.position:distance_to(ap),
+					se.alive and (se:alive() and "alive" or "dead") or "")
+				local ok = pcall(sim.release, sim, se, true)
+				if ok then
+					n = n + 1
+					if #shown < 25 then
+						shown[#shown + 1] = what
+					end
+				end
+			end
+		end
+	end
+	if #shown > 0 then
+		trace("released: %s", table.concat(shown, "; "))
+	end
+	return n
+end
+
+-- the parts' weapons, grenades and rounds out of the backpack (the lab save carries none)
+local function take_weapons()
+	local ids, names = {}, {}
+	db.actor:iterate_inventory(function(_, item)
+		local sec = item:section()
+		if sec:find("^wpn_") or sec:find("^grenade_") or sec:find("^ammo_") then
+			ids[#ids + 1] = item:id()
+			names[sec] = (names[sec] or 0) + 1
+		end
+	end, db.actor)
+	local sim = alife()
+	for _, id in ipairs(ids) do
+		local se = sim:object(id)
+		if se then
+			pcall(sim.release, sim, se, true)
+		end
+	end
+	if pm_dual and pm_dual.reset then
+		pcall(pm_dual.reset)
+	end
+	local list = {}
+	for sec, k in pairs(names) do
+		list[#list + 1] = k > 1 and (sec .. " x" .. k) or sec
+	end
+	return #ids, table.concat(list, ", ")
+end
+
+local function get_out_of_car()
+	if not db.actor:get_holder() then
+		return true
+	end
+	local dik = bind_to_dik(key_bindings.kUSE)
+	level.send_event_key_press(dik)
+	level.send_event_key_release(dik)
+	return false
+end
+
+-------------------------------------------------------------------------------------------------- this module's parts
+local function wait(ms)
+	local t = time_global() + ms
+	while time_global() < t do
+		coroutine.yield()
+	end
+end
+
+local function eye()
+	return device().cam_pos.y - db.actor:position().y
+end
+
+local function ahead(d)
+	local a = db.actor
+	local dir = a:direction()
+	dir.y = 0
+	if dir:magnitude() < 0.01 then
+		dir = vector():set(0, 0, 1)
+	end
+	dir:normalize()
+	local p = a:position()
+	for k = d, 6, -2 do
+		local q = vector():set(p.x + dir.x * k, p.y, p.z + dir.z * k)
+		local lv = level.vertex_id(q)
+		if lv < 4294967295 then
+			return level.vertex_position(lv), lv
+		end
+	end
+	return nil
+end
+
+-- this module's parts play on open ground: the lab save starts in Sidorovich's bunker, where no weapon comes to hand
+local OPEN = { l01_escape = vector():set(-149.80, -4.89, -49.70) } -- (pm_wounds_test's open ground, 60 m above the bunker)
+local function to_open_ground()
+	local p = OPEN[level.name()]
+	if p and db.actor:position():distance_to(p) > 8 then
+		db.actor:set_actor_position(p)
+		wait(1500)
+	end
+end
+
+local function own_enemy()
+	to_open_ground()
+	local a = db.actor
+	local p, lv = ahead(14)
+	if not p then
+		return "FAIL no ground ahead"
+	end
+	get_console():execute("g_god 1")
+	local se = alife():create(BANDIT, p, lv, a:game_vertex_id())
+	local npc
+	local t_end = time_global() + 15000
+	repeat
+		wait(200)
+		npc = level.object_by_id(se.id)
+	until npc or time_global() > t_end
+	if not npc then
+		get_console():execute("g_god 0")
+		return "FAIL the bandit never came online"
+	end
+	-- made hostile the way E74's own test makes its bandits (all_09/all_10: set_relation alone left a bandit 3.6 m off,
+	-- at noon, with no enemy and "sees the player false"), the camera on him
+	pcall(function()
+		npc:force_set_goodwill(-5000, a)
+	end)
+	npc:set_relation(game_object.enemy, a)
+	local t0 = time_global()
+	local got, last, seen_ms, tick, shown = nil, "none", nil, 0, nil
+	while time_global() - t0 < 12000 do
+		local e = npc:alive() and npc:best_enemy()
+		last = e and e:name() or "none"
+		-- a bandit spawned with his back to the player, in silence, never turns (all_enemy_01: 12 s at 14 m, "sees false";
+		-- the same spot after the reboot's gunfire: seen in 3.7 s). What is checked is whether the AI takes the player as
+		-- its enemy, not where a fresh spawn happens to look: unseen in 3 s, the player is put into his memory as seen
+		if not shown and not seen_ms and time_global() - t0 > 3000 and npc:alive() then
+			shown = time_global() - t0
+			pcall(function()
+				npc:make_object_visible_somewhen(a)
+			end)
+			trace("self:enemy not seen in 3 s: the player put into his memory as seen")
+		end
+		if npc:alive() then
+			local hp = vector():set(npc:bone_position("bip01_head"))
+			local ep = vector():set(a:bone_position("bip01_head"))
+			local d = vector():sub(hp, ep)
+			local yaw = math.atan2(d.x, d.z)
+			a:set_actor_direction(yaw)
+			local c = actor_camera(0)
+			c.yaw = yaw
+			c.pitch = -math.atan2(d.y, math.sqrt(d.x * d.x + d.z * d.z))
+			if not seen_ms and npc:see(a) then
+				seen_ms = time_global() - t0
+			end
+			if time_global() - t0 >= tick then
+				tick = tick + 2000
+				trace("self:enemy t=%.1f %.1f m: sees %s, enemy %s, goodwill %s, relation %s", (time_global() - t0) / 1000,
+					npc:position():distance_to(a:position()), tostring(npc:see(a)), last,
+					tostring(select(2, pcall(function() return npc:goodwill(a) end))), tostring(npc:relation(a)))
+			end
+		end
+		if e and e:id() == a:id() then
+			got = time_global() - t0
+			break
+		end
+		coroutine.yield()
+	end
+	local seen = npc:alive() and npc:see(a)
+	trace("self:enemy bandit %d %.1f m off: enemy %s, sees the player %s, relation %s, player alive %s health %.2f, "
+		.. "reboot %s", se.id, npc:position():distance_to(a:position()), last, tostring(seen),
+		tostring(npc:relation(a)), tostring(a:alive()), a.health, info("pm_reboot_info"))
+	wait(got and 1500 or 0)
+	pcall(alife().release, alife(), alife():object(se.id), true)
+	get_console():execute("g_god 0")
+	return got and string.format("PASS enemy in %d ms (%s)", got, seen_ms and string.format("seen at %d ms", seen_ms)
+		or (shown and "shown at " .. shown .. " ms" or "not seen")) or ("FAIL no enemy in 12 s (best enemy " .. last .. ")")
+end
+
+local function own_reboot2(dual)
+	if not (pm_reboot and pm_reboot.trigger) then
+		return "FAIL no pm_reboot"
+	end
+	to_open_ground()
+	if dual then -- two AK-74s: the T-800 dual-wields (pm_dual) as he goes down
+		for i = 1, 2 do
+			alife():create("wpn_ak74", db.actor:position(), db.actor:level_vertex_id(), db.actor:game_vertex_id(), 0)
+		end
+		wait(1000)
+		local a = db.actor
+		local g = a:object("wpn_ak74") -- one in its slot, in hand; its twin in the backpack (as pm_dual_aim_test arms)
+		local held = a:item_in_slot(2)
+		if held and g and held:id() ~= g:id() then
+			a:move_to_ruck(held)
+		end
+		if g then
+			a:move_to_slot(g, false)
+		end
+		wait(300)
+		a:activate_slot(2)
+		local t_end = time_global() + 8000
+		while not (pm_dual and pm_dual.is_on()) and time_global() < t_end do
+			wait(200)
+		end
+		wait(1500)
+		trace("self:reboot2 dual-wield %s mode %s", tostring(pm_dual and pm_dual.is_on()),
+			tostring(pm_dual and pm_dual.get_mode()))
+		if not (pm_dual and pm_dual.is_on()) then
+			return "FAIL no dual-wield"
+		end
+	end
+	get_console():execute("g_god 0")
+	db.actor.health = 1
+	pm_reboot.set_charges(1, 0)
+	wait(600)
+	local eye0 = eye()
+	local ok = pm_reboot.trigger(nil, true)
+	trace("self:reboot2 trigger %s, eye %.2f m, %s", tostring(ok), eye0, info("pm_reboot_info"))
+	local t0, low, seen, phases = time_global(), 99, false, {}
+	while time_global() - t0 < 25000 do
+		local act = pm_reboot.active()
+		seen = seen or act
+		if act then
+			low = math.min(low, eye())
+			local ph = (info("pm_reboot_info")):match("phase=(%d+)")
+			if ph and phases[#phases] ~= ph then
+				phases[#phases + 1] = ph
+			end
+		end
+		if seen and not act then
+			break
+		end
+		coroutine.yield()
+	end
+	wait(1500)
+	local up = db.actor:alive() and db.actor.health > 0.1
+	trace("self:reboot2 down %s, phases %s, eye low %.2f m, up %s health %.2f, %s", tostring(seen),
+		table.concat(phases, ","), low, tostring(up), db.actor.health, info("pm_reboot_info"))
+	return (ok and seen and low < 0.6 and up) and string.format("PASS eye low %.2f m", low)
+		or string.format("FAIL trigger %s down %s eye low %.2f m up %s", tostring(ok), tostring(seen), low, tostring(up))
+end
+
+local OWN = { ["self:enemy"] = own_enemy, ["self:reboot2"] = own_reboot2,
+	["self:reboot2dual"] = function() return own_reboot2(true) end }
+
+---------------------------------------------------------------------------------------------------------- the chain
+local function finish()
+	local all, list = #st.results > 0, {}
+	for _, r in ipairs(st.results) do
+		list[#list + 1] = r.part .. " " .. r.res
+		all = all and r.res:find("^PASS") ~= nil
+	end
+	st.done = true
+	portal_mod.setting, portal_mod.trace, portal_mod.finish_autotest = orig.setting, orig.trace, orig.finish
+	if orig.set_hour then
+		pm_cinema.set_hour = orig.set_hour
+	end
+	orig.trace("AUTOTEST RESULT " .. (all and "PASS" or "FAIL") .. " (all) " .. table.concat(list, "; "))
+	orig.finish()
+end
+
+-- the next part, or the end
+local function next_part()
+	st.i = st.i + 1
+	local part = st.chain[st.i]
+	if not part then
+		return finish()
+	end
+	st.name, st.part_t0, st.result = part, time_global(), nil
+	st.base = snapshot()
+	if OWN[part] then
+		st.cur, st.own = "all", coroutine.create(OWN[part])
+	else
+		st.cur, st.own = part, nil
+	end
+	trace("part %s begins (%d of %d)", part, st.i, #st.chain)
+end
+
+-- a part is over (its own finish_autotest, this module's part, or the time limit): back to this module for the gap
+local function part_over(res)
+	st.results[#st.results + 1] = { part = st.name, res = res or st.result or "DONE" }
+	trace("part %s => %s (%d s)", st.name, st.results[#st.results].res, (time_global() - st.part_t0) / 1000)
+	st.cur, st.own, st.name, st.gap_t0, st.gap_stage = "all", nil, nil, time_global(), 0
+end
+
+local function install()
+	orig.setting, orig.trace, orig.finish = portal_mod.setting, portal_mod.trace, portal_mod.finish_autotest
+	portal_mod.setting = function(key)
+		if key == "autotest" and st and not st.done then
+			if st.name and time_global() - st.part_t0 > PART_LIMIT then
+				part_over("TIMEOUT")
+			end
+			return st.cur
+		end
+		return orig.setting(key)
+	end
+	portal_mod.trace = function(msg)
+		msg = tostring(msg)
+		if st and not st.done and st.name and not st.own then
+			local r = msg:match("^AUTOTEST RESULT (.*)$")
+			if r then
+				st.result = r
+				msg = "ALLTEST part " .. st.name .. " result " .. r
+			elseif msg:find("^AUTOTEST armed") then
+				msg = "ALLTEST part " .. st.name .. msg:sub(9)
+			end
+		end
+		orig.trace(msg)
+	end
+	portal_mod.finish_autotest = function()
+		if st and not st.done and st.name and not st.own then
+			part_over()
+		end
+	end
+	if pm_cinema and pm_cinema.set_hour then
+		orig.set_hour = pm_cinema.set_hour
+		pm_cinema.set_hour = function(h)
+			-- the same advance as pm_cinema.set_hour makes (to h:00 ahead, a day less a bit if past h:00 already)
+			local dh = (h - level.get_time_hours() + 24) % 24
+			local dm = (60 - level.get_time_minutes()) % 60
+			if dm > 0 then
+				dh = (dh + 23) % 24
+			end
+			local adv = dh * 60 + dm
+			if adv > MAX_ADVANCE_H * 60 then
+				trace("kept the time %02d:%02d (%s asked for %02d:00, %.1f h ahead)", level.get_time_hours(),
+					level.get_time_minutes(), tostring(st and st.name), h, adv / 60)
+				return
+			end
+			return orig.set_hour(h)
+		end
+	end
+end
+
+local function gap()
+	local t = time_global() - st.gap_t0
+	if st.gap_stage == 0 then
+		get_out_of_car()
+		if db.actor:get_holder() and t < 4000 then
+			return
+		end
+		local n = release_new()
+		local w, wl = take_weapons()
+		get_console():execute("hud_draw 1")
+		get_console():execute("hud_crosshair 1")
+		if level.cine_cam_off then
+			pcall(level.cine_cam_off)
+		end
+		if db.actor:alive() then
+			db.actor.health = 1
+		end
+		trace("gap after %s: %d released, %d items taken back (%s)", tostring(st.chain[st.i]), n, w, wl)
+		st.gap_stage = 1
+	elseif st.gap_stage == 1 and t >= SETTLE then
+		local a = db.actor
+		if st.god then
+			st.god = nil
+			get_console():execute("g_god 0")
+			trace("at noon: %02d:%02d, health %.2f satiety %.2f thirst %.2f, god mode off", level.get_time_hours(),
+				level.get_time_minutes(), a.health, a.satiety, a.thirst or -1)
+		end
+		-- fed and watered before every part: a part's own time jump (up to MAX_ADVANCE_H) must not starve him
+		if a:alive() then
+			a.satiety = 1
+			if a.thirst then
+				a.thirst = 1
+			end
+			a.health = 1
+		end
+		log_state(st.chain[st.i] or "before the first part")
+		-- the vision stays on from its own part on: a part that turned it off is noted, and it goes on again
+		if st.i >= 1 and pm_vision.available() and not pm_vision.active() then
+			trace("the vision was off after %s: on again", tostring(st.chain[st.i]))
+			pm_vision.on(true)
+		end
+		st.gap_stage = 2
+		next_part()
+	end
+end
+
+function update()
+	if not db.actor or not db.storage[db.actor:id()] then
+		return
+	end
+	if not st then
+		local sc = orig.setting and orig.setting("autotest") or portal_mod.setting("autotest") or "all"
+		local want = sc:match("^all:(.+)$")
+		local chain = {}
+		if want then
+			for p in string.gmatch(want, "[^+;]+") do
+				chain[#chain + 1] = p
+			end
+		else
+			chain = CHAIN
+		end
+		st = { chain = chain, i = 0, results = {}, cur = "all", base = {}, gap_t0 = time_global() + 2000,
+			gap_stage = 1 }
+		install()
+		orig.trace("AUTOTEST armed (all) level " .. level.name() .. ", parts: " .. table.concat(chain, ", "))
+		for _, m in ipairs(mod_manager and mod_manager.MODS or {}) do
+			if not mod_manager.enabled(m.id) and m.id ~= "ai_bot" then
+				trace("switch %s was off: on", m.id)
+				mod_manager.set_enabled(m.id, true)
+			end
+		end
+		if mod_manager and mod_manager.apply then
+			pcall(mod_manager.apply)
+		end
+		-- the save stands at dawn (05:30) and the parts' own jumps to midday are kept (more than MAX_ADVANCE_H): at dawn
+		-- a bandit 14-18 m off never saw the player (all_09: self:enemy FAIL three times, "sees the player false"). One
+		-- jump to noon here, fed, watered and in god mode (the actor's condition update returns early in god mode, so
+		-- the jump's hours of hunger are not charged to his health); the god mode goes off in the first gap
+		local h = level.get_time_hours()
+		if orig.set_hour and (h < 9 or h >= 17) then
+			local a = db.actor
+			trace("to noon from %02d:%02d (health %.2f satiety %.2f thirst %.2f)", h, level.get_time_minutes(),
+				a.health, a.satiety, a.thirst or -1)
+			a.satiety = 1
+			if a.thirst then
+				a.thirst = 1
+			end
+			get_console():execute("g_god 1")
+			st.god = true
+			orig.set_hour(12)
+		end
+		log_state("start")
+		return
+	end
+	if st.done then
+		return
+	end
+	if st.own then
+		local ok, res = coroutine.resume(st.own)
+		if not ok then
+			trace("part %s error: %s", tostring(st.name), tostring(res))
+			part_over("FAIL error " .. tostring(res))
+		elseif coroutine.status(st.own) == "dead" then
+			part_over(res)
+		end
+	elseif st.cur == "all" then
+		gap()
+	end
+end

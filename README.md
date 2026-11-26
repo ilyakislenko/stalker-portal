@@ -56,6 +56,30 @@ Portal 2's mechanics into the Zone.
   a fence piece is thrown over; a lamp drops in a burst of glass. What falls hits whoever it reaches. Rounds open
   holes in plank fences that grow with every round; a broken piece takes its collision with it - no wall of air where
   it stood. Broken ones stay with the saved game.
+- **NPC wounds by body part** (engine patch E71): a round in a leg makes a stalker limp - slower, on SoC's own
+  wounded walk, which the game has always had and never used; a badly hurt leg puts him down: he staggers, drops his
+  weapon, goes down to the ground and sits wounded, moaning for help. A round in an arm knocks his
+  weapon out of his hand onto the ground; he then draws his pistol, goes to pick it up or runs. A heavily wounded one
+  may give up: he drops his weapon and lies pleading with the game's own wounded lines until a medkit heals him or
+  someone finishes him. Wounded ones call for help and their comrades near turn on the shooter. The damage is the
+  game's own; only the reactions are new.
+- **Radio reinforcements** (E73, scripts): a camp or post whose people see an attacker radios for help - the radio's
+  click, the caller's voice (the military's the game's own radio commander: "Приём, база! Нас атакуют!"), his line on
+  the HUD and the base's answer through his radio. A squad of that faction - the level's own respawn sections, so the
+  location's men, outfits and guns - comes from out of sight and runs in to the fight; the military on Cordon and
+  Agroprom send the Mi-24 with the second call, circling the fight with its gun and rockets. More dead bring more calls,
+  then the camp is quiet for ten minutes and the squads go home.
+- **The T-800's machine vision** (engine patch E76): J turns on the robot's own red vision, in the game and in a
+  replay from any camera - the series' After Effects HUD drawn by the renderer itself: the red grade, scan lines,
+  glow, grain, glitches on hits and locks; people and mutants glowing by body heat (only what is in sight - no
+  wallhack; an invisible bloodsucker shows as a heat shape); brackets springing onto every creature in sight and
+  following its bones, the priority target's card typed out with the game's own data (name, faction, rank, weapon,
+  health, distance, threat), a lock on the one under the crosshair, a kill stamp, data streams at the edges.
+- **Breakable lights** (engine patch E75): a round through a lamp kills it on any level - the Bar's hanging and wall
+  lamps, street lamps, the lights put into the level's own fixtures: a last flash, glass flying, sparks with an
+  electric pop, and the room goes dark lamp by lamp; it stays broken in the saved game. A round into a stalker's lit
+  head torch takes it out with sparks (he flinches and lives). Enemy rounds can break the player's own torch: it
+  flickers, then dies; switched on again out of fire it is fixed in a few seconds of fiddling.
 
 Work in progress. The full log of decisions, engine facts and pitfalls is in [MODLOG.md](MODLOG.md).
 
@@ -85,6 +109,9 @@ change them at the top of `tools/*.py` and in `tools/build_ogsr.cmd`.
    `tools/drone_fpv_hud.py` (the FPV display: built and rendered in After Effects 2027, then cut into DDS textures and
    `pm_fpv_atlas.script`; needs After Effects, ffmpeg and Pillow).
    The T-800 scenes: `tools/t800_voice.py` (Mole's thanks, cut from the game's own voice; needs ffmpeg).
+   The T-800's reboot (E74): `tools/reboot_hud.py` (the boot sequence's text atlas; Pillow, the system's Consolas
+   Bold) and `tools/reboot_sfx.py` (its sounds, synthesized; numpy, ffmpeg).
+   The machine vision (E76): `tools/vision_font.py` (its HUD's font atlas and grid; Pillow, the system's Consolas).
    Destruction: `tools/destruct_build.py` (the construction site's pieces and the chips), `tools/props_build.py` (the
    breakable props' pieces, cut from the game's own models; numpy).
 3. Install into the game: `python -I tools/deploy.py` (backs up, installs `mod/gamedata` + `_gen/gamedata`, adds
@@ -432,15 +459,417 @@ with it. Kept across level changes and with the saved game (`<save>.sav.statics`
 `level.statics_near(pos, radius, kinds)`, `level.statics_break(id, dir)`, `level.statics_probe(id)` (the level's
 collision met inside its box), `level.statics_debug(true)`. My Mods' destruction switch stops it.
 
-Not yet: broken pieces do not break again; the fallen models look darker than the lightmapped level around them;
-glass and small things, and the buildings of every level, are the next tracks.
+Not yet: broken pieces do not break again; the fallen models look darker than the lightmapped level around them.
+
+### Craters in the ground, holes in sheet metal (engine E60)
+
+A blast over earth, grass, dirt, sand or gravel digs a crater into the level's own collision: whoever stands there drops
+into it, what lies there rolls in. At load a pool of collision triangles (`pool_tris`, 49 152) is appended to the
+level's static model, all of them far under the level; a crater of radius r takes the ground's triangles in a square
+round it out of the collision (the parts of them outside the square come back clipped), lays a grid over the square -
+each point the ground's height there less depth x (1 - (rho / 1.05 r)^2) - hangs a skirt under its rim, and refits the
+model's tree (`CDB::MODEL::refit`, E60 in xrCDB: the pool's nodes are fitted again, the level's own only ever grow, so a
+fallen tree's triangles brought back by a load are still found; only the pool's nodes and their parents are walked).
+The radius is 0.42 x sqrt(the blast's hit) x sqrt(1 - its height over the ground / 1.6 m): an F1 on the ground 0.6 m,
+an RPG-7 0.94 m, between 0.25 and 1.8 m; the depth 0.4 x the radius, no deeper than 1.6 m with the craters dug there
+before; a wall, a slab or a trunk round it keeps it short of itself. It is drawn as an E56 dent of fresh earth (its own
+bowls, `grnd\grnd_dirt_dark`, with the same profile as the collision). Rounds into the ground dig a pit - an earth dent
+that grows with them; from 16 cm its collision is dug too, again each time it is a quarter wider. Kept across level
+changes and with the saved game (`<save>.sav.craters`): a save loaded on the level puts the ground back and digs the
+save's craters again. `[pm_craters]` in `config/portal_mod/pm_destruct.ltx`; `level.craters_info()`,
+`level.craters_depth_at(pos)`, `level.craters_make(pos, r)`, `level.craters_ground(pos)`.
+
+Tin, steel plate and slate (a garage's wall, a shed, a roof) take a small hole of their own from every round where it
+hits - 1-3 cm, a round within a few centimetres of one widens it (`hole_*_sheet`); plaster walls take dents and holes as
+concrete.
+
+Not yet: asphalt keeps E56's concrete dents without a crater; the AI's level graph does not know of craters (a stalker
+walks over one as over the old ground); only the 32 holes nearest the camera are drawn.
+
+### Glass (engine E61)
+
+Every piece of a `glas\*` texture on a level (a window's pane, a shop window, a greenhouse's or a hall's skylight, a
+lab's partition) is cut out by `tools/statics_build.py` as an object of its own with the level's glass collision under
+it - a big one in cells about 1.6 m (the Bar 166 panes, Rostok 663, Pripyat 132, Garbage 112). Glass lets rounds through
+whole (its shoot factor is 1, so the game sends no hit for it): the bullets' trace now hands each such crossing to the
+statics (queued from the bullets' thread, taken at the next update). One round or a blast that reaches it shatters a
+pane: its triangles leave the level (drawn and collision) and a burst of glass and its sound take their place - no
+body. Kept with the game like the poles. (Most of the zone's windows are painted on the walls' textures, with nothing
+behind them: those stay.)
+
+### Breaches (engine E62)
+
+A blast within 1.2 m of a flat wall of stone, concrete, brick or wood no thicker than 0.5 m opens it: a hole through it
+(drawn as the destruction's other holes; bullets fly through) on its faces 0.5 x sqrt(the blast's hit) x sqrt(1 - its
+distance / 1.2 m), x 0.8 for concrete, 1.3 for wood, less the thicker the wall (an RPG-7 at a 25 cm brick wall 0.84 m,
+an F1 half a metre off a 12 cm one 0.54 m), up to 1 m; kept off the floor and the ceiling on the blast's side and short
+of the wall's ends. Its collision is cut in a square inside it (`portal_mod_craters::breach`: the wall's faces in the
+square leave the collision, their parts outside come back from the craters' pool, the tree refitted), so whoever fits
+walks through. Another blast there widens it (the radii add as squares). A building's own pieces, poles, fences and
+panes are left to their own destruction. Kept with the game (the hole with the destruction's holes, the cut with the
+craters). `[pm_destruct]` `breach_*`. A wall's thickness is measured by a ray back from beyond it: the game's ray picks
+see only the front of a face, so a ray on from inside a closed wall never met its far side - until E62 only walls drawn
+with both sides of their faces took a breach or E54b's holes; now any closed wall up to 0.45 m takes the rounds' holes
+too.
+
+### NPC wounds (engine E71)
+
+The engine (`xrGame/portal_mod_wounds.cpp`) puts every round that hits a stalker down to the part it hit, by the bone's
+name - head, torso, left or right arm (the shoulder to the fingers), left or right leg (the thigh to the toes) - as the
+health it took, and sends what follows as events to `scripts\pm_wounds.script`, which does the rest with the game's own
+means. Thresholds in `config/portal_mod/pm_wounds.ltx` (health taken, 1.0 = a whole life). The damage is the game's
+own: an AK round (0.35) into a bandit in a jacket loses its 0.15 to the jacket and is scaled by the bone - about 0.2 in a
+leg, 0.1 in the chest, 0.04 in the forearm, 0.02 in the hand; a hit weaker than the jacket is cut to a tenth. So one round
+in a leg lames him and a second puts him down:
+
+- **Limp**: one leg has taken 0.05. Standing, he walks, runs and stands on SoC's `dmg_norm_` animation set (a full
+  limping locomotion in `stalker_animation.omf` the game loads and never plays; the few sets it lacks are taken from
+  `norm_`), at 0.62 of his walking and 0.55 of his running speed. The first leg round plays the game's own critical-hit
+  animation for that leg when the game allows one (standing, in combat, a weapon in hand). He calls for cover.
+- **Down**: both legs 0.32 together, one round of 0.25, or 0.12 each. When the critical-hit animation is over he drops
+  his weapon, goes down to the ground where he is (SoC's `idle_to_wounded_0`) and sits wounded (`wounded_idle_0`),
+  calling for help (`help_heavy`, `help_see` when he sees the player). SoC's own wounded scheme (`xr_wounded`) carries
+  him: he is out of the fight, enemies may come to finish him, and a medkit given in the game's own wounded dialog stands
+  him up. (No crawl: SoC has none - its unused `walk_fwd_crawl_0` is a hunched creep at a walk's height, the pelvis at
+  0.76-0.83 m against `wounded_idle_0`'s 0.27; the engine keeps it for scripts, `level.pm_wound_set(id, "crawl", 1)`.)
+- **Arm**: one round of 0.015 to an arm or the hand (at most once in 15 s). His weapon leaves his hand a quarter of a
+  second after (once the critical-hit animation is done) and falls as a physical item; the game's AI then draws what
+  else he has (a pistol), goes to pick the weapon up, or runs with nothing.
+- **Surrender**: under health 0.35 each hit has a 0.25 chance to make him give up (0.30 more when he is down, 0.25 more
+  with nothing in his hands, 0.25 more under 0.15 health; never Monolith or zombies, never a stalker under script
+  control). He drops his weapon and lies pleading (`wounded_heavy`, `_2` or `_3`, the `help_heavy` lines) until he is
+  healed or killed.
+- **Calls for help**: a limping or arm-hit stalker shouts for cover (`need_backup`); every alive comrade of his
+  community or a friend within 40 m, not wounded himself, gets the shooter into his memory as one who hit him (he turns
+  on him) and the nearest answers (`backup`); 10 s between one stalker's calls.
+
+A medkit (a health jump of 0.25 or more) heals every wound. Wounds are not saved: a loaded save starts with none.
+
+Bot API (scripts):
+
+- `pm_wounds.state(npc_or_id)` - nil when he has no wounds, else `{ legs = 0 | 1 (limps) | 2 (down: sitting
+  wounded), arms = 0 | 1 (an arm hit, his weapon dropped), surrendered = bool, crawling = bool (the engine's creep,
+  set only through `pm_wound_set`), parts = { head,
+  torso, arm_l, arm_r, leg_l, leg_r } (health each took), last = the part hit last, who = id of who hit him last (-1 none),
+  phase = nil | "fall" | "sit" | "surr" }`;
+- `pm_wounds.legs(o)`, `pm_wounds.arms(o)` (numbers as above), `pm_wounds.surrendered(o)` (bool);
+- `pm_wounds.list()` - `{ [id] = state }` of every wounded stalker online;
+- `pm_wounds.surrender(o)`, `pm_wounds.down(o, from_id)` - make him give up / go down now (true when it started);
+  `pm_wounds.heal(o)` - every wound gone;
+- the engine's side: `level.pm_wound_info(id)` (`"legs=1 arms=0 surr=0 crawl=0 head=0.000 torso=0.120 ... last=leg_l
+  who=0 last_dmg=0.180 t=12.3"`, `""` with no wounds), `level.pm_wound_events()` (the hits and reactions since the last
+  call, `"id kind part who dmg health;..."` - the script reads it each update), `level.pm_wound_set(id, key, v)` (`surrender`,
+  `crawl`, `legs`, `arms`, `clear`), `level.pm_wound_alert(id, who_id)`, `level.pm_wounds_switch(on)`,
+  `level.pm_wounds_on()`, `level.pm_wound_tune(key, v)` (the engine keys of `pm_wounds.ltx`; `debug` logs every wound).
+
+My Mods' **NPC Wounds** switch stops it in the engine and the script (E55's way: the engine reads `npc_wounds` from
+`mod_manager.ltx` when a level is made, the script sets it at a level's start and on Apply): no limp, fall, dropped
+weapon or surrender; stalkers down or surrendered are let go.
+
+### Two guns, two targets (engine E70)
+
+With a gun in each hand (the T-800's dual wield: a pistol or an automatic rifle in hand and its twin in the backpack)
+the right gun fires where the crosshair is and the left gun keeps a target of its own. By itself it takes the nearest
+enemy in sight that is not under the crosshair (nor the right gun's) within 75 m and within the arc a left arm has: 65
+deg out to the left, 22 in across the body, 40 up, 38 down from the view. The middle mouse button gives it the enemy
+under the crosshair instead (marked; pressed again on him it lets go). Only in sight: a ray from the eyes to the
+target's chest, head or pelvis through the level, never through a wall. The lock drops when the target dies, has been
+out of sight 0.4 s, out of the arc 0.9 s or past 85 m, and the next is picked; one it picked by itself gives way when
+the crosshair stays on him and another enemy is there.
+
+The left arm with its gun turns at its target about a point between its hand and its shoulder, easing in at up to 480
+deg/s (the HUD's own narrower field of view is allowed for: on the screen the barrel points at the man). Its rounds go
+where that barrel points - on the target once it is there - through the weapon's own fire: its spread, the camera's
+kick, the flash and the shell at the turned gun. The trigger fires both: pistols in turn (the right round at the
+crosshair, the left one at the left target), a rifle held both barrels at once (a round at each, two from the
+magazine; the doubled hit of "both" is off while a left target is held). The left gun does not fire by itself: on
+video two muzzles going off together at two men read as one machine splitting its fire, the shots come when the scene
+wants them, and the shared magazine is not spent on whatever walks into the arc.
+
+The HUD: a red bracket round each gun's target with П (right) or Л (left) at its corner and the distance under it; the
+left one closes in from wide as its gun swings over and blinks until the barrel is on (within 2 deg); a marked one says
+МЕТКА.
+
+Scripts and the bot: `pm_dual_aim.set_left_target(id)` (true when it took him: a living enemy in sight within the arc and
+75 m), `pm_dual_aim.clear_left_target(hold_ms)` (lets go; it picks by itself again after `hold_ms`),
+`pm_dual_aim.set_auto(on)` (whether it picks by itself; on by default), `pm_dual_aim.get_targets()` (the right gun's id,
+the left gun's id; nil for none), `pm_dual_aim.left_target()`, `pm_dual_aim.right_target()`, `pm_dual_aim.is_active()`.
+The engine's side: `level.dual_aim_set(id, point)` (point 0 the chest, 1 the head, 2 the pelvis), `level.dual_aim_clear()`,
+`level.dual_aim_target()`, `level.dual_aim_point(id, point)`, `level.dual_aim_error()` (degrees between the left barrel
+and its target, -1 none), `level.dual_aim_switch(on)`, `level.dual_aim_tune(yaw_out, yaw_in, up, down, deg_per_s, tau,
+pivot)`, `level.dual_aim_info()`.
+
+In the third person (a scene's camera, E36/E39's two-gun pose, engine E70b) the left arm, otherwise the right arm's
+mirror image, is turned from the shoulder at the left target (within 75 deg of the mirrored aim, eased the same way),
+its gun with it, and its rounds leave that gun's muzzle for the target once the arm is on it (within 6 deg).
+
+My Mods' **Split Targeting** switch stops it in the engine and the script (E55's way: the engine reads `dual_aim` from
+`mod_manager.ltx` when a level is made, the script sets it at a level's start and on Apply): no second target, the left
+gun mirrors the right one and every round goes to the crosshair.
+
+### Radio reinforcements (E73, scripts)
+
+`scripts\pm_reinforce.script` watches every camp and post of the level near the player - a smart terrain's gulag:
+the checkpoint on Cordon's road, the bandits' camp at the Garbage's depot, Duty's posts, the Army Warehouses' base -
+and reads its people's own AI: whom each sees as his enemy (`best_enemy`, `see`), who of them died. Settings in
+`config/portal_mod/pm_reinforce.ltx`.
+
+- **The alert**: one of the camp's people sees an enemy (the player or a stalker; mutants only with `monsters = 1`)
+  within `see_dist` (100 m).
+- **The call**: `radio_delay` (2.5 s) later the one of them who sees the attacker and stands nearest the camp's
+  centre, not wounded, radios: the radio's click and his voice from where he stands - the military use the game's own
+  radio commander (`script_replics\radio\commander`: "Приём, база! Нас атакуют!", "База! У нас перестрелка! Пришлите
+  поддержку!"), the others their own voice set's calls for help (`help\not_wounded`: "Братва, выручай!",
+  "Помогите!") - and a radio line on the HUD: `Рация • <the camp> • <his name>` and what he says.
+- **The answer**: `reply_delay` (4 s) later the base answers through his radio, under its hiss ("Отвечаю. Держитесь,
+  высылаю отделение."; with the Mi-24 the pilots' radio chatter after it), with how many men are coming and when.
+- **The squad**: `dispatch_<faction>` s after the call (the military 30, bandits 20, Monolith 15) they appear where
+  the player does not see them - the faction's own base on the level (`from_<faction>`), else its other camps here,
+  the level's changers, a ring 110-260 m out of sight - at least `spawn_min` (110 m) from the fight, on ground the
+  level's AI map reaches, and set out for it, spread round the fight. A man who gets no nearer under script in
+  `stuck_time` (6 s) goes on under his own AI with the attacker as his enemy and in his memory (the radio keeps him
+  on him), and the game's own combat AI walks him to the fight (in this engine that is how they come in: takes
+  reinforce_04/05); within `engage_dist` (40 m) or as soon as one sees the attacker he is let go to his own AI.
+  Who comes is the level's own: its respawn sections (`config\creatures\spawn_sections.ltx`), so the outfits, guns
+  and ranks are what the game gives that faction there - on Cordon soldiers and Spetsnaz, on the Garbage bandits,
+  Duty at the Bar, Monolith in Pripyat (`[pm_reinforce_<level>]` in the ltx; our copies `pm_rf_<section>` keep them
+  out of the camps' jobs on their way).
+- **The Mi-24**: on Cordon and Agroprom (where the game has its own Mi-24s) the military's second call brings one too:
+  it appears `heli_distance` (320 m) out, comes in at 30 m/s and, within 140 m, takes the attacker as its enemy and
+  circles the fight (50 m round, 30 m over the highest ground) with its gun and rockets - the engine's own helicopter
+  AI. Shot down, it burns and falls as the game's own do.
+- **Escalation**: two more of the camp dead since the last call (`escalate_kills`), or the last squad wiped out,
+  bring the next call - a bigger squad - `min_call_gap` (40 s) apart, at most `max_calls` (3) an alert, never more than
+  `max_alive` (18) reinforcements alive on the level.
+- **Calm and cooldown**: `calm_time` (75 s) with nobody of the camp seeing an enemy ends the alert; a camp that called
+  then stays quiet for `cooldown` (600 s). The squads walk back the way they came and are released out of the player's
+  sight (`despawn_dist`); a man who gets no nearer home in `home_stuck` (20 s) counts as back too. The Mi-24 flies off.
+
+Alerts, calls, cooldowns and the squads on their way are kept in the saved game (the actor's pstor `pm_rf`); a squad
+loaded on its way goes back.
+
+Bot API (scripts):
+
+- `pm_reinforce.camps()` - every watched camp: `{ id, name, title, community, type, pos, alert, state = "calm" |
+  "alert" | "calling" | "called" | "cooldown", attacker (id), calls, casualties, online, caller (id), caller_name,
+  cooldown (s left), eta (s until the nearest help arrives, 0 there, nil none), squads, called (ids) }`;
+- `pm_reinforce.camp(id_or_name)` - one of them; `pm_reinforce.all_camps()` - every camp of the level, watched or
+  not (`{ id, name, type, community, title, pos, members }`; `pm_reinforce.ready()` once the level's objects are swept);
+- `pm_reinforce.squads()` - `{ key, camp, community, kind = "foot" | "heli", phase = "dispatch" | "spawn" | "move" |
+  "fight" | "return" | "inbound" | "attack" | "leave" | "down" | "gone", step (the call), ids, alive, eta, from, spawn,
+  target, dist }`;
+- `pm_reinforce.called(camp)` - the ids of everyone called for it; `pm_reinforce.eta(camp)`;
+- `pm_reinforce.call(camp, attacker_id)` - the camp radios now as if attacked (for scenes);
+- `pm_reinforce.subscribe(fn)` / `unsubscribe(fn)` - `fn(event, data)` on `"alert"`, `"call"`, `"dispatch"`,
+  `"arrive"`, `"heli_down"`, `"calm"`;
+- `pm_reinforce.tune(key, value)` - any key of `[pm_reinforce]` for this game session (`dispatch_scale` multiplies
+  every dispatch delay).
+
+My Mods' **Radio Reinforcements** switch: no camp is watched, nobody calls; squads on their way are left to their own
+AI, a Mi-24 flies off.
+
+Not done: reinforcements by car. The engine has no AI driving a car along a path (the Niva is the player's only); it
+would need an engine patch.
+
+### Reboot instead of death (engine E74)
+
+When the player's health runs out and a charge is left, the T-800 is not killed: he goes down and reboots.
+
+- **The fall** (0-1.15 s): the knees give, he topples onto his side - the side with room (against a wall he slumps
+  onto it) - facing the one who killed him; the head hits the ground and bounces. A red flash, the picture tears, the
+  power drops out twice; КРИТИЧЕСКИЙ УРОН flashes, ОТКАЗ ПИТАНИЯ is typed.
+- **Black** (to 3.6 s): the picture dies; the BIOS is typed over the black (CYBERDYNE SYSTEMS СЕРИЯ T-800 МОДЕЛЬ 101,
+  АВАРИЙНОЕ ОТКЛЮЧЕНИЕ, ЗАПУСК С РЕЗЕРВНОГО КОНТУРА ПИТАНИЯ), relays clack, the heavy power-up hum starts.
+- **The machine vision** comes back red and monochrome in steps while the diagnostics run line by line:
+  НЕЙРОПРОЦЕССОР ОК ... ЭНЕРГОЯЧЕЙКА РЕЗЕРВ (the picture glitches), СЕРВОПРИВОДЫ 31 ИЗ 32 (a servo twitches the view),
+  ГИДРАВЛИКА ДАВЛЕНИЕ 74%, ОПТИКА КАЛИБРОВКА (two zoom pulses, then ОК), БРОНЯ, БОЕВАЯ ЗАДАЧА НЕ ВЫПОЛНЕНА; a load
+  bar; the reserve of reboots - or РЕЗЕРВНЫЙ КОНТУР ИЗРАСХОДОВАН and the countdown to the next; a bracket with the
+  distance on each man coming to the body.
+- **The world takes him for dead**: his health stays at 0 the whole time, so the game's own AI drops him as an enemy -
+  nobody shoots at the body - and monsters leave it alone (a locked corpse); every other hostile stalker within 45 m is
+  held where it stands, weapon ready, until he is up. The one who killed him and the nearest hostile stalker within
+  45 m come to the body (running from farther than 14 m, the last metres at a walk): the first kneels beside it and searches it (SoC's own kneeling
+  animation, the dynamite planting) and takes one small thing from the pack (food, medicine, ammunition - never what
+  is in a slot), the second stands over it. The machine gets up only once the first has knelt a while (up to 16 s in
+  all).
+- **Getting up** (2.4 s, at 12 s): a servo jolt, up onto the knees in two pushes with pauses, then standing; the man at
+  the body gets up off his knees, weapon up; СИСТЕМА ВОССТАНОВЛЕНА, ПРОДОЛЖЕНИЕ БОЕВОЙ ЗАДАЧИ. Health 50 %, the wounds
+  closed, the weapon back in his hands; the looters are let go to their own AI - and see him standing.
+- **The limit**: one charge, back after 300 s of play. With none left, or in a vehicle, the death is the game's own.
+- **Saves**: the game can be saved during a reboot (its main menu is the living one's); loaded, the reboot goes on from
+  where it was and spends no charge. The charges and the countdown are kept in the save (the actor's pstor `pm_rb_*`).
+
+The sound is made by `tools/reboot_sfx.py` (numpy + ffmpeg, nothing recorded): the failure (a power-down sweep, a
+breaker, the body's impact on the ground), relays, the power-up hum (a 50 Hz transformer drone swelling under an
+inverter whine), three servo motors, the optics' zoom, the rise (a jolt, two hydraulic pushes, the climb, a foot set
+down), back online. The HUD's lines by `tools/reboot_hud.py` (Consolas Bold, pale with a red glow, the series' style;
+Pillow). Settings: `config/portal_mod/pm_reboot.ltx` (the charges and the recharge, the health he gets up with, the
+phases' lengths, the eye over the ground lying - `eye_ground` 0.42 m, lower the grass hides everything - the roll, the
+machine vision's colour `vision_color` / `vision_add` / `vision_noise`, how many come to the body and from how far).
+
+Bot API - the engine (`level.*`):
+
+- `level.pm_reboot_info()` - `"on= active= phase= t= total= fall= dark= vision= rise= total_max= charges= max=
+  recharge= killer= gen= yaw= side= health= slot="` (phase 0 none, 1 the fall, 2 down - black, 3 the boot, 4 the rise;
+  t s since the death; recharge s until the next charge);
+- `level.pm_reboot_active()`, `level.pm_reboot_phase()`, `level.pm_reboot_time()` (-1 none), `level.pm_reboot_charges()`;
+- `level.pm_reboot_trigger(killer_id, force)` - down now as if `killer_id` (-1: himself) had killed him; `force` puts a
+  charge in if none is left. Never a real death: false (nothing happens) when switched off, no charge, in a vehicle
+  or already down;
+- `level.pm_reboot_set_charges(n, recharge_left)`, `level.pm_reboot_enable(on)` / `level.pm_reboot_enabled()`,
+  `level.pm_reboot_extend(s)` (holds the rise, up to `total_max`), `level.pm_reboot_fx(kind, k)` (1 a servo twitch,
+  2 a zoom pulse of k deg, 3 a glitch), `level.pm_reboot_reload()` (the ltx again).
+
+Scripts (`pm_reboot.*`): `state()` - `{ on, active, phase, t, total, charges, max, recharge, killer, looters = {{ id,
+state = "wait" | "go" | "kneel" | "stand" | "gone", role = "search" | "watch" }}, taken = { sections } }`;
+`active()`, `charges()`, `trigger(killer, force)` (a game_object, an id or nil), `set_charges(n, recharge_left)`.
+
+My Mods' **T-800 Reboot** switch: every death is the game's own (a reboot under way finishes).
+
+Not done: the third-person body stays standing where he fell (the first-person view is the point; a replay or a
+scene camera would show it).
+
+### Machine vision (engine E76)
+
+**J** turns on the T-800's own vision, in the game and in a replay (E53) from any of its cameras; J again turns it off.
+It is drawn by the renderer itself, after the frame's own grade and before it goes out: no overlay, no After Effects.
+While it is up the game's own HUD (minimap, bars, news, crosshair) is put away, as in the AE takes, and comes back after.
+
+- **The look** is the series' After Effects HUD's: the picture graded to a red tritone, scan lines (every 7.5 px at
+  1080p, like the comp's S_ScanLines), a slow sweep bar, glow on the HUD and on what is hot, film grain, chromatic
+  aberration growing toward the edges, a vignette. Short digital glitches tear it on a hit (by how much it took), on a
+  target lock and while it boots.
+- **Heat**: people and mutants glow by body heat from the frame's own heat buffer, so only what is in sight glows - a
+  wall in front hides a man as it hides him from the eye; no wallhack. The dead cool down over 20 s. An invisible
+  bloodsucker shows as a hot shape where it stands (its model stamped into the heat buffer, behind walls hidden too),
+  with a dashed box, a heat reading and a scanner ring.
+- **Targets**: every creature in sight within 120 m (rays from the eye to its head, chest and pelvis through the level)
+  gets brackets round all its bones, following them as it moves, falls or crawls; they spring onto it from wide with an
+  overshoot. Each has its number (Ц-01 ...), its distance and a health bar. The priority target - the locked one, else
+  the biggest threat (hostile, its weapon on the robot, armed, near) - gets a card typed out with the game's own data:
+  number and threat, name, faction and rank, weapon, health and distance. The one nearest the crosshair is locked after
+  0.4 s: a reticle closes on its head and ЗАХВАТ blinks. A kill: the box goes solid, a cross, ЛИКВИДИРОВАН.
+- **The edges**: the mode (ОБЗОР / ЗАЧИСТКА / ЗАХВАТ ЦЕЛИ), power, servos and the count of hostiles and targets, a
+  compass tape, a hex stream, a data column, the telemetry (azimuth, elevation, position, the clock), an event log typed
+  as things happen, and after a hit the AE comp's **ВНЕШНИЕ ПОВРЕЖДЕНИЯ** box (hits counted up, the suit's and the
+  endoskeleton's damage, how bad it is) for 8 s.
+
+Settings and every word on the screen in `config\portal_mod\pm_vision.ltx` (the key, the range, the colours, the
+look's strengths, `hide_game_hud` / `hide_crosshair`, the HUD's Russian text, the factions' and mutants' names; a text
+with spaces goes in quotes, the game's ini reader drops spaces outside them). The font is Consolas like the AE HUD's,
+rendered into an atlas by `tools/vision_font.py` from the user's own Windows fonts.
+
+**For After Effects**: `level.vision_export(1)` draws the HUD layer alone over black with its alpha kept (screen it, or
+key it, over the plate in AE for Sapphire's glows - the brackets sit exactly on the game's bones), `vision_export(2)`
+the graded picture without the HUD, `vision_export(0)` both again.
+
+Scripts and the bot: `pm_vision.targets()` - a table, one entry per target in sight: `id`, `num`, `name`, `faction`,
+`rank`, `weapon`, `health` (0..1), `dist` (m), `threat` (0..1), `hostile`, `aiming` (its weapon on the robot),
+`visible`, `monster`, `ghost`, `locked`, `primary`, `x`, `y` (its box's middle on the screen, 0..1); it works from a
+coroutine too (`level.vision_targets()` gives the same table but only outside one: luabind puts a table it returns on
+the main thread; `level.vision_targets_text()` is the raw list, a line per target, `key=value` by tabs).
+`pm_vision.on(on)`, `pm_vision.toggle()`, `pm_vision.active()`, `pm_vision.available()` (an E76 engine and the switch
+on); in the engine: `level.vision_on(on)`, `level.vision_toggle()`, `level.vision_active()`, `level.vision_info()` (a
+line: the switch, on, the counts, the lock), `level.vision_tune(name, value)` (`tint`, `heat`, `scan_lines`, `grain`,
+`aberration`, `vignette`, `glow`, `range`, `glitch`), `level.vision_export(mode)`, `level.vision_reload()` (reads
+pm_vision.ltx again), `level.vision_switch(on)` (My Mods).
+
+My Mods' **Machine Vision** switch turns it off in the engine (read from `mod_manager.ltx` when a level is made, set at
+a level's start and on Apply): J does nothing and an open vision fades out.
+
+### Vehicle ramming (engine E72)
+
+The Niva, the other cars and the junk bike (E46, E51, E52) break what they are driven into, by their speed and mass:
+plank, chain-link and concrete fence pieces, poles and lamps (E59), trees (E58), the construction site's walls on Wild
+Territory (E54), crates, barrels, chairs and the other breakable props (E57), and door and gate leaves. The engine
+(`xrGame/portal_mod_ram.cpp`) looks a little ahead of each moving car every frame: the car's box, lifted 0.3 m off the
+ground and stretched along its velocity by `speed x 0.12 s + 0.35 m`, is queried against the level's collision. A wall
+face it is about to meet that belongs to a breakable thing is broken before the car touches it - otherwise the solid
+level would stop the car dead on the first physics step - and the car pays for it: the energy the thing takes
+(`j_<kind>` joules a hit point in `config/portal_mod/pm_ram.ltx`) comes off its kinetic energy (`v' = v sqrt(1 -
+paid / E)`), and the blow dents it (a strike of `paid x 1.2e-4`, never below the cars' own crash floor). What breaks
+falls by the destruction's own physics: a fence piece is thrown over, a pole's top turns over its stump away from the
+car, a tree comes down by its root in the car's direction, a wall's pieces go as rubble and the solver brings down what
+they held. Horizontal faces never break (driving on slabs, roads and floors), wires are left to their poles, and what a
+car cannot pay for stops it: a fence piece costs about 30-60 kJ, a concrete slab 90-100 kJ, a wooden pole 20 kJ, a
+thin tree 15-40 kJ, a building's wall panel 30-80 kJ - a Niva at 50 km/h carries about 130 kJ. Props and doors are
+physics objects and are met by contact (the car's own contact callback): a prop is struck by the reduced-mass energy of
+the hit, a door or gate leaf rammed at 5 m/s or more (7 m/s for a leaf over 150 kg) comes off its hinge and flies on
+with the car's speed; the door's scheme lets go of it and it stays off in the save (`pm_ram.script`, the actor's
+pstor). Everything is logged as `* [ram]` lines with `level.ram_debug(true)`.
+
+Ramming spots (`pm_ram.SPOTS`, for the bot and the lab; each with where to start, which way to drive and how fast):
+- Wild Territory (`l06_rostok`), `stroyka`: the construction site's ground floor wall (E54's pieces); its start is
+  found where the pieces stand (the longest open run of ground before the wall, both ways checked);
+- every level's plank, chain-link and concrete fences (E59): the lab's `ram:fence` and `ram:concrete` find the nearest
+  piece with 24 m of open ground before it (Army Warehouses' concrete fence round the Freedom base).
+
+Bot API (scripts):
+
+- `pm_ram.enabled()` - My Mods' switch;
+- `pm_ram.spots(level_name)` - the level's spots: `{ { name, what, from = vector, dir = vector, kmh } }` (drive from
+  `from` along `dir` at `kmh` or more; the car's own driving is the cars' API, E46);
+- `pm_ram.last_events` - the last 64 things cars broke: `{ kind = "statics" | "tree" | "piece" | "prop" | "door", id,
+  pos = vector, kj = energy taken, v0, v1 = the car's speed before and after (m/s), t = time_global() }`;
+- the engine's side: `level.ram_events()` (`"kind|id|x|y|z|kJ|v0|v1;..."` since the last call - the script reads it
+  each update), `level.ram_info()` (counters), `level.ram_debug(on)`, `level.pm_feature_set("ram", on)`,
+  `level.pm_feature("ram")`.
+
+My Mods' **Vehicle Ramming** switch stops it in the engine (its own switch, read from `mod_manager.ltx`'s `ram` line
+when a level is made and set from the script at a level's start and on Apply): cars stop at fences and walls as in the
+game itself. The destruction switch stops the breaking of walls, fences, poles, trees and props too (doors still come
+off).
+
+### Breakable lights (engine E75)
+
+The engine (`xrGame/portal_mod_lights.cpp`) lets rounds kill the lights of any level. Under OGSR's renderer a level's
+lights are its `hanging_lamp` objects (the level's compiled lights are baked into its lightmaps): a lamp with a model
+of its own, its bulb on a light bone (the Bar: 51 - wall, ceiling and street lamps), or a bare light the level's
+designers put into one of the level's own fixtures (the Bar: 9). A round that passes within 0.16 m of a lamp's bulb
+(0.22 m of a bare light), or hits the level within 0.4 m of one (its fixture), breaks it: the light goes out with a
+last flash, glass flies (`hit_glass_01`, the bottle burst), sparks with the electric pop and crackle, and the level's
+hemi lights next to it (they light only creatures) go out too. A bare light inside one of E59's lamps or on a pole E59
+brings down flickers out with it, and shooting it drops that lamp. A broken lamp stays dark: its health 0 is written
+into the save (the lamp's own server object) and scripts can't turn it on again.
+
+Head torches: a stalker's lit torch is a 7.5 cm target at its lens (it rides on his head). A round that meets it stops
+in it: the torch goes out for good (condition 0, kept in saves), sparks, and the stalker flinches (a light knock, he
+knows who shot) but lives. A round into his head right at the torch takes it too.
+
+The player's torch: an enemy round in the head (55 %), the neck (35 %) or the chest (8 %) breaks it a step - whole,
+then flickering (a loose contact: bursts of dropouts, now and then a long one, with a crackle), then dead. The repair:
+switch it on after 8 s with no enemy round - 3 s of fiddling (the light off, clicks), then it is whole and lit;
+switched on under fire, a flickering torch comes on flickering and a dead one only clicks. The damage stays with the
+torch (its condition, in saves). Values in `config/portal_mod/pm_lights.ltx`.
+
+Not covered: projectors (`CProjector`, not on SoC's levels), lights with no lamp to shoot; blasts break lamps only
+through the game's own hanging-lamp health.
+
+Bot API (scripts):
+
+- `pm_lights.near(pos, radius)` - `{ {id, kind = "lamp" | "light", state = "on" | "off" | "broken" | "dying", pos,
+  range, dist}, ... }`, nearest first; `pm_lights.lit_count(pos, radius)`;
+- `pm_lights.torches(pos, radius)` - stalkers wearing a torch: `{ {npc_id, torch_id, state = "on" | "off" | "broken",
+  pos (its lens), dist}, ... }`; `pm_lights.torches_on(pos, radius)` - `{ npc_id, ... }` of the lit ones;
+- `pm_lights.actor_torch()` - `"none" | "ok" | "flicker" | "dead" | "repair"`;
+- `pm_lights.break_light(id)`, `pm_lights.break_torch(npc_id)`, `pm_lights.torch_pos(npc_id)`, `pm_lights.info()`;
+- the engine's side: `level.lights_near(pos, radius)` (`"id|kind|state|x|y|z|range|dist;..."`),
+  `level.lights_torches(pos, radius)` (`"npc|torch|state|x|y|z|dist;..."`), `level.lights_info()`,
+  `level.lights_break(id)`, `level.lights_torch_break(id)`, `level.lights_torch_pos(id)`, `level.lights_actor_torch()`,
+  `level.lights_actor_torch_damage()`, `level.lights_actor_torch_repair()`, `level.lights_enable(on)`,
+  `level.lights_enabled()`, `level.lights_debug(true)` (a log line for each round that finds a light).
+
+My Mods' **Breakable Lights** switch stops it in the engine (its own switch, read from `mod_manager.ltx`'s `lights` line
+when a level is made and set from the script at a level's start and on Apply): nothing new breaks, every torch works
+as a whole one (its damage is kept for when it is switched on again); broken lamps stay dark.
 
 ## My Mods
 
 The main menu has a **My Mods** button (between Save and Options). It opens a window with a switch for each mod. Apply
 saves the switches to `mod_manager.ltx` in the game's app data folder, never into a save. A switched-off mod only stops
 acting: its keys do nothing, its scripts are not updated, its hooks do not fire. Its items and config sections stay in
-the game, so every save loads with any combination of switches.
+the game, so every save loads with any combination of switches. The window shows nine switches a page; `<` and `>`
+under them turn the pages (the page count between them).
 
 | Switch | Switched off |
 |---|---|
@@ -453,6 +882,13 @@ the game, so every save loads with any combination of switches.
 | Destruction | no chips, holes or broken pieces from bullets or blasts, nothing more gives way; pieces already falling land as they are, crushing no one; what was destroyed stays as it lies, in saves too |
 | T-800 | no armour, door kicks, gun in each hand or weight limit; the M134's barrels rest |
 | AI Bot | (shown when its script `bot_core` is in the game) the bot is not updated |
+| NPC Wounds | stalkers take hits as in the game itself: no limp, fall, dropped weapon, surrender or calls for help; those down or surrendered are let go |
+| Radio Reinforcements | no camp is watched and nobody calls; squads on their way are left to their own AI, a Mi-24 flies off |
+| Split Targeting | with a gun in each hand both guns aim at the crosshair again: no second target, no brackets, the left gun does not turn |
+| T-800 Reboot | every death is the game's own (a reboot under way finishes) |
+| Machine Vision | J does nothing; an open vision fades out and the game's own HUD comes back |
+| Vehicle Ramming | cars stop at fences, poles, trees and walls as in the game itself; doors and props hold (what was broken stays broken) |
+| Breakable Lights | rounds pass lamps and head torches as in the game itself; every torch works as a whole one; broken lamps stay dark |
 
 The engine's side of a feature (the Mi-24, the cars, the replay, the destruction) is switched in the engine too (E55):
 the engine reads the same file when a level is made, and the script sets it at each level's start and on Apply
@@ -508,4 +944,70 @@ until it breaks, filmed from the side as it falls; a wooden fence piece over 1 m
 slab, a wooden fence or a pole; a lamp shot; a pole broken by `level.statics_break` onto a flesh in its fall line; a
 piece of each fence kind broken by script with `level.statics_probe` before and after - the level's collision across
 its own box, none left; PASS when the pole lies, the F1 broke something, the flesh was struck and no piece left a wall
-of air).
+of air). `destruct:craters` (engine E60, any level with open soil, the save's spot - save `agro`: an F1 on flat soil with
+nothing standing within 3 m digs a crater, the ground's collision under it lower; the player put at its middle comes to
+rest in it; a second F1 there deepens it; 45 AK-74 rounds into the ground a few metres off dig a pit (its deepest point
+within 0.6 m of the aim, the rounds spread); PASS when all four), `destruct:sheets` (engine E60, a level with tin, steel plate or slate 3-12 m from the save's spot: the AK-74 at
+eight spots of a sheet; PASS when all but two opened a hole of their own), `destruct:glass` (engine E61, a level with
+panes within 300 m of the save's spot - save `bar`: one AK-74 round from 6 m at the nearest pane in plain sight, the
+collision of its row's panes probed before and after; an F1 2.5 m before another; PASS when the round took one pane
+(that one or the one beside it) with none of its collision left and the F1 shattered the other), `destruct:breach` (engine E62, a level with a thin wall 2-7 m from a walkable spot within 240 m
+of the save's, no fence or pole of the statics within 6 m - save `agro`: an F1 0.35 m before its face at its foot, a second at the same spot, rays through the hole on a grid, the
+player crouching and walking at it for 3.5 s - through or stopped is logged; PASS when the first breached it with a ray
+through and the second kept or widened it). `wounds` (engine E71, any level, from open flat ground near the save's spot with no stalker within 90 m - save `svalka`;
+every round a script hit of an AK round's power, 0.35: a loner walking on his own (no script control), filmed from his
+side, takes a round in his left calf (given as his own, so he walks on) - PASS when he limps and is slower by a fifth;
+a bandit fighting the player takes rounds in his right thigh until his leg goes (two) - PASS when 4 s after he sat
+wounded his pelvis is under 0.5 m over the ground and his hands empty, his comrade 9 m off logged; a bandit with a PM given to him takes a round in his right forearm - PASS when the weapon he held lies on the ground and in 14 s he holds one again (drawn or picked up); a bandit takes rounds in the chest
+with the surrender chance set to 1 - PASS when he gives up and still lies wounded (pelvis under 0.5 m) and alive 14 s
+later; My Mods' NPC Wounds switched off - PASS when a loner's leg round leaves him walking as before and the engine records
+nothing; saved as `pm_wounds_test` while a loner limps and loaded - PASS when no wound is left and a new round lames him
+again; `wounds:limp`, `wounds:down`, `wounds:arm`, `wounds:surrender`, `wounds:switch`, `wounds:save` for one part). `reboot` (engine E74, any level, from open flat ground near the save's spot - save `all`:
+three bandits 22 m off open fire on the player in god mode, after 3 s of it he goes down as if the nearest had killed him
+(`level.pm_reboot_trigger`); PASS when the phases run in order with the eye under 0.6 m over the ground, no bandit fires
+while he is down, the first looter kneels within 2.5 m of the body and he stands up alive with about half his health and
+one charge less), `reboot:save` (down the same way, the game saved 6 s into the reboot and loaded back: PASS when the
+reboot goes on from about where it was, no charge spent by the load, and he stands up), `reboot:all` (both in one game start: the
+first, then down again with the save and the load; one result for each).
+`vision` (engine E76, Cordon - save `all`:
+three bandits 13-22 m off on open ground; the vision turned on by its key J, the boot, the view swept across them and
+held on each - the lock, the card - with single AK rounds until he falls (helped by a script hit after 2.5 s, logged),
+the third shooting at the robot; then a bloodsucker 14 m off going invisible as it attacks: its heat shape; PASS when
+a bandit went down and the ghost was read out as heat), `vision:fight`, `vision:ghost`, `vision:replay` (the fight
+recorded and played back from an orbiting camera with the vision on: PASS when the replay's puppets were read out),
+`vision:export` (the HUD layer alone over black, then the plate without it).
+`lights` (engine E75, any level at night - save `bar`, the hour set to 23: every light within 400 m logged; the densest
+cluster of lit lights with a spot among them outside the level's no-weapon zones (the Bar's 100 Rads hides the weapon);
+My Mods' Breakable Lights switched off and two AK rounds at the nearest lit bulb - PASS when it stays lit - then on
+again; the AK one round at a time at each lit bulb in plain sight, then at those seen through a mesh or bars, up to
+three rounds each - PASS when two or more broke and no more than a third of the room is lit; a stalker held by script
+4-9 m off with his torch on, in plain sight (nine rays round his head reach it: a grate in between stops every round),
+single rounds at its lens - PASS when it is broken and he lives; the player's torch broken
+by two enemy rounds (`level.lights_actor_torch_damage`) - flickering, then dead, switched on under fire still dead,
+then the torch key out of fire - PASS when it repairs and is whole 3.5 s later; the switch off, saved as
+`pm_lights_test` and loaded - PASS when the broken lights and the stalker's torch are still broken and the engine's
+switch loaded off), `lights:scan`, `lights:room`, `lights:torch`, `lights:actor` for one part.
+`dualaim` (engine E70, save `all`: the T-800 with two Desert Eagles, two bandits held standing 11 m off - one ahead,
+one 34 deg to the left - the view on the one ahead, single shots until both are down; then two AK-74s, the trigger
+held - PASS when both fall within 0.8 s, the one ahead the right gun's and never the left gun's), `dualaim:pistols`,
+`dualaim:rifles` for one, `dualaim:mark` (the auto lock, the middle mouse button, the bot's set and clear),
+`dualaim:honest` (a bandit behind a wall never locked), `dualaim:tp` (E70b: the same under a scene's camera - the
+left arm onto the left man, its rounds from its own muzzle), `dualaim:load` (a save loaded with two guns out).
+`all` (every feature in development at once - one build of the whole engine tree, one game, save `all` on Cordon; this
+module's own parts put the player back on the save's spot, open ground at (-149.8, -4.9, -49.7), first): the parts run
+one after another in the same game - `vision:fight`, `dualaim:pistols`, `wounds:down`, `destruct:statics`,
+`lights:actor`, the AI's enmity checked (`self:enemy`: a bandit spawned 14 m ahead, made hostile as E74's test makes
+its bandits, must take the player as his best enemy within 12 s; a fresh spawn may stand with his back to the player
+and never turn in silence, so unseen in 3 s he is given the player as seen - what is checked is the enmity, before and
+after the reboots), `reboot`, `self:enemy` again, a second reboot in the same game (`self:reboot2`: down by
+`pm_reboot.trigger`, PASS when the eye goes under 0.6 m and he is up after it), `self:enemy`, `reinforce` (last: it
+leaves the military hostile). A part's own lines are logged as `ALLTEST part <name> ...`, its result as
+`ALLTEST part <name> => PASS|FAIL ...`, the whole as `AUTOTEST RESULT PASS|FAIL (all) <part> <result>; ...`. Every My
+Mods switch is turned on first, and the save's dawn (05:30) is turned to noon once, the T-800 fed, watered and in god
+mode for the jump (the actor's condition update stands in god mode, so the hours of hunger are not charged to his
+health). Between two parts the player is put out of a car, the stalkers and mutants that part made within 150 m are
+released (logged), his weapons taken, the HUD and the camera given back, the vision turned on again if a part left it
+off, his health, food and water filled and the state of every feature logged (`ALLTEST state <part> ...`); a part gets
+at most 7 minutes; a part's own time jump of more than 4 hours is not made (a full day starved the T-800 into a
+reboot). `all:<part>+<part>...` runs those parts only (`+`: `;` starts a comment in the ltx), e.g.
+`all:vision:fight+reboot`; `self:reboot2dual` is the second reboot with an AK-74 in each hand.

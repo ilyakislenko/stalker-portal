@@ -61,10 +61,14 @@ function on_actor_reinit(binder)
 	actor:set_callback(callback.on_use_vehicle, pm_car.on_use)
 	kit_checked = false
 	pm_doors.reset()
+	pm_ram.reset() -- E72: the doors cars tore off are read again from this save
 	pm_dual.reset()
 	pm_armor.reset()
 	pm_drone.reset()
 	pm_heli.reset()
+	pm_reinforce.reset() -- E73: the radio reinforcements read their squads and cooldowns from this save
+	pm_wounds.reset() -- E71: NPC wounds start afresh with a new game, a loaded save or a level
+	pm_reboot.reset() -- E74: the reboot's HUD and looters go with the old actor; the save's record is read again
 	if mod_manager then
 		mod_manager.push_engine() -- My Mods: the engine's side of the switches (E55)
 	end
@@ -86,9 +90,22 @@ function on_actor_destroy(actor)
 	actor:set_callback(callback.on_use_vehicle, nil)
 	pm_drone.destroy() -- its mini screen leaves the HUD with the level
 	pm_heli.destroy() -- the pilot's display too
+	pm_reinforce.destroy() -- E73: the radio's sounds stop with the level
+	pm_reboot.destroy() -- E74: the reboot's HUD window leaves the HUD with the level (closed after a load it crashed)
+	if pm_dual_aim then
+		pm_dual_aim.destroy() -- E70: the split targeting's brackets leave the HUD with the level too
+	end
 end
 
-local SCENARIOS = { boots = "pm_test", gallery = "pm_gallery", portals = "pm_portal_test", gun = "pm_gun_test", bar = "pm_bar_test", npc = "pm_npc_test", walk = "pm_walk_test", mods = "pm_mods_test", mirror = "pm_mirror_test", stutter = "pm_stutter_test", cine = "pm_cinema", scout = "pm_scout", underpass = "pm_underpass", topo = "pm_topo", kick = "pm_kick", wolf = "pm_wolf", t800 = "pm_t800", car = "pm_car_test", heli = "pm_heli_test", heli_real = "pm_heli_real", drone = "pm_drone_test", replay = "pm_replay_test", destruct = "pm_destruct_test" }
+local SCENARIOS = { boots = "pm_test", gallery = "pm_gallery", portals = "pm_portal_test", gun = "pm_gun_test", bar = "pm_bar_test", npc = "pm_npc_test", walk = "pm_walk_test", mods = "pm_mods_test", mirror = "pm_mirror_test", stutter = "pm_stutter_test", cine = "pm_cinema", scout = "pm_scout", underpass = "pm_underpass", topo = "pm_topo", kick = "pm_kick", wolf = "pm_wolf", t800 = "pm_t800", car = "pm_car_test", heli = "pm_heli_test", heli_real = "pm_heli_real", drone = "pm_drone_test", replay = "pm_replay_test", destruct = "pm_destruct_test", dualaim = "pm_dual_aim_test" }
+
+SCENARIOS.ram = "pm_ram_test" -- E72: a car rams through a wall (ram, ram:fence)
+SCENARIOS.reinforce = "pm_reinforce_test" -- E73: an attacked post radios for help (reinforce, reinforce:probe)
+SCENARIOS.lights = "pm_lights_test" -- E75: lamps and head torches shot out at night (lights, lights:scan, :room, :torch, :actor)
+SCENARIOS.wounds = "pm_wounds_test" -- E71: NPC wounds (wounds, wounds:limp, :crawl, :arm, :surrender)
+SCENARIOS.reboot = "pm_reboot_test" -- E74: a reboot instead of the death (reboot, reboot:save, reboot:all)
+SCENARIOS.vision = "pm_vision_test" -- E76: the T-800's machine vision (vision, vision:fight, :ghost, :replay, :export)
+SCENARIOS.all = "pm_all_test" -- every feature in development at once, one game, one build (all, all:<part>+<part>)
 
 -- The mod's kit (long fall boots + portal gun) goes into the inventory once per game: each item the first time a save
 -- is played with its mod switched on in My Mods (switched off, it is not handed out; switched on later, it comes
@@ -148,9 +165,13 @@ function on_update(delta)
 	pm_dual.update()
 	pm_armor.update() -- the T-800: no weight limit
 	pm_car.update()
+	pm_ram.update() -- E72: doors torn off by cars stay off
 	pm_drone.update() -- the drone and its mini screen (B/K/U/O)
 	pm_heli.update() -- the Mi-24: the call radio, the pilot's display, ammunition, parked ones
 	pm_minigun.update() -- the M134's barrels spin while it fires
+	pm_reinforce.update() -- E73: attacked camps radio for help, the squads and the Mi-24 they send
+	pm_wounds.update() -- E71: NPC wounds by body part - the limp, the crawl, the dropped weapon, surrender, calls for help
+	pm_reboot.update() -- E74: the T-800's reboot instead of the death - the boot HUD, the sounds, the enemies at the body
 	issue_kit()
 	local scenario = setting("autotest")
 	if scenario then

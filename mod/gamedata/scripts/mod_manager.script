@@ -23,11 +23,26 @@ MODS = {
 	  text = "Armour, door kicks, a gun in each hand, the M134's spin." },
 	{ id = "ai_bot", title = "AI Bot", needs = "bot_core",
 	  text = "The bot_core script (A* pathfinding bot)." },
+	{ id = "lights", title = "Breakable Lights",
+	  text = "Rounds kill lamps and head torches (engine E75)." },
+	{ id = "ram", title = "Vehicle Ramming",
+	  text = "Cars smash fences, poles, trees, walls, gates (E72)." },
 }
-local MAX_ROWS = 9 -- ui_mod_manager.xml's mod_N / desc_N
+MODS[#MODS + 1] = { id = "reinforce", title = "Radio Reinforcements", -- E73 (scripts\pm_reinforce.script)
+	text = "Attacked posts radio for help: squads, the Mi-24." }
+MODS[#MODS + 1] = { id = "npc_wounds", title = "NPC Wounds", -- E71 (scripts\pm_wounds.script)
+	text = "Legs limp or crawl, arms drop guns, some give up (E71)." }
+MODS[#MODS + 1] = { id = "dual_aim", title = "Split Targeting", -- E70 (scripts\pm_dual_aim.script; the engine reads the same switch)
+	text = "Two guns: the left one locks its own target (E70)." }
+MODS[#MODS + 1] = { id = "vision", title = "Machine Vision", -- E76 (the engine reads the same switch: xrGame/portal_mod_vision.cpp)
+	text = "J: the T-800's red vision, heat, target data (E76)." }
+MODS[#MODS + 1] = { id = "reboot", title = "T-800 Reboot", -- E74 (scripts\pm_reboot.script; the engine reads the same switch)
+	text = "Down at zero health: reboots, gets up; 1 charge (E74)." }
+local MAX_ROWS = 9 -- ui_mod_manager.xml's mod_N / desc_N: a page's rows (more mods go on further pages, E75)
 
 -- the switches the engine keeps too (engine E55, xrGame/portal_mod_features.h): mod id -> the engine's name
 ENGINE = { heli = "heli", vehicles = "vehicles", replay = "replay", destruct = "destruct" }
+ENGINE.ram = "ram" -- E72: vehicle ramming keeps its own switch in the engine (xrGame/portal_mod_ram.cpp), set the same way
 
 local state = nil -- id -> true/false
 
@@ -101,6 +116,21 @@ function push_engine()
 	for id, name in pairs(ENGINE) do
 		level.pm_feature_set(name, enabled(id))
 	end
+	if level.lights_enable then -- E75 keeps its own switch (xrGame/portal_mod_lights.cpp)
+		level.lights_enable(enabled("lights"))
+	end
+	if level.pm_wounds_switch then -- E71 keeps its own switch too (xrGame/portal_mod_wounds.cpp)
+		level.pm_wounds_switch(enabled("npc_wounds"))
+	end
+	if level.dual_aim_switch then -- E70 keeps its own switch too (xrGame/portal_mod_dualaim.cpp)
+		level.dual_aim_switch(enabled("dual_aim"))
+	end
+	if level.vision_switch then -- E76 keeps its own switch too (xrGame/portal_mod_vision.cpp)
+		level.vision_switch(enabled("vision"))
+	end
+	if level.pm_reboot_enable then -- E74 keeps its own switch too (xrGame/portal_mod_reboot.cpp)
+		level.pm_reboot_enable(enabled("reboot"))
+	end
 end
 
 -- What changes at once when a switch flips (the rest checks enabled() as it runs: a switched-off drone goes back into
@@ -130,20 +160,36 @@ function mods_dialog:__init(owner) super()
 	self.dialog = xml:InitStatic("dialog", self)
 	xml:InitStatic("dialog:caption", self.dialog)
 
+	-- every row is made at once in its slot (1..MAX_ROWS) of its page; only the current page's are shown (E75: pages)
 	self.rows = {}
 	local n = 0
 	for _, m in ipairs(MODS) do
-		if present(m) and n < MAX_ROWS then
+		if present(m) then
 			n = n + 1
-			local check = xml:InitCheck("dialog:mod_" .. n, self.dialog)
+			local slot = (n - 1) % MAX_ROWS + 1
+			local check = xml:InitCheck("dialog:mod_" .. slot, self.dialog)
 			check:SetText(m.title)
 			check:SetCheck(enabled(m.id))
-			self:Register(check, "mod_" .. n)
-			local desc = xml:InitStatic("dialog:desc_" .. n, self.dialog)
+			self:Register(check, "mod_row_" .. n)
+			local desc = xml:InitStatic("dialog:desc_" .. slot, self.dialog)
 			desc:SetText(m.text)
-			table.insert(self.rows, { mod = m, check = check })
+			table.insert(self.rows, { mod = m, check = check, desc = desc, page = math.floor((n - 1) / MAX_ROWS) + 1 })
 		end
 	end
+	self.pages = math.max(1, math.ceil(n / MAX_ROWS))
+	self.page_no = 1
+	self.page_label = xml:InitStatic("dialog:page", self.dialog)
+	local prev = xml:Init3tButton("dialog:btn_prev", self.dialog)
+	self:Register(prev, "btn_prev")
+	local nxt = xml:Init3tButton("dialog:btn_next", self.dialog)
+	self:Register(nxt, "btn_next")
+	self:AddCallback("btn_prev", ui_events.BUTTON_CLICKED, function() self:show_page(self.page_no - 1) end, self)
+	self:AddCallback("btn_next", ui_events.BUTTON_CLICKED, function() self:show_page(self.page_no + 1) end, self)
+	local paged = self.pages > 1
+	self.page_label:Show(paged)
+	prev:Show(paged)
+	nxt:Show(paged)
+	self:show_page(1)
 
 	local btn = xml:Init3tButton("dialog:btn_accept", self.dialog)
 	self:Register(btn, "btn_accept")
@@ -151,6 +197,22 @@ function mods_dialog:__init(owner) super()
 	self:Register(btn, "btn_cancel")
 	self:AddCallback("btn_accept", ui_events.BUTTON_CLICKED, self.on_accept, self)
 	self:AddCallback("btn_cancel", ui_events.BUTTON_CLICKED, self.on_cancel, self)
+end
+
+-- a page of rows (wraps round); the ticks of the hidden pages are kept and saved with Apply
+function mods_dialog:show_page(p)
+	if p < 1 then
+		p = self.pages
+	elseif p > self.pages then
+		p = 1
+	end
+	self.page_no = p
+	for _, row in ipairs(self.rows) do
+		local on = row.page == p
+		row.check:Show(on)
+		row.desc:Show(on)
+	end
+	self.page_label:SetText(string.format("%d / %d", p, self.pages))
 end
 
 function mods_dialog:close()
